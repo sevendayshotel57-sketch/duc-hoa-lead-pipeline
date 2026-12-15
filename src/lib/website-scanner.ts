@@ -73,14 +73,15 @@ const IGNORED_WORK_DOMAINS = [
 
 const IMAGE_ASSET_EXTENSIONS = /\.(?:png|jpe?g|gif|svg|webp|ico|woff2?|ttf|css|js)$/i;
 
-export const BOILERPLATE_GMAIL_SUBSTRINGS = [
+export const STRICT_PLATFORM_BLACKLIST = [
   'thietkeweb',
   'dichvuweb',
   'webmaster',
   'quangcaoweb',
-  'hotro.topcv',
+  'hotro.',
   'hotrotopcv',
-  'support.topcv',
+  'hotrotimviec',
+  'support.',
   'cskh.',
   'noreply',
   'donotreply',
@@ -96,6 +97,15 @@ export const BOILERPLATE_GMAIL_SUBSTRINGS = [
   'timviec365',
   'jobsgo',
   '123job',
+  'topcv',
+  'joboko',
+  'glints',
+  'mywork',
+  'vieclamtot',
+  'vieclam88',
+  'vieclam123',
+  'hoteljob',
+  'ybox',
   'trangvang',
   'yellowpages',
   'masothue',
@@ -104,13 +114,9 @@ export const BOILERPLATE_GMAIL_SUBSTRINGS = [
   'doanhnghiepvathuongmai',
   'chamsockhachang',
   'idpvncom',
-  'khoxuongdep',
-  'nowland',
-  'batdongsan',
-  'nhadat',
-  'moigioi',
-  'bds.',
 ];
+
+export const BOILERPLATE_GMAIL_SUBSTRINGS = STRICT_PLATFORM_BLACKLIST;
 
 export function isBoilerplateOrThirdPartyGmail(
   email: string,
@@ -122,10 +128,13 @@ export function isBoilerplateOrThirdPartyGmail(
   if (!local) return true;
   if (isDummyGmail(lower)) return true;
 
-  for (const badSub of BOILERPLATE_GMAIL_SUBSTRINGS) {
+  for (const badSub of STRICT_PLATFORM_BLACKLIST) {
     if (local.includes(badSub)) {
       return true;
     }
+  }
+  if (local === 'hotro' || local === 'cskh' || local === 'support') {
+    return true;
   }
 
   if (!isCompanyOwnSite && sourceDomain) {

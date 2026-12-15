@@ -84,6 +84,7 @@ model GmailContact {
   contactPerson    String?
   roleOrDepartment String?
   department       String?
+  categoryTag      String?
   phone            String?
   workEmailBackup  String?
   addressSnippet   String?
@@ -106,6 +107,7 @@ model GmailContact {
   @@index([sourceType])
   @@index([sourceEngine])
   @@index([department])
+  @@index([categoryTag])
   @@index([sourceDomain])
   @@index([verifyStatus])
   @@index([isLive])

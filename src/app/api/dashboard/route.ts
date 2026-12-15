@@ -89,18 +89,6 @@ export async function GET() {
       }),
     ]);
 
-    const safeGmailContacts = settings.linkedinEnabled
-      ? gmailContacts
-      : gmailContacts.map((gc) => {
-          const hasLinkedinUrl = Boolean(gc.sourceUrl && /linkedin\.com/i.test(gc.sourceUrl));
-          return hasLinkedinUrl
-            ? {
-                ...gc,
-                sourceUrl: null,
-              }
-            : gc;
-        });
-
     return NextResponse.json({
       settings,
       stats: {
@@ -115,7 +103,7 @@ export async function GET() {
         pendingLeads,
         p1PendingLeads,
       },
-      gmailContacts: safeGmailContacts,
+      gmailContacts,
       companies,
       leads,
       jobs,

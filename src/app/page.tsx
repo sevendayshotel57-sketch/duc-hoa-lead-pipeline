@@ -237,7 +237,6 @@ export default function HomePage() {
 
         {activeTab === 'gmailVault' && (
           <GmailVaultTab
-            linkedinEnabled={dashboard.settings.linkedinEnabled}
             gmailContacts={dashboard.gmailContacts}
             unverifiedCount={dashboard.stats.unverifiedGmails}
             onActionComplete={fetchDashboard}

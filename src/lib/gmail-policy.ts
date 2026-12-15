@@ -1,21 +1,29 @@
 import { normalizeAsciiLower } from '@/lib/normalizer';
 
-export type DepartmentLabel =
-  | 'Quản lý / Giám đốc'
+export type CategoryTag =
+  | 'Quản lý / Chủ doanh nghiệp'
+  | 'Nhân sự / Tuyển dụng'
   | 'Tổng vụ / Tiếng Trung (FDI)'
-  | 'Nhân sự - Hành chính'
   | 'Thu mua / Xuất nhập khẩu'
-  | 'Kế toán'
-  | 'Kinh doanh / Liên hệ chung';
+  | 'Kỹ thuật / Sản xuất'
+  | 'Kế toán / Hành chính'
+  | 'Kinh doanh / Dịch vụ'
+  | 'Ứng viên / Cá nhân khu vực';
 
-export const STANDARD_DEPARTMENTS: DepartmentLabel[] = [
-  'Quản lý / Giám đốc',
+export type DepartmentLabel = CategoryTag;
+
+export const STANDARD_CATEGORIES: CategoryTag[] = [
+  'Quản lý / Chủ doanh nghiệp',
+  'Nhân sự / Tuyển dụng',
   'Tổng vụ / Tiếng Trung (FDI)',
-  'Nhân sự - Hành chính',
   'Thu mua / Xuất nhập khẩu',
-  'Kế toán',
-  'Kinh doanh / Liên hệ chung',
+  'Kỹ thuật / Sản xuất',
+  'Kế toán / Hành chính',
+  'Kinh doanh / Dịch vụ',
+  'Ứng viên / Cá nhân khu vực',
 ];
+
+export const STANDARD_DEPARTMENTS = STANDARD_CATEGORIES;
 
 export interface GooglePolicyResult {
   valid: boolean;
@@ -152,7 +160,7 @@ export function isDummyGmail(rawEmail: string): boolean {
 
 const CJK_FDI_KEYWORDS_REGEX = /(?:总务|采购|招聘|人事|中文|台干|总经理|厂长)/;
 
-export function detectRoleOrDepartment(contextText: string, email: string): DepartmentLabel {
+export function detectCategoryTag(contextText: string, email: string): CategoryTag {
   if (CJK_FDI_KEYWORDS_REGEX.test(contextText)) {
     return 'Tổng vụ / Tiếng Trung (FDI)';
   }
@@ -168,45 +176,79 @@ export function detectRoleOrDepartment(contextText: string, email: string): Depa
   }
 
   if (
-    /\b(giam doc|pho giam doc|tong giam doc|director|ceo|gm|general manager|plant manager|quan ly|truong phong|chu dau tu|quan doc)\b/.test(
-      combined
-    )
+    /\b(ung vien|tim viec|cv |ho so xin viec|sinh vien|thuc tap)\b/.test(combined)
   ) {
-    return 'Quản lý / Giám đốc';
+    return 'Ứng viên / Cá nhân khu vực';
   }
 
   if (
-    /\b(nhan su|tuyen dung|hanh chinh|hr|hcns|tuyendung|nhansu|admin|recruitment|nop ho so|ung tuyen)\b/.test(
+    /\b(giam doc|pho giam doc|tong giam doc|chu doanh nghiep|chu xuong|director|ceo|gm|general manager|plant manager|quan ly|truong phong|chu dau tu|quan doc)\b/.test(
       combined
     )
   ) {
-    return 'Nhân sự - Hành chính';
+    return 'Quản lý / Chủ doanh nghiệp';
   }
 
   if (
-    /\b(thu mua|purchasing|procurement|mua hang|vat tu|xuat nhap khau|xnk|logistics)\b/.test(
+    /\b(nhan su|tuyen dung|hr|hcns|tuyendung|nhansu|recruitment|nop ho so|ung tuyen|phong van)\b/.test(
+      combined
+    )
+  ) {
+    return 'Nhân sự / Tuyển dụng';
+  }
+
+  if (
+    /\b(thu mua|purchasing|procurement|mua hang|vat tu|xuat nhap khau|xnk|logistics|kho van)\b/.test(
       combined
     )
   ) {
     return 'Thu mua / Xuất nhập khẩu';
   }
 
-  if (/\b(ke toan|tai chinh|accountant|ketoan|accounting|hoa don|thue)\b/.test(combined)) {
-    return 'Kế toán';
+  if (
+    /\b(ky thuat|ky su|san xuat|co khi|dien|tu dong hoa|bao tri|kcs|qc|qa|engineer|production|nha may|xuong)\b/.test(
+      combined
+    )
+  ) {
+    return 'Kỹ thuật / Sản xuất';
   }
 
-  return 'Kinh doanh / Liên hệ chung';
+  if (
+    /\b(ke toan|hanh chinh|tai chinh|accountant|ketoan|accounting|hoa don|thue|admin|van phong)\b/.test(
+      combined
+    )
+  ) {
+    return 'Kế toán / Hành chính';
+  }
+
+  return 'Kinh doanh / Dịch vụ';
 }
 
-export function mapLegacyDepartment(oldRole?: string | null): DepartmentLabel {
-  if (!oldRole) return 'Kinh doanh / Liên hệ chung';
-  if ((STANDARD_DEPARTMENTS as string[]).includes(oldRole)) {
-    return oldRole as DepartmentLabel;
+export const detectRoleOrDepartment = detectCategoryTag;
+
+export function mapLegacyDepartment(oldRole?: string | null): CategoryTag {
+  if (!oldRole) return 'Kinh doanh / Dịch vụ';
+  if ((STANDARD_CATEGORIES as string[]).includes(oldRole)) {
+    return oldRole as CategoryTag;
   }
-  if (oldRole === 'Giám đốc / Quản lý') return 'Quản lý / Giám đốc';
-  if (oldRole === 'Thu mua') return 'Thu mua / Xuất nhập khẩu';
-  if (oldRole === 'Kinh doanh' || oldRole === 'Liên hệ doanh nghiệp') {
-    return 'Kinh doanh / Liên hệ chung';
+  if (oldRole === 'Quản lý / Giám đốc' || oldRole === 'Giám đốc / Quản lý') {
+    return 'Quản lý / Chủ doanh nghiệp';
   }
-  return detectRoleOrDepartment(oldRole, '');
+  if (oldRole === 'Nhân sự - Hành chính') {
+    return 'Nhân sự / Tuyển dụng';
+  }
+  if (oldRole === 'Thu mua') {
+    return 'Thu mua / Xuất nhập khẩu';
+  }
+  if (oldRole === 'Kế toán') {
+    return 'Kế toán / Hành chính';
+  }
+  if (
+    oldRole === 'Kinh doanh / Liên hệ chung' ||
+    oldRole === 'Kinh doanh' ||
+    oldRole === 'Liên hệ doanh nghiệp'
+  ) {
+    return 'Kinh doanh / Dịch vụ';
+  }
+  return detectCategoryTag(oldRole, '');
 }

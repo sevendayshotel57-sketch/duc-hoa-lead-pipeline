@@ -36,7 +36,12 @@ async function queryFilteredRows(filters: ExportFilters): Promise<string[][]> {
     }
   }
 
-  if (filters.department) where.department = filters.department;
+  if (filters.department) {
+    where.OR = [
+      { categoryTag: filters.department },
+      { department: filters.department },
+    ];
+  }
   if (filters.sourceEngine) where.sourceEngine = filters.sourceEngine;
 
   const mode = filters.statusMode || 'all_valid';
@@ -73,7 +78,7 @@ async function queryFilteredRows(filters: ExportFilters): Promise<string[][]> {
           c.addressSnippet || '',
           c.company?.address || '',
           c.contactPerson || '',
-          c.department || c.roleOrDepartment || '',
+          c.categoryTag || c.department || c.roleOrDepartment || '',
           c.phone || '',
           c.workEmailBackup || '',
           c.evidenceSnippet || '',
@@ -95,7 +100,7 @@ async function queryFilteredRows(filters: ExportFilters): Promise<string[][]> {
       zoneName,
       c.addressSnippet || c.company?.address || '',
       c.contactPerson || '',
-      c.department || c.roleOrDepartment || '',
+      c.categoryTag || c.department || c.roleOrDepartment || '',
       c.phone || '',
       c.workEmailBackup || '',
       UI_CONFIG.statusLabels.sourceEngine[c.sourceEngine] || c.sourceEngine,

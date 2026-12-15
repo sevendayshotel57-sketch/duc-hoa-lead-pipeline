@@ -754,32 +754,6 @@ export function classifyLeadTitle(
   jobTitle?: string | null,
   headline?: string | null
 ): TitleClassification {
-  const currentTitleText = `${fullName || ''} ${jobTitle || ''}`.toLowerCase();
-  const currentTitleAscii = removeVietnameseDiacritics(currentTitleText);
-
-  if (/\blinkedin\s+member\b/i.test(currentTitleAscii)) {
-    return {
-      excluded: true,
-      excludeReason: 'LinkedIn Member',
-      segment: null,
-    };
-  }
-
-  if (
-    /\b(intern|internship|student|worker|driver|security|former)\b/i.test(currentTitleAscii) ||
-    /(?:^|[\s(\[-])ex-(?=[a-z])/i.test(currentTitleAscii) ||
-    /(?:^|[^\p{L}\p{N}])(thực tập sinh|sinh viên|công nhân|tài xế|bảo vệ)(?=$|[^\p{L}\p{N}])/iu.test(
-      currentTitleText
-    ) ||
-    /\b(thuc tap sinh|sinh vien|cong nhan|tai xe|bao ve)\b/i.test(currentTitleAscii)
-  ) {
-    return {
-      excluded: true,
-      excludeReason: 'EXCLUDED_TITLE',
-      segment: null,
-    };
-  }
-
   const fullContext = `${fullName || ''} ${jobTitle || ''} ${headline || ''}`.toLowerCase();
   const fullContextAscii = removeVietnameseDiacritics(fullContext);
 

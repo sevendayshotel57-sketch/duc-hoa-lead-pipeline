@@ -35,6 +35,7 @@ export interface GmailContactRow {
   contactPerson: string | null;
   roleOrDepartment: string | null;
   department: string | null;
+  categoryTag: string | null;
   phone: string | null;
   workEmailBackup: string | null;
   addressSnippet: string | null;
@@ -132,6 +133,31 @@ export interface PipelineRunRow {
   status: string;
   summaryJson: string;
   createdAt: string;
+}
+
+export interface ChromeObserverStatusData {
+  isOpen: boolean;
+  port: number;
+  executablePath: string | null;
+  profileDir: string;
+  currentUrl: string;
+  currentSourceLabel: string;
+  currentActionText: string;
+  activeEngineBadge: string;
+  searchMode: 'ANTI_403_AUTO' | 'GOOGLE_FIRST_FALLBACK';
+  googleWebCooldownUntil: number;
+  waitingForCaptcha: boolean;
+  captchaMessage: string;
+  paused: boolean;
+  skipRequested: boolean;
+  speedMode: 'TURBO' | 'FAST' | 'OBSERVE';
+  parallelTabs: 1 | 3 | 5;
+  sessionGmailsFound: number;
+  sessionPagesVisited: number;
+  sessionValidPagesScanned: number;
+  sessionJunkPagesBailed: number;
+  linkedinBlockedRequestsCount: number;
+  lastUpdatedAt: string;
 }
 
 export interface DashboardPayload {

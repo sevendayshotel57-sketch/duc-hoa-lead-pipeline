@@ -59,6 +59,7 @@ export interface SerperSafeSearchOptions {
   zoneCode?: string;
   forceRefresh?: boolean;
   allowLinkedin?: boolean;
+  snippetsOnlyNoProfileAccess?: boolean;
   num?: number;
   page?: number;
   limiter?: RateLimiter;
@@ -253,9 +254,9 @@ export async function serperSafeSearch(
     };
   }
 
-  // Defense-in-depth LinkedIn kill-switch check
+  // Defense-in-depth LinkedIn kill-switch check (allows snippet-only Serper index reads when flagged)
   const containsLinkedin = sanitizedCandidates.some((q) => /linkedin/i.test(q));
-  if (containsLinkedin) {
+  if (containsLinkedin && !options.snippetsOnlyNoProfileAccess) {
     if (!options.allowLinkedin) {
       return {
         ok: false,

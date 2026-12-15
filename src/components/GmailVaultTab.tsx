@@ -18,7 +18,6 @@ import type { GmailContactRow } from '@/types/dashboard';
 type StatusFilterMode = 'live_only' | 'syntax_mx' | 'all_valid' | 'invalid';
 
 interface GmailVaultTabProps {
-  linkedinEnabled: boolean;
   gmailContacts: GmailContactRow[];
   unverifiedCount: number;
   onActionComplete: () => Promise<void>;
@@ -26,7 +25,6 @@ interface GmailVaultTabProps {
 }
 
 export function GmailVaultTab({
-  linkedinEnabled,
   gmailContacts,
   unverifiedCount,
   onActionComplete,
@@ -77,7 +75,8 @@ export function GmailVaultTab({
       if (zoneFilter && c.zoneCode !== zoneFilter) return false;
       if (!zoneFilter && clusterZoneSet && !clusterZoneSet.has(c.zoneCode)) return false;
 
-      const dept = c.department || c.roleOrDepartment || 'Kinh doanh / Liên hệ chung';
+      const dept =
+        c.categoryTag || c.department || c.roleOrDepartment || 'Kinh doanh / Dịch vụ';
       if (departmentFilter && dept !== departmentFilter) return false;
       if (sourceFilter && c.sourceEngine !== sourceFilter) return false;
 
@@ -488,13 +487,15 @@ export function GmailVaultTab({
               ) : (
                 filteredContacts.map((item) => {
                   const zoneName = getZoneByCode(item.zoneCode)?.name || item.zoneCode;
-                  const dept = item.department || item.roleOrDepartment || 'Kinh doanh / Liên hệ chung';
+                  const dept =
+                    item.categoryTag ||
+                    item.department ||
+                    item.roleOrDepartment ||
+                    'Kinh doanh / Dịch vụ';
                   const isLinkedinSource = Boolean(
                     item.sourceUrl && /linkedin\.com/i.test(item.sourceUrl)
                   );
-                  const canShowSourceUrl = Boolean(
-                    item.sourceUrl && (linkedinEnabled || !isLinkedinSource)
-                  );
+                  const canOpenSourceUrl = Boolean(item.sourceUrl && !isLinkedinSource);
 
                   const statusBadgeClass =
                     item.verifyStatus === 'VALID'
@@ -591,7 +592,7 @@ export function GmailVaultTab({
                           {UI_CONFIG.statusLabels.sourceEngine[item.sourceEngine] ||
                             item.sourceEngine}
                         </span>
-                        {canShowSourceUrl && item.sourceUrl ? (
+                        {canOpenSourceUrl && item.sourceUrl ? (
                           <div className="mt-1">
                             <a
                               href={item.sourceUrl}
@@ -605,9 +606,14 @@ export function GmailVaultTab({
                               <ExternalLink className="h-3 w-3" />
                             </a>
                           </div>
-                        ) : isLinkedinSource && !linkedinEnabled ? (
-                          <div className="mt-1 text-xs text-slate-400">
-                            {UI_CONFIG.gmailVault.sourceProtectedHidden}
+                        ) : isLinkedinSource && item.sourceUrl ? (
+                          <div className="mt-1 space-y-0.5">
+                            <span className="inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">
+                              {UI_CONFIG.gmailVault.linkedinSourceWarning}
+                            </span>
+                            <p className="max-w-xs truncate font-mono text-[11px] text-slate-500">
+                              {item.sourceUrl}
+                            </p>
                           </div>
                         ) : null}
                         {item.evidenceSnippet && (

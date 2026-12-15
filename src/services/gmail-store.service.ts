@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/prisma';
 import {
-  detectRoleOrDepartment,
+  detectCategoryTag,
   isDummyGmail,
   mapLegacyDepartment,
   validateGoogleAccountPolicy,
@@ -9,6 +9,11 @@ import { extractDomain, isValidCorporateDomain } from '@/lib/normalizer';
 import { isBoilerplateOrThirdPartyGmail } from '@/lib/website-scanner';
 
 export type GmailSourceEngine =
+  | 'GOOGLE_LINKEDIN_SAFE'
+  | 'RECRUITMENT_PORTALS_DEEP'
+  | 'PUBLIC_SOCIAL_CLASSIFIEDS'
+  | 'OPEN_WEB_ALL_GMAILS'
+  | 'MAPS_AND_COMPANY_WEBSITES'
   | 'MAPS_COMPANY_WEB'
   | 'YELLOW_PAGES_B2B'
   | 'JOB_PORTAL_HR'
@@ -35,6 +40,7 @@ export interface UpsertGmailContactInput {
   contactPerson?: string | null;
   roleOrDepartment?: string | null;
   department?: string | null;
+  categoryTag?: string | null;
   phone?: string | null;
   workEmailBackup?: string | null;
   addressSnippet?: string | null;
@@ -47,21 +53,35 @@ export interface UpsertGmailContactInput {
 }
 
 const ENGINE_PRIORITY: Record<string, number> = {
-  LINKEDIN_SIGNALHIRE: 8,
-  MANUAL_IMPORT: 7,
-  MAPS_COMPANY_WEB: 6,
+  LINKEDIN_SIGNALHIRE: 10,
+  MANUAL_IMPORT: 9,
+  MAPS_AND_COMPANY_WEBSITES: 8,
+  MAPS_COMPANY_WEB: 7,
+  GOOGLE_LINKEDIN_SAFE: 6,
   FDI_CHINESE_GA: 5,
+  RECRUITMENT_PORTALS_DEEP: 5,
   YELLOW_PAGES_B2B: 4,
+  PUBLIC_SOCIAL_CLASSIFIEDS: 4,
   ENTERPRISE_REGISTRY: 3,
   JOB_PORTAL_HR: 2,
+  OPEN_WEB_ALL_GMAILS: 2,
   DIRECT_GMAIL_OSINT: 1,
 };
 
-function mapSourceTypeToEngine(sourceType?: string | null, sourceUrl?: string | null): GmailSourceEngine {
+function mapSourceTypeToEngine(
+  sourceType?: string | null,
+  sourceUrl?: string | null
+): GmailSourceEngine {
   if (sourceType && sourceType in ENGINE_PRIORITY) {
     return sourceType as GmailSourceEngine;
   }
   const domain = extractDomain(sourceUrl) || '';
+  if (domain.includes('linkedin.com')) {
+    return 'GOOGLE_LINKEDIN_SAFE';
+  }
+  if (domain.includes('facebook.com') || domain.includes('fb.com')) {
+    return 'PUBLIC_SOCIAL_CLASSIFIEDS';
+  }
   if (domain.includes('yellowpages') || domain.includes('trangvang')) {
     return 'YELLOW_PAGES_B2B';
   }
@@ -71,12 +91,15 @@ function mapSourceTypeToEngine(sourceType?: string | null, sourceUrl?: string | 
     domain.includes('careerlink') ||
     domain.includes('careerviet') ||
     domain.includes('jobsgo') ||
-    domain.includes('topcv')
+    domain.includes('topcv') ||
+    domain.includes('timviec365') ||
+    domain.includes('joboko') ||
+    domain.includes('mywork')
   ) {
-    return 'JOB_PORTAL_HR';
+    return 'RECRUITMENT_PORTALS_DEEP';
   }
   if (sourceType === 'SIGNALHIRE_API' || sourceType === 'LINKEDIN_SNIPPET') {
-    return 'LINKEDIN_SIGNALHIRE';
+    return 'GOOGLE_LINKEDIN_SAFE';
   }
   if (sourceType === 'MANUAL_EXTENSION') return 'MANUAL_IMPORT';
   if (sourceType === 'OSINT_KCN_JOB') return 'DIRECT_GMAIL_OSINT';
@@ -90,16 +113,20 @@ function choosePreferredEngine(existingEngine: string, incomingEngine: string): 
   return incomingRank >= existingRank ? incomingEngine : existingEngine;
 }
 
-function choosePreferredDepartment(existingDept: string | null, incomingDept: string | null): string | null {
-  if (!incomingDept) return existingDept;
+function choosePreferredCategory(
+  existingCat: string | null,
+  incomingCat: string | null
+): string | null {
+  if (!incomingCat) return existingCat;
   if (
-    !existingDept ||
-    existingDept === 'Kinh doanh / Liên hệ chung' ||
-    existingDept === 'Liên hệ doanh nghiệp'
+    !existingCat ||
+    existingCat === 'Kinh doanh / Dịch vụ' ||
+    existingCat === 'Kinh doanh / Liên hệ chung' ||
+    existingCat === 'Liên hệ doanh nghiệp'
   ) {
-    return incomingDept;
+    return incomingCat;
   }
-  return existingDept;
+  return existingCat;
 }
 
 const portalFooterTracker = new Map<string, Set<string>>();
@@ -136,7 +163,9 @@ export async function upsertGmailContact(
 
   const canonicalGmail = policy.valid ? policy.canonicalGmail : policy.displayEmail;
 
-  const companyKey = (input.companyName || input.sourceUrl || input.zoneCode).toLowerCase().trim();
+  const companyKey = (input.companyName || input.sourceUrl || input.zoneCode)
+    .toLowerCase()
+    .trim();
   if (trackPortalDomainOccurrence(canonicalGmail, sourceDomain, companyKey)) {
     await prisma.gmailContact
       .deleteMany({
@@ -146,10 +175,14 @@ export async function upsertGmailContact(
     return null;
   }
 
-  const department = mapLegacyDepartment(
-    input.department ||
+  const categoryTag = mapLegacyDepartment(
+    input.categoryTag ||
+      input.department ||
       input.roleOrDepartment ||
-      detectRoleOrDepartment(`${input.companyName || ''} ${input.evidenceSnippet || ''}`, policy.displayEmail)
+      detectCategoryTag(
+        `${input.companyName || ''} ${input.evidenceSnippet || ''}`,
+        policy.displayEmail
+      )
   );
   const sourceEngine =
     input.sourceEngine ?? mapSourceTypeToEngine(input.sourceType, input.sourceUrl);
@@ -165,9 +198,9 @@ export async function upsertGmailContact(
       existing.verifyStatus === 'INVALID' ||
       existing.verifyStatus === 'SYNTAX_MX_OK';
 
-    const preferredDept = choosePreferredDepartment(
-      existing.department || existing.roleOrDepartment,
-      department
+    const preferredCat = choosePreferredCategory(
+      existing.categoryTag || existing.department || existing.roleOrDepartment,
+      categoryTag
     );
 
     const updated = await prisma.gmailContact.update({
@@ -177,8 +210,9 @@ export async function upsertGmailContact(
         companyId: existing.companyId ?? input.companyId ?? null,
         companyName: existing.companyName ?? input.companyName ?? null,
         contactPerson: existing.contactPerson ?? input.contactPerson ?? null,
-        department: preferredDept,
-        roleOrDepartment: preferredDept,
+        categoryTag: preferredCat,
+        department: preferredCat,
+        roleOrDepartment: preferredCat,
         phone: existing.phone ?? input.phone ?? null,
         workEmailBackup: existing.workEmailBackup ?? input.workEmailBackup ?? null,
         addressSnippet: existing.addressSnippet ?? input.addressSnippet ?? null,
@@ -209,8 +243,9 @@ export async function upsertGmailContact(
       companyId: input.companyId ?? null,
       companyName: input.companyName ?? null,
       contactPerson: input.contactPerson ?? null,
-      department,
-      roleOrDepartment: department,
+      categoryTag,
+      department: categoryTag,
+      roleOrDepartment: categoryTag,
       phone: input.phone ?? null,
       workEmailBackup: input.workEmailBackup ?? null,
       addressSnippet: input.addressSnippet ?? null,
@@ -230,10 +265,6 @@ export async function upsertGmailContact(
   return { id: created.id, canonicalGmail: created.canonicalGmail, created: true };
 }
 
-/**
- * Synchronizes existing Company.publicGmail, Lead.personalGmail, and legacy GmailContact metadata
- * so zero previously collected Gmails (e.g. 76+ verified Gmails) are lost.
- */
 export async function syncBackfillGmailsFromDb(): Promise<{
   syncedFromCompanies: number;
   syncedFromLeads: number;
@@ -245,24 +276,28 @@ export async function syncBackfillGmailsFromDb(): Promise<{
 
   const existingContacts = await prisma.gmailContact.findMany({
     where: {
-      OR: [{ department: null }, { sourceDomain: null }, { sourceEngine: 'MAPS_COMPANY_WEB' }],
+      OR: [{ categoryTag: null }, { department: null }, { sourceDomain: null }],
     },
   });
 
   for (const gc of existingContacts) {
-    const nextDept = mapLegacyDepartment(gc.department || gc.roleOrDepartment);
+    const nextCat = mapLegacyDepartment(
+      gc.categoryTag || gc.department || gc.roleOrDepartment
+    );
     const nextEngine = mapSourceTypeToEngine(gc.sourceType, gc.sourceUrl);
     const nextDomain = gc.sourceDomain ?? extractDomain(gc.sourceUrl);
     if (
-      gc.department !== nextDept ||
+      gc.categoryTag !== nextCat ||
+      gc.department !== nextCat ||
       gc.sourceEngine !== nextEngine ||
       gc.sourceDomain !== nextDomain
     ) {
       await prisma.gmailContact.update({
         where: { id: gc.id },
         data: {
-          department: nextDept,
-          roleOrDepartment: nextDept,
+          categoryTag: nextCat,
+          department: nextCat,
+          roleOrDepartment: nextCat,
           sourceEngine: nextEngine,
           sourceDomain: nextDomain,
         },
@@ -284,7 +319,8 @@ export async function syncBackfillGmailsFromDb(): Promise<{
       phone: c.phone,
       addressSnippet: c.address,
       sourceType: c.websiteStatus === 'AUTO_DISCOVERED' ? 'AUTO_DISCOVERED_WEB' : 'MAPS_WEBSITE',
-      sourceEngine: c.websiteStatus === 'AUTO_DISCOVERED' ? 'ENTERPRISE_REGISTRY' : 'MAPS_COMPANY_WEB',
+      sourceEngine:
+        c.websiteStatus === 'AUTO_DISCOVERED' ? 'ENTERPRISE_REGISTRY' : 'MAPS_COMPANY_WEB',
       sourceUrl: c.website,
       evidenceSnippet: `Website doanh nghiệp: ${c.website || c.rawName}`,
       runId: c.runId,
@@ -298,17 +334,21 @@ export async function syncBackfillGmailsFromDb(): Promise<{
   for (const l of leads) {
     if (!l.personalGmail) continue;
     const isManual = l.source === 'MANUAL_EXTENSION';
+    const cat = mapLegacyDepartment(
+      l.jobTitle || detectCategoryTag(l.headline || '', l.personalGmail)
+    );
     const res = await upsertGmailContact({
       email: l.personalGmail,
       zoneCode: l.zoneCode,
       companyId: l.companyId,
       companyName: l.companyNameRef,
       contactPerson: l.fullName,
-      department: mapLegacyDepartment(l.jobTitle || detectRoleOrDepartment(l.headline || '', l.personalGmail)),
+      categoryTag: cat,
+      department: cat,
       phone: l.personalPhone,
       workEmailBackup: l.workEmail,
       sourceType: isManual ? 'MANUAL_EXTENSION' : 'LINKEDIN_SNIPPET',
-      sourceEngine: isManual ? 'MANUAL_IMPORT' : 'LINKEDIN_SIGNALHIRE',
+      sourceEngine: isManual ? 'MANUAL_IMPORT' : 'GOOGLE_LINKEDIN_SAFE',
       sourceUrl: l.linkedinUrl,
       evidenceSnippet: l.headline || l.jobTitle || 'Hồ sơ nhân sự',
       runId: l.runId,
