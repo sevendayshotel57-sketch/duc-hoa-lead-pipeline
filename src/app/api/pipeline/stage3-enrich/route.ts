@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { submitStage3EnrichBatch } from '@/services/signalhire.service';
+import { LinkedinChannelLockedError } from '@/services/settings.service';
 import { UI_CONFIG } from '@/config/ui-config';
 
 export const dynamic = 'force-dynamic';
@@ -24,6 +25,9 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(result);
   } catch (err) {
+    if (err instanceof LinkedinChannelLockedError) {
+      return NextResponse.json({ error: err.message, locked: true }, { status: 403 });
+    }
     const message = err instanceof Error ? err.message : UI_CONFIG.errors.genericError;
     const isClientRule =
       message.includes(UI_CONFIG.errors.mustConfirmDryRun) ||

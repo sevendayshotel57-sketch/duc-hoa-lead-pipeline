@@ -1,12 +1,17 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import { prisma } from '@/lib/prisma';
-import { fetchWithRetry, isMockMode, RateLimiter } from '@/lib/rate-limiter';
+import { fetchWithRetry, RateLimiter } from '@/lib/rate-limiter';
 import {
   classifyLeadTitle,
   isGmailAddress,
   normalizeLinkedinUrl,
-  removeVietnameseDiacritics,
 } from '@/lib/normalizer';
+import { detectRoleOrDepartment } from '@/lib/gmail-policy';
+import { upsertGmailContact } from '@/services/gmail-store.service';
+import {
+  assertLinkedinChannelEnabled,
+  isLinkedinChannelEnabled,
+} from '@/services/settings.service';
 import { ALL_ZONES, getZoneByCode } from '@/config/duc-hoa-zones';
 import { FEATURE_FLAGS, UI_CONFIG } from '@/config/ui-config';
 
@@ -14,7 +19,7 @@ export interface CreditsInfo {
   credits: number;
   minThreshold: number;
   sufficient: boolean;
-  mode: 'MOCK' | 'LIVE';
+  lowCreditWarning: boolean;
   error?: string;
 }
 
@@ -74,35 +79,46 @@ export interface SubmitStage3Result {
   logs: string[];
 }
 
+export interface SignalHireWebhookItem {
+  item?: string;
+  status?: string;
+  candidate?: {
+    uid?: string;
+    fullName?: string;
+    contacts?: Array<{
+      type?: string;
+      value?: string;
+      subType?: string;
+    }>;
+  };
+}
+
 export function getMinCreditsThreshold(): number {
   const parsed = Number(process.env.MIN_CREDITS_THRESHOLD ?? FEATURE_FLAGS.defaultMinCreditsThreshold);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10;
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
 }
 
 export async function getSignalHireCredits(): Promise<CreditsInfo> {
   const minThreshold = getMinCreditsThreshold();
-
-  if (isMockMode()) {
-    const initial = Number(process.env.MOCK_INITIAL_CREDITS ?? 250);
-    const enrichedCount = await prisma.lead.count({
-      where: { enrichStatus: 'ENRICHED' },
-    });
-    const credits = Math.max(0, (Number.isFinite(initial) ? initial : 250) - enrichedCount);
+  const linkedinEnabled = await isLinkedinChannelEnabled();
+  if (!linkedinEnabled) {
     return {
-      credits,
+      credits: 0,
       minThreshold,
-      sufficient: credits >= minThreshold,
-      mode: 'MOCK',
+      sufficient: false,
+      lowCreditWarning: false,
+      error: 'Kênh LinkedIn đang TẮT (bảo vệ tài khoản).',
     };
   }
 
-  const apiKey = process.env.SIGNALHIRE_API_KEY;
+  const apiKey = process.env.SIGNALHIRE_API_KEY?.trim();
+
   if (!apiKey) {
     return {
       credits: 0,
       minThreshold,
       sufficient: false,
-      mode: 'LIVE',
+      lowCreditWarning: true,
       error: 'SIGNALHIRE_API_KEY chưa được cấu hình.',
     };
   }
@@ -120,7 +136,7 @@ export async function getSignalHireCredits(): Promise<CreditsInfo> {
         credits: 0,
         minThreshold,
         sufficient: false,
-        mode: 'LIVE',
+        lowCreditWarning: true,
         error: `SignalHire credits API trả mã ${res.status}`,
       };
     }
@@ -129,53 +145,30 @@ export async function getSignalHireCredits(): Promise<CreditsInfo> {
     return {
       credits,
       minThreshold,
-      sufficient: credits >= minThreshold,
-      mode: 'LIVE',
+      sufficient: credits >= 1,
+      lowCreditWarning: credits <= 10,
     };
   } catch (err) {
     return {
       credits: 0,
       minThreshold,
       sufficient: false,
-      mode: 'LIVE',
+      lowCreditWarning: true,
       error: err instanceof Error ? err.message : 'Lỗi kiểm tra credit SignalHire',
     };
   }
 }
 
 /**
- * Channel 2B (optional): SignalHire Search API candidate discovery by company.
+ * Optional SignalHire Search API candidate discovery by company (costs 0 contact credit to search,
+ * only enabled when explicitly requested).
  */
 export async function searchCandidatesByCompany(
   companyName: string,
-  zoneCode: string
+  _zoneCode: string
 ): Promise<SearchCandidateResult[]> {
-  if (isMockMode()) {
-    const slugBase = removeVietnameseDiacritics(companyName)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 24);
-    const zoneShort = zoneCode.toLowerCase().replace(/[^a-z0-9]/g, '');
-    return [
-      {
-        linkedinUrl: `https://www.linkedin.com/in/tran-quoc-bao-${slugBase}-${zoneShort}`,
-        fullName: 'Trần Quốc Bảo',
-        jobTitle: `Operations Manager at ${companyName}`,
-        headline: `Operations Manager | ${companyName} - ${getZoneByCode(zoneCode)?.name || zoneCode}`,
-        signalhireUid: `sh_uid_${crypto.createHash('md5').update(`${companyName}-bao`).digest('hex').slice(0, 12)}`,
-      },
-      {
-        linkedinUrl: `https://www.linkedin.com/in/le-thi-thu-ha-${slugBase}-${zoneShort}`,
-        fullName: 'Lê Thị Thu Hà',
-        jobTitle: `Purchasing Specialist at ${companyName}`,
-        headline: `Purchasing Specialist - ${companyName}`,
-        signalhireUid: `sh_uid_${crypto.createHash('md5').update(`${companyName}-ha`).digest('hex').slice(0, 12)}`,
-      },
-    ];
-  }
-
-  const apiKey = process.env.SIGNALHIRE_API_KEY;
+  await assertLinkedinChannelEnabled();
+  const apiKey = process.env.SIGNALHIRE_API_KEY?.trim();
   if (!apiKey) return [];
 
   const limiter = new RateLimiter({ concurrency: 2, minDelayMs: 350, maxDelayMs: 700 });
@@ -230,6 +223,7 @@ export async function getDryRunSummary(params: {
   zoneCodes?: string[];
   segments?: string[];
 }): Promise<DryRunSummaryResponse> {
+  await assertLinkedinChannelEnabled();
   const where: {
     enrichStatus: string;
     zoneCode?: { in: string[] };
@@ -315,15 +309,14 @@ export async function getDryRunSummary(params: {
 export async function submitStage3EnrichBatch(
   input: SubmitStage3Input
 ): Promise<SubmitStage3Result> {
+  await assertLinkedinChannelEnabled();
   if (!input.confirmed) {
     throw new Error(UI_CONFIG.errors.mustConfirmDryRun);
   }
 
   const creditsInfo = await getSignalHireCredits();
-  if (!creditsInfo.sufficient) {
-    throw new Error(
-      `${UI_CONFIG.errors.insufficientCredits} (${creditsInfo.credits} < ${creditsInfo.minThreshold})`
-    );
+  if (creditsInfo.credits < 1) {
+    throw new Error(`${UI_CONFIG.errors.insufficientCredits} (0 credit)`);
   }
 
   const batchCap = Math.min(
@@ -360,6 +353,17 @@ export async function submitStage3EnrichBatch(
     throw new Error(UI_CONFIG.errors.noLeadsSelected);
   }
 
+  if (candidateLeads.length > creditsInfo.credits) {
+    throw new Error(
+      `${UI_CONFIG.errors.insufficientCredits} (Chọn ${candidateLeads.length} > còn ${creditsInfo.credits} credit)`
+    );
+  }
+
+  const apiKey = process.env.SIGNALHIRE_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('SIGNALHIRE_API_KEY chưa được cấu hình.');
+  }
+
   const targetZoneCodes = Array.from(new Set(candidateLeads.map((l) => l.zoneCode)));
   const run = await prisma.pipelineRun.create({
     data: {
@@ -373,7 +377,6 @@ export async function submitStage3EnrichBatch(
   const logs: string[] = [];
   const jobsCreated: SubmitStage3Result['jobs'] = [];
 
-  // Lock rows inside transaction BEFORE calling SignalHire to prevent double-spend
   const lockedIds = await prisma.$transaction(async (tx) => {
     const freshPending = await tx.lead.findMany({
       where: {
@@ -411,70 +414,6 @@ export async function submitStage3EnrichBatch(
   const secret = process.env.SIGNALHIRE_WEBHOOK_SECRET || 'change-me-strong-secret';
   const callbackUrl = `${baseUrl}/api/webhooks/signalhire?token=${encodeURIComponent(secret)}`;
 
-  if (isMockMode()) {
-    const requestId = `mock_req_${crypto.randomUUID()}`;
-    const job = await prisma.enrichmentJob.create({
-      data: {
-        requestId,
-        runId: run.id,
-        batchSize: lockedLeads.length,
-        leadIdsJson: JSON.stringify(lockedIds),
-        status: 'SUBMITTED',
-        creditsBefore: creditsInfo.credits,
-      },
-    });
-    jobsCreated.push({
-      id: job.id,
-      requestId: job.requestId,
-      batchSize: job.batchSize,
-      status: job.status,
-    });
-    logs.push(
-      `[MOCK] Đã khóa ${lockedLeads.length} hồ sơ (IN_PROGRESS) và tạo EnrichmentJob ${requestId}.`
-    );
-
-    // Schedule internal mock callback after 1 second (unref so CLI tests exit cleanly)
-    const mockTimer = setTimeout(() => {
-      void triggerMockCallbackViaEndpointOrDirect(requestId, baseUrl).catch(() => {});
-    }, 1000);
-    if (typeof mockTimer.unref === 'function') {
-      mockTimer.unref();
-    }
-
-    await prisma.pipelineRun.update({
-      where: { id: run.id },
-      data: {
-        summaryJson: JSON.stringify({
-          submittedCount: lockedLeads.length,
-          requestIds: [requestId],
-          mode: 'MOCK',
-        }),
-      },
-    });
-
-    return {
-      runId: run.id,
-      jobs: jobsCreated,
-      totalSubmitted: lockedLeads.length,
-      creditsBefore: creditsInfo.credits,
-      logs,
-    };
-  }
-
-  // Live SignalHire Person Batch API
-  const apiKey = process.env.SIGNALHIRE_API_KEY;
-  if (!apiKey) {
-    await prisma.lead.updateMany({
-      where: { id: { in: lockedIds } },
-      data: { enrichStatus: 'PENDING' },
-    });
-    await prisma.pipelineRun.update({
-      where: { id: run.id },
-      data: { status: 'FAILED', summaryJson: JSON.stringify({ error: 'MISSING_SIGNALHIRE_API_KEY' }) },
-    });
-    throw new Error('SIGNALHIRE_API_KEY chưa được cấu hình.');
-  }
-
   try {
     const res = await fetchWithRetry('https://www.signalhire.com/api/v1/candidate/search', {
       method: 'POST',
@@ -510,7 +449,10 @@ export async function submitStage3EnrichBatch(
         where: { id: run.id },
         data: {
           status: 'FAILED',
-          summaryJson: JSON.stringify({ error: `HTTP ${res.status}`, revertedToPending: lockedIds.length }),
+          summaryJson: JSON.stringify({
+            error: `HTTP ${res.status}`,
+            revertedToPending: lockedIds.length,
+          }),
         },
       });
       throw new Error(`SignalHire API lỗi HTTP ${res.status}: ${errorText.slice(0, 200)}`);
@@ -537,7 +479,7 @@ export async function submitStage3EnrichBatch(
       status: job.status,
     });
     logs.push(
-      `[LIVE] Đã gửi lô ${lockedLeads.length} hồ sơ sang SignalHire (requestId: ${requestId}).`
+      `Đã gửi lô ${lockedLeads.length} hồ sơ VIP sang SignalHire (requestId: ${requestId}).`
     );
 
     await prisma.pipelineRun.update({
@@ -546,7 +488,6 @@ export async function submitStage3EnrichBatch(
         summaryJson: JSON.stringify({
           submittedCount: lockedLeads.length,
           requestIds: [requestId],
-          mode: 'LIVE',
         }),
       },
     });
@@ -559,7 +500,6 @@ export async function submitStage3EnrichBatch(
       logs,
     };
   } catch (err) {
-    // Ensure leads are never stuck in IN_PROGRESS on network exception
     await prisma.lead.updateMany({
       where: { id: { in: lockedIds }, enrichStatus: 'IN_PROGRESS' },
       data: { enrichStatus: 'PENDING' },
@@ -575,115 +515,6 @@ export async function submitStage3EnrichBatch(
     });
     throw err;
   }
-}
-
-export interface SignalHireWebhookItem {
-  item?: string;
-  status?: string;
-  candidate?: {
-    uid?: string;
-    fullName?: string;
-    contacts?: Array<{
-      type?: string;
-      value?: string;
-      subType?: string;
-    }>;
-  };
-}
-
-export async function buildMockCallbackPayloadForJob(
-  requestId: string
-): Promise<SignalHireWebhookItem[]> {
-  const job = await prisma.enrichmentJob.findUnique({ where: { requestId } });
-  if (!job) return [];
-
-  let leadIds: string[] = [];
-  try {
-    leadIds = JSON.parse(job.leadIdsJson) as string[];
-  } catch {
-    leadIds = [];
-  }
-
-  const leads = await prisma.lead.findMany({
-    where: { id: { in: leadIds } },
-    orderBy: { createdAt: 'asc' },
-  });
-
-  return leads.map((lead, idx) => {
-    // Make every 7th record return NO_RESULT so both ENRICHED and NO_RESULT paths are realistic
-    if (leads.length >= 5 && idx % 7 === 6) {
-      return {
-        item: lead.linkedinUrl,
-        status: 'failed',
-        candidate: {
-          uid: lead.signalhireUid || `mock_uid_${lead.id.slice(0, 8)}`,
-          fullName: lead.fullName,
-          contacts: [],
-        },
-      };
-    }
-
-    const asciiSlug = removeVietnameseDiacritics(lead.fullName)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '.')
-      .replace(/^\.|\.$/g, '');
-    const companyDomainSlug = removeVietnameseDiacritics(lead.companyNameRef)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '')
-      .slice(0, 14) || 'duchoa';
-    const shortHash = crypto.createHash('md5').update(lead.linkedinUrl).digest('hex').slice(0, 4);
-    const gmail = `${asciiSlug}.${shortHash}@gmail.com`;
-    const workEmail = `${asciiSlug}@${companyDomainSlug}.com.vn`;
-    const phoneSuffix = String((idx * 137 + 4219) % 10000).padStart(4, '0');
-    const phone = `+84908${String(10 + (idx % 89))}${phoneSuffix}`;
-
-    return {
-      item: lead.linkedinUrl,
-      status: 'success',
-      candidate: {
-        uid: lead.signalhireUid || `mock_uid_${lead.id.slice(0, 8)}`,
-        fullName: lead.fullName,
-        contacts: [
-          { type: 'email', value: gmail, subType: 'personal' },
-          { type: 'email', value: workEmail, subType: 'work' },
-          { type: 'phone', value: phone, subType: 'mobile' },
-        ],
-      },
-    };
-  });
-}
-
-async function triggerMockCallbackViaEndpointOrDirect(
-  requestId: string,
-  baseUrl: string
-): Promise<void> {
-  try {
-    const res = await fetch(`${baseUrl}/api/webhooks/mock-callback`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requestId }),
-    });
-    if (res.ok) return;
-  } catch {
-    // Fallback to direct in-process execution if server isn't listening on baseUrl
-  }
-  await triggerMockCallbackForRequest(requestId);
-}
-
-export async function triggerMockCallbackForRequest(requestId: string): Promise<{
-  ok: boolean;
-  deduplicated: boolean;
-  processedCount: number;
-}> {
-  const payload = await buildMockCallbackPayloadForJob(requestId);
-  const rawPayload = JSON.stringify(payload);
-  const recv = await receiveSignalHireWebhook({ requestId, rawPayload });
-  const proc = await processWebhookEvents(requestId);
-  return {
-    ok: recv.ok,
-    deduplicated: recv.deduplicated,
-    processedCount: proc.processedCount,
-  };
 }
 
 /**
@@ -716,7 +547,6 @@ export async function receiveSignalHireWebhook(input: {
   }
 
   if (!deduplicated) {
-    // Lightweight async processing trigger without blocking the <100ms HTTP 200 response
     setImmediate(() => {
       void prisma.enrichmentJob
         .updateMany({
@@ -736,8 +566,8 @@ export async function receiveSignalHireWebhook(input: {
 }
 
 /**
- * Processes pending WebhookEvent rows: parses contacts, extracts @gmail.com into personalGmail,
- * updates Lead & EnrichmentJob & PipelineRun status safely.
+ * Processes pending WebhookEvent rows: parses contacts, extracts @gmail.com into personalGmail
+ * AND upserts into central GmailContact vault, updates Lead & EnrichmentJob & PipelineRun safely.
  */
 export async function processWebhookEvents(specificRequestId?: string): Promise<{
   processedCount: number;
@@ -804,6 +634,25 @@ export async function processWebhookEvents(specificRequestId?: string): Promise<
             enrichStatus: nextEnrichStatus,
           },
         });
+
+        for (const gmail of emails.filter((e) => isGmailAddress(e))) {
+          await upsertGmailContact({
+            email: gmail,
+            zoneCode: lead.zoneCode,
+            companyId: lead.companyId,
+            companyName: lead.companyNameRef,
+            contactPerson: lead.fullName,
+            department: detectRoleOrDepartment(`${lead.jobTitle || ''} ${lead.headline || ''}`, gmail),
+            phone: personalPhone,
+            workEmailBackup: workEmail,
+            sourceType: 'SIGNALHIRE_API',
+            sourceEngine: 'LINKEDIN_SIGNALHIRE',
+            sourceUrl: lead.linkedinUrl,
+            evidenceSnippet: lead.headline || lead.jobTitle || 'SignalHire API',
+            runId: lead.runId,
+          });
+        }
+
         leadsUpdated += 1;
       }
 

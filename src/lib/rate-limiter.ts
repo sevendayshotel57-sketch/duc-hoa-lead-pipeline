@@ -6,10 +6,6 @@ export interface RateLimiterOptions {
   baseBackoffMs?: number;
 }
 
-export function isMockMode(): boolean {
-  return process.env.MOCK_EXTERNAL_APIS === 'true';
-}
-
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -17,6 +13,11 @@ export function sleep(ms: number): Promise<void> {
 export function randomJitter(minMs: number, maxMs: number): number {
   if (maxMs <= minMs) return minMs;
   return Math.floor(Math.random() * (maxMs - minMs + 1)) + minMs;
+}
+
+export function formatTimeLog(message: string): string {
+  const timeStr = new Date().toLocaleTimeString('vi-VN', { hour12: false });
+  return `[${timeStr}] ${message}`;
 }
 
 export class HttpRetryableError extends Error {
@@ -39,11 +40,13 @@ export class RateLimiter {
   private readonly baseBackoffMs: number;
   private active = 0;
   private queue: Array<() => void> = [];
+  private pacingChain: Promise<void> = Promise.resolve();
+  private lastStartAt = 0;
 
   constructor(options: RateLimiterOptions = {}) {
-    this.concurrency = options.concurrency ?? 3;
-    this.minDelayMs = options.minDelayMs ?? 300;
-    this.maxDelayMs = options.maxDelayMs ?? 600;
+    this.concurrency = options.concurrency ?? 2;
+    this.minDelayMs = options.minDelayMs ?? 450;
+    this.maxDelayMs = options.maxDelayMs ?? 700;
     this.maxRetries = options.maxRetries ?? 3;
     this.baseBackoffMs = options.baseBackoffMs ?? 800;
   }
@@ -67,13 +70,27 @@ export class RateLimiter {
     if (next) next();
   }
 
+  /**
+   * Enforces strict global pacing between request starts across workers.
+   */
+  private waitForPacingSlot(): Promise<void> {
+    const slotPromise = this.pacingChain.then(async () => {
+      const gap = randomJitter(this.minDelayMs, this.maxDelayMs);
+      const now = Date.now();
+      const elapsed = now - this.lastStartAt;
+      if (this.lastStartAt > 0 && elapsed < gap) {
+        await sleep(gap - elapsed);
+      }
+      this.lastStartAt = Date.now();
+    });
+    this.pacingChain = slotPromise.catch(() => {});
+    return slotPromise;
+  }
+
   async schedule<T>(task: () => Promise<T>): Promise<T> {
     await this.acquire();
     try {
-      const jitter = randomJitter(this.minDelayMs, this.maxDelayMs);
-      if (jitter > 0) {
-        await sleep(jitter);
-      }
+      await this.waitForPacingSlot();
       return await this.runWithRetry(task);
     } finally {
       this.release();

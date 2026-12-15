@@ -5,6 +5,14 @@ import { UI_CONFIG } from '@/config/ui-config';
 
 export const dynamic = 'force-dynamic';
 
+export async function GET() {
+  return NextResponse.json({
+    ok: true,
+    service: 'signalhire-webhook',
+    timestamp: new Date().toISOString(),
+  });
+}
+
 export async function POST(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);

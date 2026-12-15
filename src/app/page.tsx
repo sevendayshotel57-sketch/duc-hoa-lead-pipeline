@@ -2,53 +2,50 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { UI_CONFIG } from '@/config/ui-config';
-import { HeaderBar, type CreditsData } from '@/components/HeaderBar';
-import {
-  ZoneControlTab,
-  type CompanyRow,
-  type DashboardStats,
-} from '@/components/ZoneControlTab';
-import { DryRunApproveTab } from '@/components/DryRunApproveTab';
-import { LeadsTableTab, type LeadRow } from '@/components/LeadsTableTab';
-import {
-  JobsRollbackTab,
-  type EnrichmentJobRow,
-  type PipelineRunRow,
-  type WebhookEventRow,
-} from '@/components/JobsRollbackTab';
+import { HeaderBar } from '@/components/HeaderBar';
+import { AutopilotTab } from '@/components/AutopilotTab';
+import { GmailVaultTab } from '@/components/GmailVaultTab';
+import { VipSignalHireAdminTab } from '@/components/VipSignalHireAdminTab';
+import type {
+  CreditsData,
+  DashboardPayload,
+  DashboardStats,
+  SystemSettingsState,
+} from '@/types/dashboard';
 
-type TabKey = 'zoneControl' | 'dryRunApprove' | 'leadsTable' | 'jobsRollback';
+type TabKey = 'autopilot' | 'gmailVault' | 'vipAdmin';
 
-interface DashboardPayload {
-  mode: 'MOCK' | 'LIVE';
-  stats: DashboardStats;
-  companies: CompanyRow[];
-  leads: LeadRow[];
-  jobs: EnrichmentJobRow[];
-  webhooks: WebhookEventRow[];
-  runs: PipelineRunRow[];
-}
+const EMPTY_SETTINGS: SystemSettingsState = {
+  linkedinEnabled: false,
+  verifySmtpEnabled: true,
+};
 
 const EMPTY_STATS: DashboardStats = {
   totalCompanies: 0,
+  totalGmails: 0,
+  liveGmails: 0,
+  syntaxMxGmails: 0,
+  unverifiedGmails: 0,
+  invalidGmails: 0,
+  cachedQueriesCount: 0,
   totalLeads: 0,
   pendingLeads: 0,
-  inProgressLeads: 0,
-  enrichedLeads: 0,
-  validGmails: 0,
+  p1PendingLeads: 0,
 };
 
 export default function HomePage() {
-  const [activeTab, setActiveTab] = useState<TabKey>('zoneControl');
+  const [activeTab, setActiveTab] = useState<TabKey>('autopilot');
   const [selectedZones, setSelectedZones] = useState<string[]>([
     'KCN_TAN_DUC',
+    'KCN_HAI_SON',
     'KCN_XUYEN_A',
   ]);
   const [credits, setCredits] = useState<CreditsData | null>(null);
-  const [loadingCredits, setLoadingCredits] = useState(false);
+  const [updatingSettings, setUpdatingSettings] = useState(false);
   const [dashboard, setDashboard] = useState<DashboardPayload>({
-    mode: 'MOCK',
+    settings: EMPTY_SETTINGS,
     stats: EMPTY_STATS,
+    gmailContacts: [],
     companies: [],
     leads: [],
     jobs: [],
@@ -56,7 +53,6 @@ export default function HomePage() {
     runs: [],
   });
   const [refreshingDashboard, setRefreshingDashboard] = useState(false);
-  const [refreshToken, setRefreshToken] = useState(0);
   const [notice, setNotice] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -69,16 +65,23 @@ export default function HomePage() {
     }, 5000);
   }, []);
 
-  const fetchCredits = useCallback(async () => {
-    setLoadingCredits(true);
+  const fetchCreditsIfUnlocked = useCallback(async (linkedinEnabled: boolean) => {
+    if (!linkedinEnabled) {
+      setCredits({
+        locked: true,
+        credits: 0,
+        minThreshold: 1,
+        sufficient: false,
+        lowCreditWarning: false,
+      });
+      return;
+    }
     try {
       const res = await fetch('/api/credits');
       const data = (await res.json()) as CreditsData;
       if (res.ok) setCredits(data);
     } catch {
-      // Keep previous credits on transient fetch failure
-    } finally {
-      setLoadingCredits(false);
+      // Keep previous credits on transient fetch error
     }
   }, []);
 
@@ -91,7 +94,7 @@ export default function HomePage() {
         throw new Error(data.error || UI_CONFIG.errors.genericError);
       }
       setDashboard(data);
-      setRefreshToken((t) => t + 1);
+      await fetchCreditsIfUnlocked(Boolean(data.settings?.linkedinEnabled));
     } catch (err) {
       notify(
         'error',
@@ -100,36 +103,88 @@ export default function HomePage() {
     } finally {
       setRefreshingDashboard(false);
     }
-  }, [notify]);
-
-  const refreshAll = useCallback(async () => {
-    await Promise.all([fetchCredits(), fetchDashboard()]);
-  }, [fetchCredits, fetchDashboard]);
+  }, [fetchCreditsIfUnlocked, notify]);
 
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    void fetchDashboard();
+  }, [fetchDashboard]);
 
-  const handleGlobalExport = (format: 'csv' | 'xlsx') => {
-    window.location.href = `/api/export?format=${format}`;
+  const handleToggleLinkedin = async (
+    enable: boolean,
+    confirmedDisableExtension = false
+  ) => {
+    setUpdatingSettings(true);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          linkedinEnabled: enable,
+          confirmedDisableExtension,
+        }),
+      });
+      const data = (await res.json()) as SystemSettingsState & { error?: string };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      notify(
+        'success',
+        enable
+          ? UI_CONFIG.messages.linkedinUnlockedSuccess
+          : UI_CONFIG.messages.linkedinLockedSuccess
+      );
+      await fetchDashboard();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setUpdatingSettings(false);
+    }
+  };
+
+  const handleExportLiveXlsx = () => {
+    window.location.href = '/api/export?format=xlsx&statusMode=live_only';
+  };
+
+  const handleCopyLiveGmails = async () => {
+    const liveList = dashboard.gmailContacts
+      .filter((c) => c.isLive)
+      .map((c) => c.email);
+    const fallbackList =
+      liveList.length > 0
+        ? liveList
+        : dashboard.gmailContacts
+            .filter((c) => c.verifyStatus !== 'INVALID')
+            .map((c) => c.email);
+
+    const unique = Array.from(new Set(fallbackList));
+    if (unique.length === 0) {
+      notify('error', UI_CONFIG.gmailVault.empty);
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(unique.join('\n'));
+      notify('success', `${UI_CONFIG.messages.copiedEmails} (${unique.length})`);
+    } catch {
+      notify('error', UI_CONFIG.errors.genericError);
+    }
   };
 
   const tabItems: Array<{ key: TabKey; label: string }> = [
-    { key: 'zoneControl', label: UI_CONFIG.tabs.zoneControl },
-    { key: 'dryRunApprove', label: UI_CONFIG.tabs.dryRunApprove },
-    { key: 'leadsTable', label: UI_CONFIG.tabs.leadsTable },
-    { key: 'jobsRollback', label: UI_CONFIG.tabs.jobsRollback },
+    { key: 'autopilot', label: UI_CONFIG.tabs.autopilot },
+    { key: 'gmailVault', label: UI_CONFIG.tabs.gmailVault },
+    { key: 'vipAdmin', label: UI_CONFIG.tabs.vipAdmin },
   ];
 
   return (
     <div className="min-h-screen bg-[#F8FAFC]">
       <HeaderBar
-        credits={credits}
-        loadingCredits={loadingCredits}
+        stats={dashboard.stats}
+        settings={dashboard.settings}
+        updatingSettings={updatingSettings}
         refreshingDashboard={refreshingDashboard}
-        onRefreshCredits={() => void fetchCredits()}
-        onRefreshDashboard={() => void refreshAll()}
-        onExport={handleGlobalExport}
+        onToggleLinkedin={handleToggleLinkedin}
+        onRefreshDashboard={() => void fetchDashboard()}
+        onCopyLiveGmails={() => void handleCopyLiveGmails()}
+        onExportLiveXlsx={handleExportLiveXlsx}
       />
 
       <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6">
@@ -146,7 +201,6 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Navigation Tabs */}
         <nav
           aria-label="Pipeline tabs"
           className="touch-scroll-x mb-5 flex gap-2 overflow-x-auto pb-1"
@@ -170,40 +224,35 @@ export default function HomePage() {
           })}
         </nav>
 
-        {activeTab === 'zoneControl' && (
-          <ZoneControlTab
-            stats={dashboard.stats}
-            companies={dashboard.companies}
+        {activeTab === 'autopilot' && (
+          <AutopilotTab
+            linkedinEnabled={dashboard.settings.linkedinEnabled}
             selectedZones={selectedZones}
             onChangeSelectedZones={setSelectedZones}
-            onActionComplete={refreshAll}
+            onActionComplete={fetchDashboard}
+            onOpenGmailVault={() => setActiveTab('gmailVault')}
             onNotify={notify}
           />
         )}
 
-        {activeTab === 'dryRunApprove' && (
-          <DryRunApproveTab
-            refreshToken={refreshToken}
-            onActionComplete={refreshAll}
+        {activeTab === 'gmailVault' && (
+          <GmailVaultTab
+            linkedinEnabled={dashboard.settings.linkedinEnabled}
+            gmailContacts={dashboard.gmailContacts}
+            unverifiedCount={dashboard.stats.unverifiedGmails}
+            onActionComplete={fetchDashboard}
             onNotify={notify}
           />
         )}
 
-        {activeTab === 'leadsTable' && (
-          <LeadsTableTab
+        {activeTab === 'vipAdmin' && (
+          <VipSignalHireAdminTab
+            linkedinEnabled={dashboard.settings.linkedinEnabled}
+            credits={credits}
             leads={dashboard.leads}
-            onActionComplete={refreshAll}
-            onNotify={notify}
-          />
-        )}
-
-        {activeTab === 'jobsRollback' && (
-          <JobsRollbackTab
-            mode={dashboard.mode}
-            jobs={dashboard.jobs}
-            webhooks={dashboard.webhooks}
+            companies={dashboard.companies}
             runs={dashboard.runs}
-            onActionComplete={refreshAll}
+            onActionComplete={fetchDashboard}
             onNotify={notify}
           />
         )}

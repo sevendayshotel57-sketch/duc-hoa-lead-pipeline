@@ -1,14 +1,16 @@
 import ExcelJS from 'exceljs';
 import { prisma } from '@/lib/prisma';
-import { getZoneByCode } from '@/config/duc-hoa-zones';
+import { ALL_ZONES, getZoneByCode } from '@/config/duc-hoa-zones';
 import { UI_CONFIG } from '@/config/ui-config';
 
+export type VaultStatusMode = 'all_valid' | 'live_only' | 'syntax_mx' | 'invalid' | 'all';
+
 export interface ExportFilters {
+  statusMode?: VaultStatusMode;
+  clusterCode?: string;
   zoneCode?: string;
-  segment?: string;
-  enrichStatus?: string;
-  emailVerifyStatus?: string;
-  onlyReady?: boolean;
+  department?: string;
+  sourceEngine?: string;
   search?: string;
 }
 
@@ -20,83 +22,114 @@ function csvEscape(value: string): string {
   return safe;
 }
 
-async function queryFilteredLeads(filters: ExportFilters) {
+async function queryFilteredRows(filters: ExportFilters): Promise<string[][]> {
   const where: Record<string, unknown> = {};
-  if (filters.zoneCode) where.zoneCode = filters.zoneCode;
-  if (filters.segment) where.segment = filters.segment;
-  if (filters.enrichStatus) where.enrichStatus = filters.enrichStatus;
-  if (filters.emailVerifyStatus) where.emailVerifyStatus = filters.emailVerifyStatus;
-  if (filters.onlyReady) where.readyForOutreach = true;
 
-  const leads = await prisma.lead.findMany({
-    where,
-    include: { company: true },
-    orderBy: [{ readyForOutreach: 'desc' }, { segment: 'asc' }, { createdAt: 'desc' }],
-  });
-
-  if (!filters.search?.trim()) {
-    return leads;
+  if (filters.zoneCode) {
+    where.zoneCode = filters.zoneCode;
+  } else if (filters.clusterCode) {
+    const clusterZoneCodes = ALL_ZONES.filter(
+      (z) => z.clusterCode === filters.clusterCode
+    ).map((z) => z.code);
+    if (clusterZoneCodes.length > 0) {
+      where.zoneCode = { in: clusterZoneCodes };
+    }
   }
 
-  const term = filters.search.trim().toLowerCase();
-  return leads.filter((l) => {
-    const haystack = [
-      l.fullName,
-      l.jobTitle || '',
-      l.companyNameRef,
-      l.personalGmail || '',
-      l.workEmail || '',
-      l.personalPhone || '',
-    ]
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(term);
-  });
-}
+  if (filters.department) where.department = filters.department;
+  if (filters.sourceEngine) where.sourceEngine = filters.sourceEngine;
 
-function mapLeadToExportRow(lead: Awaited<ReturnType<typeof queryFilteredLeads>>[number]) {
-  const zoneName = getZoneByCode(lead.zoneCode)?.name || lead.zoneCode;
-  return [
-    lead.fullName,
-    lead.jobTitle || '',
-    UI_CONFIG.statusLabels.segment[lead.segment] || lead.segment,
-    lead.company?.rawName || lead.companyNameRef,
-    zoneName,
-    lead.personalGmail || '',
-    lead.workEmail || '',
-    lead.personalPhone || '',
-    UI_CONFIG.statusLabels.emailVerifyStatus[lead.emailVerifyStatus] || lead.emailVerifyStatus,
-    lead.readyForOutreach ? 'Có' : 'Không',
-    UI_CONFIG.statusLabels.enrichStatus[lead.enrichStatus] || lead.enrichStatus,
-    UI_CONFIG.statusLabels.source[lead.source] || lead.source,
-    lead.linkedinUrl,
-    lead.runId,
-    lead.createdAt.toISOString(),
-  ];
+  const mode = filters.statusMode || 'all_valid';
+  if (mode === 'live_only') {
+    where.isLive = true;
+  } else if (mode === 'syntax_mx') {
+    where.verifyStatus = { in: ['VALID', 'SYNTAX_MX_OK'] };
+  } else if (mode === 'invalid') {
+    where.verifyStatus = 'INVALID';
+  } else if (mode === 'all_valid') {
+    where.verifyStatus = { not: 'INVALID' };
+  }
+
+  const contacts = await prisma.gmailContact.findMany({
+    where,
+    include: {
+      company: {
+        select: {
+          rawName: true,
+          address: true,
+        },
+      },
+    },
+    orderBy: [{ isLive: 'desc' }, { updatedAt: 'desc' }],
+  });
+
+  const term = filters.search?.trim().toLowerCase() || '';
+  const filtered = term
+    ? contacts.filter((c) =>
+        [
+          c.email,
+          c.companyName || '',
+          c.company?.rawName || '',
+          c.addressSnippet || '',
+          c.company?.address || '',
+          c.contactPerson || '',
+          c.department || c.roleOrDepartment || '',
+          c.phone || '',
+          c.workEmailBackup || '',
+          c.evidenceSnippet || '',
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(term)
+      )
+    : contacts;
+
+  return filtered.map((c) => {
+    const zoneName = getZoneByCode(c.zoneCode)?.name || c.zoneCode;
+    return [
+      c.email,
+      UI_CONFIG.statusLabels.verifyStatus[c.verifyStatus] || c.verifyStatus,
+      UI_CONFIG.statusLabels.verifyMethod[c.verifyMethod] || c.verifyMethod,
+      c.verifyNote || '',
+      c.company?.rawName || c.companyName || '',
+      zoneName,
+      c.addressSnippet || c.company?.address || '',
+      c.contactPerson || '',
+      c.department || c.roleOrDepartment || '',
+      c.phone || '',
+      c.workEmailBackup || '',
+      UI_CONFIG.statusLabels.sourceEngine[c.sourceEngine] || c.sourceEngine,
+      c.sourceDomain || '',
+      c.sourceUrl || '',
+      c.evidenceSnippet || '',
+      c.verifiedAt ? c.verifiedAt.toISOString() : '',
+    ];
+  });
 }
 
 export async function generateExportBuffer(
   filters: ExportFilters,
   format: 'csv' | 'xlsx'
 ): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
-  const leads = await queryFilteredLeads(filters);
+  const rows = await queryFilteredRows(filters);
   const cols = UI_CONFIG.exportColumns;
   const headers = [
-    cols.fullName,
-    cols.jobTitle,
-    cols.segment,
+    cols.email,
+    cols.verifyStatus,
+    cols.verifyMethod,
+    cols.verifyNote,
     cols.companyName,
     cols.zoneName,
-    cols.personalGmail,
-    cols.workEmail,
-    cols.personalPhone,
-    cols.emailVerifyStatus,
-    cols.readyForOutreach,
-    cols.enrichStatus,
-    cols.source,
-    cols.linkedinUrl,
-    cols.runId,
-    cols.createdAt,
+    cols.addressSnippet,
+    cols.contactPerson,
+    cols.department,
+    cols.phone,
+    cols.workEmailBackup,
+    cols.sourceEngine,
+    cols.sourceDomain,
+    cols.sourceUrl,
+    cols.evidenceSnippet,
+    cols.verifiedAt,
   ];
 
   const dateTag = new Date().toISOString().slice(0, 10);
@@ -104,21 +137,20 @@ export async function generateExportBuffer(
   if (format === 'csv') {
     const lines = [
       headers.map(csvEscape).join(','),
-      ...leads.map((l) => mapLeadToExportRow(l).map((v) => csvEscape(String(v))).join(',')),
+      ...rows.map((r) => r.map((v) => csvEscape(String(v))).join(',')),
     ];
-    // Prepend UTF-8 BOM so Windows Excel renders Vietnamese cleanly
     const csvContent = `\uFEFF${lines.join('\r\n')}`;
     return {
       buffer: Buffer.from(csvContent, 'utf8'),
       contentType: 'text/csv; charset=utf-8',
-      filename: `duc-hoa-leads-${dateTag}.csv`,
+      filename: `duc-hoa-gmails-${dateTag}.csv`,
     };
   }
 
   const workbook = new ExcelJS.Workbook();
   workbook.creator = UI_CONFIG.app.title;
   workbook.created = new Date();
-  const sheet = workbook.addWorksheet('Duc Hoa Leads', {
+  const sheet = workbook.addWorksheet('Kho Gmail Duc Hoa', {
     views: [{ state: 'frozen', ySplit: 1 }],
   });
 
@@ -131,11 +163,11 @@ export async function generateExportBuffer(
   };
   headerRow.alignment = { vertical: 'middle' };
 
-  for (const lead of leads) {
-    sheet.addRow(mapLeadToExportRow(lead));
+  for (const row of rows) {
+    sheet.addRow(row);
   }
 
-  const widths = [24, 26, 18, 34, 28, 30, 28, 16, 18, 14, 18, 18, 42, 36, 24];
+  const widths = [30, 18, 22, 36, 34, 24, 34, 22, 24, 16, 26, 26, 22, 40, 44, 24];
   widths.forEach((w, idx) => {
     const col = sheet.getColumn(idx + 1);
     col.width = w;
@@ -145,6 +177,6 @@ export async function generateExportBuffer(
   return {
     buffer: Buffer.from(arrayBuffer),
     contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    filename: `duc-hoa-leads-${dateTag}.xlsx`,
+    filename: `duc-hoa-gmails-${dateTag}.xlsx`,
   };
 }

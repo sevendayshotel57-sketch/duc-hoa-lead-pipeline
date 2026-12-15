@@ -7,6 +7,28 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+model SystemSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model SearchQueryCache {
+  id              String   @id @default(uuid())
+  queryHash       String   @unique
+  engine          String
+  zoneCode        String
+  queryText       String
+  page            Int
+  urlsCrawled     Int      @default(0)
+  gmailsExtracted Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  @@index([engine])
+  @@index([zoneCode])
+  @@index([createdAt])
+}
+
 model PipelineRun {
   id            String   @id @default(uuid())
   stage         String
@@ -22,27 +44,72 @@ model PipelineRun {
 }
 
 model Company {
-  id                 String   @id @default(uuid())
-  placeId            String   @unique
+  id                 String         @id @default(uuid())
+  placeId            String         @unique
   runId              String
   zoneCode           String
   rawName            String
   normalizedName     String
+  coreBrand          String?
   englishName        String?
   address            String?
+  googleMapsUrl      String?
   phone              String?
   website            String?
   websiteDomain      String?
+  websiteStatus      String         @default("UNCHECKED")
   publicGmail        String?
   linkedinCompanyUrl String?
-  status             String   @default("MAPS_SYNCED")
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  lastCrawledAt      DateTime?
+  status             String         @default("MAPS_SYNCED")
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
   leads              Lead[]
+  gmailContacts      GmailContact[]
 
   @@index([runId])
   @@index([zoneCode])
   @@index([status])
+  @@index([websiteStatus])
+}
+
+model GmailContact {
+  id               String    @id @default(uuid())
+  canonicalGmail   String    @unique
+  email            String
+  zoneCode         String
+  companyId        String?
+  company          Company?  @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  companyName      String?
+  contactPerson    String?
+  roleOrDepartment String?
+  department       String?
+  phone            String?
+  workEmailBackup  String?
+  addressSnippet   String?
+  sourceType       String    @default("MAPS_WEBSITE")
+  sourceEngine     String    @default("MAPS_COMPANY_WEB")
+  sourceDomain     String?
+  sourceUrl        String?
+  evidenceSnippet  String?
+  verifyStatus     String    @default("UNVERIFIED")
+  verifyMethod     String    @default("NONE")
+  verifyNote       String?
+  isLive           Boolean   @default(false)
+  runId            String?
+  verifiedAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([zoneCode])
+  @@index([companyId])
+  @@index([sourceType])
+  @@index([sourceEngine])
+  @@index([department])
+  @@index([sourceDomain])
+  @@index([verifyStatus])
+  @@index([isLive])
+  @@index([runId])
 }
 
 model Lead {
@@ -104,4 +171,18 @@ model WebhookEvent {
 
   @@index([processed])
   @@index([receivedAt])
+}
+
+model RejectedRecord {
+  id              String   @id @default(uuid())
+  runId           String
+  stage           String
+  rawTitle        String
+  rawAddressOrUrl String
+  rejectReason    String
+  createdAt       DateTime @default(now())
+
+  @@index([runId])
+  @@index([stage])
+  @@index([createdAt])
 }

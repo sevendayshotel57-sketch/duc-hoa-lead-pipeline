@@ -8,10 +8,14 @@ export interface RollbackResult {
   previousStatus: string;
   companiesAffected: number;
   leadsAffected: number;
+  gmailContactsAffected: number;
   protectedEnrichedLeads: number;
+  protectedGmailContacts: number;
   warning: string | null;
   statusAfter: string;
 }
+
+const PROTECTED_GMAIL_SOURCES = ['SIGNALHIRE_API', 'MANUAL_EXTENSION'];
 
 export async function rollbackPipelineRun(
   runId: string,
@@ -22,7 +26,13 @@ export async function rollbackPipelineRun(
     throw new Error(UI_CONFIG.errors.runNotFound);
   }
 
-  const [companiesAffected, leadsToDeleteCount, protectedEnrichedLeads] = await Promise.all([
+  const [
+    companiesAffected,
+    leadsToDeleteCount,
+    protectedEnrichedLeads,
+    gmailContactsAffected,
+    protectedGmailContacts,
+  ] = await Promise.all([
     prisma.company.count({ where: { runId } }),
     prisma.lead.count({
       where: {
@@ -36,11 +46,24 @@ export async function rollbackPipelineRun(
         enrichStatus: 'ENRICHED',
       },
     }),
+    prisma.gmailContact.count({
+      where: {
+        runId,
+        sourceType: { notIn: PROTECTED_GMAIL_SOURCES },
+      },
+    }),
+    prisma.gmailContact.count({
+      where: {
+        runId,
+        sourceType: { in: PROTECTED_GMAIL_SOURCES },
+      },
+    }),
   ]);
 
+  const totalProtected = protectedEnrichedLeads + protectedGmailContacts;
   const warning =
-    protectedEnrichedLeads > 0
-      ? `Có ${protectedEnrichedLeads} hồ sơ đã ENRICHED thuộc đợt chạy này và sẽ được giữ nguyên tuyệt đối để bảo toàn dữ liệu đã tốn credit.`
+    totalProtected > 0
+      ? `Có ${protectedEnrichedLeads} Lead VIP và ${protectedGmailContacts} Gmail VIP (SignalHire/Extension) thuộc đợt chạy này sẽ được giữ nguyên tuyệt đối.`
       : null;
 
   if (dryRun) {
@@ -51,7 +74,9 @@ export async function rollbackPipelineRun(
       previousStatus: run.status,
       companiesAffected,
       leadsAffected: leadsToDeleteCount,
+      gmailContactsAffected,
       protectedEnrichedLeads,
+      protectedGmailContacts,
       warning,
       statusAfter: run.status,
     };
@@ -72,7 +97,13 @@ export async function rollbackPipelineRun(
       },
     });
 
-    // FK companyId on Lead has onDelete: SetNull, so deleting companies preserves ENRICHED leads safely
+    const deletedGmails = await tx.gmailContact.deleteMany({
+      where: {
+        runId,
+        sourceType: { notIn: PROTECTED_GMAIL_SOURCES },
+      },
+    });
+
     const deletedCompanies = await tx.company.deleteMany({
       where: { runId },
     });
@@ -86,7 +117,9 @@ export async function rollbackPipelineRun(
           rolledBackAt: new Date().toISOString(),
           rollbackDeletedCompanies: deletedCompanies.count,
           rollbackDeletedLeads: deletedLeads.count,
+          rollbackDeletedGmails: deletedGmails.count,
           rollbackProtectedEnrichedLeads: protectedEnrichedLeads,
+          rollbackProtectedGmails: protectedGmailContacts,
         }),
       },
     });
@@ -94,6 +127,7 @@ export async function rollbackPipelineRun(
     return {
       deletedCompanies: deletedCompanies.count,
       deletedLeads: deletedLeads.count,
+      deletedGmails: deletedGmails.count,
       statusAfter: updatedRun.status,
     };
   });
@@ -105,7 +139,9 @@ export async function rollbackPipelineRun(
     previousStatus: run.status,
     companiesAffected: result.deletedCompanies,
     leadsAffected: result.deletedLeads,
+    gmailContactsAffected: result.deletedGmails,
     protectedEnrichedLeads,
+    protectedGmailContacts,
     warning,
     statusAfter: result.statusAfter,
   };

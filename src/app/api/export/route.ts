@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { generateExportBuffer } from '@/services/export.service';
+import { generateExportBuffer, type VaultStatusMode } from '@/services/export.service';
 
 export const dynamic = 'force-dynamic';
+
+const VALID_MODES = new Set<VaultStatusMode>([
+  'all_valid',
+  'live_only',
+  'syntax_mx',
+  'invalid',
+  'all',
+]);
 
 export async function GET(request: NextRequest) {
   try {
@@ -9,13 +17,16 @@ export async function GET(request: NextRequest) {
     const formatParam = (searchParams.get('format') || 'xlsx').toLowerCase();
     const format: 'csv' | 'xlsx' = formatParam === 'csv' ? 'csv' : 'xlsx';
 
+    const rawMode = (searchParams.get('statusMode') || 'all_valid') as VaultStatusMode;
+    const statusMode: VaultStatusMode = VALID_MODES.has(rawMode) ? rawMode : 'all_valid';
+
     const { buffer, contentType, filename } = await generateExportBuffer(
       {
+        statusMode,
+        clusterCode: searchParams.get('clusterCode') || undefined,
         zoneCode: searchParams.get('zoneCode') || undefined,
-        segment: searchParams.get('segment') || undefined,
-        enrichStatus: searchParams.get('enrichStatus') || undefined,
-        emailVerifyStatus: searchParams.get('emailVerifyStatus') || undefined,
-        onlyReady: searchParams.get('onlyReady') === 'true',
+        department: searchParams.get('department') || undefined,
+        sourceEngine: searchParams.get('sourceEngine') || undefined,
         search: searchParams.get('search') || undefined,
       },
       format
