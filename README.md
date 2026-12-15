@@ -89,3 +89,4 @@ Trước khi đổi `MOCK_EXTERNAL_APIS="false"`, hãy kiểm tra đủ các m�
 - [ ] Bấm nút **Làm mới** bên cạnh badge **Credit SignalHire** trên giao diện để xác nhận số dư thực tế.
 - [ ] Khi chạy Pilot thật lần đầu cho **KCN Tân Đức** & **KCN Xuyên Á**, ưu tiên lọc **Chỉ chọn toàn bộ P1** ở bảng Dry-run và test lô nhỏ (10-20 hồ sơ) trước khi gửi lô 100 hồ sơ.
 "# duc-hoa-lead-pipeline" 
+"# duc-hoa-lead-pipeline" 
