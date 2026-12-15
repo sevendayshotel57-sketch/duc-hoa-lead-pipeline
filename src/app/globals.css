@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  background-color: #f8fafc;
+  color: #0f172a;
+  overflow-x: hidden;
+}
+
+body {
+  padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+}
+
+/* Prevent iOS Safari automatic viewport zoom when focusing inputs/selects */
+input,
+select,
+textarea {
+  font-size: 16px;
+}
+
+.touch-scroll-x {
+  -webkit-overflow-scrolling: touch;
+}

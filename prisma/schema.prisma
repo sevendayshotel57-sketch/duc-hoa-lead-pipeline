@@ -1,0 +1,107 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model PipelineRun {
+  id            String   @id @default(uuid())
+  stage         String
+  zoneCodesJson String
+  status        String   @default("RUNNING")
+  summaryJson   String   @default("{}")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([stage])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Company {
+  id                 String   @id @default(uuid())
+  placeId            String   @unique
+  runId              String
+  zoneCode           String
+  rawName            String
+  normalizedName     String
+  englishName        String?
+  address            String?
+  phone              String?
+  website            String?
+  websiteDomain      String?
+  publicGmail        String?
+  linkedinCompanyUrl String?
+  status             String   @default("MAPS_SYNCED")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  leads              Lead[]
+
+  @@index([runId])
+  @@index([zoneCode])
+  @@index([status])
+}
+
+model Lead {
+  id                String   @id @default(uuid())
+  linkedinUrl       String   @unique
+  companyId         String?
+  company           Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  runId             String
+  zoneCode          String
+  companyNameRef    String
+  fullName          String
+  headline          String?
+  jobTitle          String?
+  segment           String
+  signalhireUid     String?
+  personalGmail     String?
+  workEmail         String?
+  personalPhone     String?
+  emailVerifyStatus String   @default("UNVERIFIED")
+  source            String
+  enrichStatus      String   @default("PENDING")
+  readyForOutreach  Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([runId])
+  @@index([zoneCode])
+  @@index([segment])
+  @@index([enrichStatus])
+  @@index([emailVerifyStatus])
+  @@index([companyId])
+}
+
+model EnrichmentJob {
+  id            String   @id @default(uuid())
+  requestId     String   @unique
+  runId         String
+  batchSize     Int
+  leadIdsJson   String
+  status        String   @default("SUBMITTED")
+  creditsBefore Int?
+  creditsAfter  Int?
+  errorMessage  String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([runId])
+  @@index([status])
+}
+
+model WebhookEvent {
+  id          String    @id @default(uuid())
+  requestId   String    @unique
+  rawPayload  String
+  processed   Boolean   @default(false)
+  errorLog    String?
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+
+  @@index([processed])
+  @@index([receivedAt])
+}
