@@ -216,6 +216,16 @@ export interface ImportCommitResult {
 
 export type TurboSpeedProfileKey = 'STANDARD' | 'TURBO' | 'MAX_THROUGHPUT';
 
+export type Tv247PaceModeKey = 'SINGLE_MACHINE' | 'MULTI_MACHINE_SAFE';
+
+export interface Tv247HealthStatus {
+  status: 'ONLINE' | 'SLOW' | 'UPSTREAM_502';
+  statusCode: number;
+  latencyMs: number;
+  pendingWebsitesCount: number;
+  recommendation: string;
+}
+
 export type TurboEngineRunState =
   | 'IDLE'
   | 'RUNNING'
@@ -230,6 +240,9 @@ export interface TurboEngineStatus {
   mode: 'FULL_PIPELINE' | 'PENDING_ONLY';
   batchId: string | null;
   speedProfile: TurboSpeedProfileKey;
+  tv247PaceMode: Tv247PaceModeKey;
+  tv247CooldownActive: boolean;
+  tv247CooldownMessage: string | null;
   earlyExitOnEmail: boolean;
   skipVerification: boolean;
   currentScopeLabel: string;

@@ -9,7 +9,9 @@ import {
   clearDnsAliveCache,
   fastFetchHtml,
   fetchHtmlSmart,
+  fetchTv247Resilient,
   sleep,
+  tv247OriginGate,
 } from '../src/lib/async-queue';
 import {
   classifyAndNormalizeAnyEmail,
@@ -19,6 +21,7 @@ import {
   validateGoogleAccountPolicy,
 } from '../src/lib/email-extractor';
 import {
+  buildNormalizedTv247PageUrl,
   getTaxonomyGrouped,
   parseTrangVang247Url,
   previewTrangVang247,
@@ -489,7 +492,116 @@ async function main() {
     `7. PASS: Turbo Streaming (SQLite WAL=${walMode}, DNS Fast-Fail=${dnsDeadMs}ms, PDF 0-byte abort, 220KB cap, Early-Exit & 3-Lane Overlap).`
   );
 
-  console.log('\n=== TAT CA 7 NHOM NGHIEM THU DA DAT 100% ===');
+  // 8. Asymmetric tv247OriginGate, HTTP 502 Exponential Backoff + Connection: close & URL Pagination
+  const normPageUrl = buildNormalizedTv247PageUrl(
+    'https://trangvang247.com/tim-kiem?province=ho-chi-minh&category=xay-dung',
+    4
+  );
+  assert.equal(
+    normPageUrl,
+    'https://trangvang247.com/tim-kiem?province=ho-chi-minh&category=xay-dung&page=4'
+  );
+  assert.equal((normPageUrl.match(/\?/g) || []).length, 1);
+
+  tv247OriginGate.resetThrottleForTest();
+  tv247OriginGate.setMode('SINGLE_MACHINE');
+  let curActive1 = 0;
+  let maxActive1 = 0;
+  await Promise.all(
+    Array.from({ length: 8 }, () =>
+      tv247OriginGate.schedule(
+        async () => {
+          curActive1 += 1;
+          if (curActive1 > maxActive1) maxActive1 = curActive1;
+          await sleep(15);
+          curActive1 -= 1;
+        },
+        { minDelayOverrideMs: 5, maxDelayOverrideMs: 10 }
+      )
+    )
+  );
+  assert.ok(maxActive1 <= 2, `SINGLE_MACHINE khong duoc vuot qua 2 luong (thuc te ${maxActive1})`);
+
+  tv247OriginGate.setMode('MULTI_MACHINE_SAFE');
+  let curActive2 = 0;
+  let maxActive2 = 0;
+  await Promise.all(
+    Array.from({ length: 6 }, () =>
+      tv247OriginGate.schedule(
+        async () => {
+          curActive2 += 1;
+          if (curActive2 > maxActive2) maxActive2 = curActive2;
+          await sleep(15);
+          curActive2 -= 1;
+        },
+        { minDelayOverrideMs: 5, maxDelayOverrideMs: 10 }
+      )
+    )
+  );
+  assert.equal(maxActive2, 1, `MULTI_MACHINE_SAFE phai khoa cung 1 luong (thuc te ${maxActive2})`);
+
+  tv247OriginGate.resetThrottleForTest();
+  tv247OriginGate.setMode('SINGLE_MACHINE');
+
+  const recordedConnections: string[] = [];
+  let attemptCounter = 0;
+  const gatewayServer = http.createServer((req, res) => {
+    attemptCounter += 1;
+    recordedConnections.push(String(req.headers.connection || ''));
+    if (attemptCounter <= 2) {
+      res.writeHead(502, { 'Content-Type': 'text/html' });
+      res.end('<html><body>502 Bad Gateway</body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, attempt: attemptCounter }));
+  });
+
+  await new Promise<void>((resolve) => gatewayServer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = gatewayServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const retryLogs: string[] = [];
+
+    const res502 = await fetchTv247Resilient(`http://127.0.0.1:${port}/api/search?page=2`, {
+      expectJson: true,
+      maxRetries: 4,
+      retryDelaysMs: [25, 40, 60, 80],
+      minGateDelayOverrideMs: 5,
+      maxGateDelayOverrideMs: 10,
+      onRetryLog: (msg) => retryLogs.push(msg),
+    });
+
+    assert.equal(res502.ok, true);
+    assert.equal(res502.status, 200);
+    assert.equal(res502.attempts, 3, 'Phai thanh cong o lan thu 3 sau 2 lan 502');
+    assert.equal(res502.usedConnectionClose, true);
+    assert.equal(res502.upstreamOverloaded, true);
+    assert.equal(recordedConnections[1], 'close', 'Lan retry 1 phai ep Connection: close');
+    assert.equal(recordedConnections[2], 'close', 'Lan retry 2 phai ep Connection: close');
+    assert.ok(retryLogs.length === 2, 'Phai ghi 2 dong log retry 502');
+
+    const gateState = tv247OriginGate.getState();
+    assert.equal(gateState.isThrottled, true, 'Sau khi gap 502 phai bat Adaptive Throttling');
+    assert.equal(gateState.effectiveConcurrency, 1, 'Sau khi gap 502 phai ha concurrency ve 1');
+  } finally {
+    tv247OriginGate.resetThrottleForTest();
+    tv247OriginGate.setMode('SINGLE_MACHINE');
+    await new Promise<void>((resolve) => gatewayServer.close(() => resolve()));
+  }
+
+  const [finalSitesCount, finalEmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(finalSitesCount, sitesBefore);
+  assert.equal(finalEmailsCount, emailsBefore);
+
+  console.log(
+    `8. PASS: TV247 Anti-502 (Single=${maxActive1}<=2, Multi=${maxActive2}==1, 502 Backoff + Connection: close + Adaptive Throttle + DB intact ${finalSitesCount}/${finalEmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 8 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

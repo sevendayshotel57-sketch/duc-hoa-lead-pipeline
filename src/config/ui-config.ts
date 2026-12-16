@@ -25,37 +25,62 @@ export interface TurboSpeedProfileConfig {
   gmailVerifyConcurrency: number;
 }
 
+export type Tv247PaceModeId = 'SINGLE_MACHINE' | 'MULTI_MACHINE_SAFE';
+
+export interface Tv247PaceModeConfig {
+  id: Tv247PaceModeId;
+  label: string;
+  description: string;
+}
+
+export const TV247_PACE_MODES: Record<Tv247PaceModeId, Tv247PaceModeConfig> = {
+  SINGLE_MACHINE: {
+    id: 'SINGLE_MACHINE',
+    label: 'Nhịp chuẩn 1 máy (Tối đa 2 luồng TV247 + 32/50 luồng Website)',
+    description:
+      'Khóa tối đa 2 kết nối đồng thời có giãn nhịp 450-850ms tới trangvang247.com, vẫn cào tối đa 15/32/50 website song song.',
+  },
+  MULTI_MACHINE_SAFE: {
+    id: 'MULTI_MACHINE_SAFE',
+    label: 'An toàn Đa máy chung Wi-Fi (1 luồng TV247 giãn nhịp chống 502 + 32/50 luồng Website)',
+    description:
+      'Khuyên dùng khi bật 2-5 máy chung mạng IP WAN: đi từng trang tuần tự cách 1.1-1.8s để tránh quá tải HTTP 502 trên trangvang247.com.',
+  },
+};
+
 export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfileConfig> = {
   STANDARD: {
     id: 'STANDARD',
-    label: 'Mức 1: Tiêu chuẩn - Máy yếu (15 luồng Web, 3 luồng Trang)',
-    shortLabel: 'Máy yếu (15 luồng)',
-    description: 'Nhẹ CPU và băng thông, ổn định trên máy văn phòng cấu hình thấp.',
+    label: 'Mức 1: Tiêu chuẩn - Máy yếu (15 luồng Website)',
+    shortLabel: 'Máy yếu (15 luồng Web)',
+    description: 'Nhẹ CPU và băng thông (15 luồng Website độc lập, Làn 1 khóa 1-2 luồng chống 502).',
     websiteConcurrency: 15,
-    pageConcurrency: 3,
-    detailConcurrency: 6,
+    pageConcurrency: 2,
+    detailConcurrency: 2,
     corpVerifyConcurrency: 10,
     gmailVerifyConcurrency: 2,
   },
   TURBO: {
     id: 'TURBO',
-    label: 'Mức 2: Turbo Mặc định (32 luồng Web, 4 luồng Trang)',
-    shortLabel: 'Turbo (32 luồng)',
-    description: 'Gối đầu 3 làn cân bằng tối đa tốc độ thu thập và độ ổn định 24/7.',
+    label: 'Mức 2: Turbo Mặc định (32 luồng Website)',
+    shortLabel: 'Turbo (32 luồng Web)',
+    description:
+      'Gối đầu 3 làn bất đối xứng: Làn 1 điều tiết 1-2 luồng chống 502, Làn 2 chạy 32 luồng Website.',
     websiteConcurrency: 32,
-    pageConcurrency: 4,
-    detailConcurrency: 10,
+    pageConcurrency: 2,
+    detailConcurrency: 2,
     corpVerifyConcurrency: 15,
     gmailVerifyConcurrency: 2,
   },
   MAX_THROUGHPUT: {
     id: 'MAX_THROUGHPUT',
-    label: 'Mức 3: Tối đa công suất - Máy mạnh (50 luồng Web, 6 luồng Trang)',
-    shortLabel: 'Tối đa (50 luồng)',
-    description: 'Tốc độ cao nhất cho máy khỏe, mạng cáp quang ổn định.',
+    label: 'Mức 3: Tối đa công suất - Máy mạnh (50 luồng Website)',
+    shortLabel: 'Tối đa (50 luồng Web)',
+    description:
+      'Tốc độ cào 50 luồng Website song song cho máy khỏe, Làn 1 vẫn giữ nhịp an toàn chống 502.',
     websiteConcurrency: 50,
-    pageConcurrency: 6,
-    detailConcurrency: 12,
+    pageConcurrency: 2,
+    detailConcurrency: 2,
     corpVerifyConcurrency: 20,
     gmailVerifyConcurrency: 2,
   },
@@ -148,8 +173,9 @@ export const UI_CONFIG = {
     logsEmpty:
       'Chưa có nhật ký. Hãy chọn Khu vực và Danh mục (hoặc dán URL trangvang247.com) rồi bấm "Xem Thử 1 Trang Đầu" hoặc "Chạy Trọn Luồng Tự Động".',
     turbo: {
-      panelTitle: 'Cấu Hình Động Cơ Turbo Streaming (Gối Đầu 3 Làn Thời Gian Thực)',
-      speedLabel: 'Chế độ tốc độ xử lý:',
+      panelTitle: 'Cấu Hình Động Cơ Turbo Streaming (Bất Đối Xứng Chống 502 + Gối Đầu 3 Làn)',
+      speedLabel: 'Tốc độ Làn 2 (Website doanh nghiệp):',
+      paceLabel: 'Nhịp quét Làn 1 (TrangVang247 chống HTTP 502):',
       earlyExitLabel: 'Cắt sớm trang con ngay khi trang chủ đã có Email (Tăng tốc gấp 4 lần)',
       skipVerifyLabel:
         'Chế độ Máy Vệ Tinh: Bỏ qua kiểm tra Sống/Chết khi cào (Để dành sang bước sau hoặc gửi về Máy Chính)',
@@ -170,6 +196,15 @@ export const UI_CONFIG = {
         COMPLETED: 'Hoàn tất Turbo Streaming',
         STOPPED: 'Đã dừng an toàn',
         ERROR: 'Gặp lỗi khi chạy',
+      } as Record<string, string>,
+    },
+    tv247Health: {
+      checkBtn: 'Kiểm tra kết nối TrangVang247',
+      checkingBtn: 'Đang kiểm tra TV247...',
+      statusLabels: {
+        ONLINE: 'TrangVang247: Ổn định',
+        SLOW: 'TrangVang247: Phản hồi chậm',
+        UPSTREAM_502: 'TrangVang247: Đang lỗi Gateway 502',
       } as Record<string, string>,
     },
   },

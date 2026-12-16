@@ -6,6 +6,8 @@ import {
   requestGlobalStop,
   resetGlobalStop,
   sleep,
+  tv247OriginGate,
+  type Tv247PaceMode,
 } from '@/lib/async-queue';
 import {
   streamHarvestTrangVang247ForTurbo,
@@ -22,6 +24,8 @@ import type { TurboEngineRunState, TurboEngineStatus } from '@/types/tv247';
 export interface TurboStartInput {
   mode?: 'FULL_PIPELINE' | 'PENDING_ONLY';
   speedProfile?: TurboSpeedProfileId;
+  tv247PaceMode?: Tv247PaceMode;
+  useChrome9222?: boolean;
   earlyExitOnEmail?: boolean;
   skipVerification?: boolean;
   regionCodes?: string[];
@@ -38,6 +42,9 @@ interface TurboRuntimeState {
   mode: 'FULL_PIPELINE' | 'PENDING_ONLY';
   batchId: string | null;
   speedProfile: TurboSpeedProfileId;
+  tv247PaceMode: Tv247PaceMode;
+  tv247CooldownActive: boolean;
+  tv247CooldownMessage: string | null;
   earlyExitOnEmail: boolean;
   skipVerification: boolean;
   currentScopeLabel: string;
@@ -81,6 +88,9 @@ function createEmptyState(): TurboRuntimeState {
     mode: 'FULL_PIPELINE',
     batchId: null,
     speedProfile: 'TURBO',
+    tv247PaceMode: 'SINGLE_MACHINE',
+    tv247CooldownActive: false,
+    tv247CooldownMessage: null,
     earlyExitOnEmail: true,
     skipVerification: false,
     currentScopeLabel: 'Sẵn sàng',
@@ -182,6 +192,9 @@ export function getTurboEngineStatus(): TurboEngineStatus {
     mode: rt.mode,
     batchId: rt.batchId,
     speedProfile: rt.speedProfile,
+    tv247PaceMode: rt.tv247PaceMode,
+    tv247CooldownActive: rt.tv247CooldownActive,
+    tv247CooldownMessage: rt.tv247CooldownMessage,
     earlyExitOnEmail: rt.earlyExitOnEmail,
     skipVerification: rt.skipVerification,
     currentScopeLabel: rt.currentScopeLabel,
@@ -300,6 +313,9 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       ? input.speedProfile
       : 'TURBO';
   const profile = TURBO_SPEED_PROFILES[profileId];
+  const tv247PaceMode: Tv247PaceMode =
+    input.tv247PaceMode === 'MULTI_MACHINE_SAFE' ? 'MULTI_MACHINE_SAFE' : 'SINGLE_MACHINE';
+  tv247OriginGate.setMode(tv247PaceMode);
   const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
   const earlyExitOnEmail = input.earlyExitOnEmail !== false;
   const skipVerification = Boolean(input.skipVerification);
@@ -358,6 +374,9 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
     mode,
     batchId,
     speedProfile: profile.id,
+    tv247PaceMode,
+    tv247CooldownActive: false,
+    tv247CooldownMessage: null,
     earlyExitOnEmail,
     skipVerification,
     currentScopeLabel:
@@ -518,10 +537,67 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   rt.crawlWriter = crawlWriter;
   rt.verifierPool = verifierPool;
 
+  const enqueuedSiteIds = new Set<string>();
+  const pushUniqueSitesToLane2 = (sites: TurboDiscoveredWebsiteItem[]) => {
+    const fresh: TurboDiscoveredWebsiteItem[] = [];
+    for (const s of sites) {
+      if (enqueuedSiteIds.has(s.id)) continue;
+      enqueuedSiteIds.add(s.id);
+      fresh.push(s);
+    }
+    if (fresh.length > 0) {
+      rt.lane1.websitesQueued += fresh.length;
+      lane2Queue.pushMany(fresh);
+    }
+  };
+
+  let pendingBackfillDone = false;
+  const backfillPendingSitesIntoLane2 = async () => {
+    if (pendingBackfillDone || controller.signal.aborted) return;
+    pendingBackfillDone = true;
+    try {
+      const existingPending = await prisma.businessSite.findMany({
+        where: {
+          webCrawlStatus: 'PENDING',
+          websiteUrl: { not: null },
+        },
+        orderBy: { createdAt: 'asc' },
+        take: 2000,
+      });
+      const items: TurboDiscoveredWebsiteItem[] = existingPending
+        .filter((s): s is typeof s & { websiteUrl: string } => Boolean(s.websiteUrl))
+        .map((s) => ({
+          id: s.id,
+          batchId: s.batchId,
+          companyName: s.companyName,
+          regionName: s.regionName,
+          categoryName: s.categoryName,
+          phone: s.phone,
+          address: s.address,
+          websiteUrl: s.websiteUrl,
+          cleanDomain: s.cleanDomain,
+          workEmailsNote: s.workEmailsNote,
+        }));
+      const before = enqueuedSiteIds.size;
+      pushUniqueSitesToLane2(items);
+      const added = enqueuedSiteIds.size - before;
+      if (added > 0) {
+        appendTurboLog(
+          rt,
+          formatTimeLog(
+            `[LÀN 2 ĐỘC LẬP] Nạp bổ sung ${added} Website PENDING sẵn có vào ${profile.websiteConcurrency} luồng cào trong lúc chờ TrangVang247.`
+          )
+        );
+      }
+    } catch {
+      // Ignore backfill probe errors
+    }
+  };
+
   appendTurboLog(
     rt,
     formatTimeLog(
-      `[TURBO BẮT ĐẦU] ${profile.label} | EarlyExit=${earlyExitOnEmail ? 'BẬT' : 'TẮT'} | Xác thực=${skipVerification ? 'BỎ QUA (Máy vệ tinh)' : 'SONG SONG 2 LÀN'}`
+      `[TURBO BẮT ĐẦU] ${profile.label} | Nhịp TV247=${tv247PaceMode} | EarlyExit=${earlyExitOnEmail ? 'BẬT' : 'TẮT'} | Xác thực=${skipVerification ? 'BỎ QUA (Máy vệ tinh)' : 'SONG SONG 2 LÀN'}`
     )
   );
 
@@ -545,18 +621,24 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
             directUrl: combo.directUrl,
             startPage: 1,
             maxPages,
-            pageConcurrency: profile.pageConcurrency,
-            detailConcurrency: profile.detailConcurrency,
+            tv247PaceMode,
+            useChrome9222: Boolean(input.useChrome9222),
             signal: controller.signal,
             isPaused: isPausedFn,
             onLog: (line) => appendTurboLog(rt, line),
             onPageDone: ({ page, totalPages }) => {
+              rt.tv247CooldownActive = false;
+              rt.tv247CooldownMessage = null;
               rt.lane1.pagesScanned += 1;
               rt.currentScopeLabel = `${combo.label} (Trang ${page}/${totalPages})`;
             },
             onSitesDiscovered: (sites) => {
-              rt.lane1.websitesQueued += sites.length;
-              lane2Queue.pushMany(sites);
+              pushUniqueSitesToLane2(sites);
+            },
+            onUpstreamCooldown: ({ cycle, maxCycles, page, status }) => {
+              rt.tv247CooldownActive = true;
+              rt.tv247CooldownMessage = `TV247 trả HTTP ${status} ở trang ${page} - Đang nghỉ hồi phục (${cycle}/${maxCycles}). Làn 2 vẫn chạy ${profile.websiteConcurrency} luồng.`;
+              void backfillPendingSitesIntoLane2();
             },
             onDirectEmailsSaved: (directEmails) => {
               rt.lane1.directEmailsSaved += directEmails.length;
@@ -581,6 +663,9 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
               `[LÀN 1 XONG] ${combo.label}: ${res1.pagesScanned} trang, +${res1.companiesSaved} DN mới, +${res1.websitesQueued} Web đẩy sang Làn 2.`
             )
           );
+          if (res1.endedEarlyDueToUpstream502) {
+            break;
+          }
         }
       } else {
         // PENDING_ONLY mode
@@ -608,7 +693,6 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
             workEmailsNote: s.workEmailsNote,
           }));
 
-        rt.lane1.websitesQueued = queuedItems.length;
         rt.completedCombinations = 1;
         appendTurboLog(
           rt,
@@ -616,9 +700,11 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
             `[CÀO PENDING] Nạp ${queuedItems.length} Website đang chờ vào Worker Pool (${profile.websiteConcurrency} luồng).`
           )
         );
-        lane2Queue.pushMany(queuedItems);
+        pushUniqueSitesToLane2(queuedItems);
       }
 
+      rt.tv247CooldownActive = false;
+      rt.tv247CooldownMessage = null;
       rt.lane1.active = false;
       lane2Queue.markProducerDone();
       await lane2Queue.waitIdle();

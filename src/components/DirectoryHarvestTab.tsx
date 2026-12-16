@@ -5,14 +5,17 @@ import {
   APP_FEATURES,
   PRIORITY_REGION_CODES,
   TURBO_SPEED_PROFILES,
+  TV247_PACE_MODES,
   UI_CONFIG,
   type TurboSpeedProfileId,
+  type Tv247PaceModeId,
 } from '@/config/ui-config';
 import type {
   PreviewBusinessItem,
   TaxonomyItemData,
   TempChromeStatusData,
   TurboEngineStatus,
+  Tv247HealthStatus,
 } from '@/types/tv247';
 import {
   ExternalLinkIcon,
@@ -53,10 +56,14 @@ export function DirectoryHarvestTab({
 
   // Turbo Streaming controls
   const [speedProfile, setSpeedProfile] = useState<TurboSpeedProfileId>('TURBO');
+  const [tv247PaceMode, setTv247PaceMode] = useState<Tv247PaceModeId>('SINGLE_MACHINE');
   const [earlyExitOnEmail, setEarlyExitOnEmail] = useState(true);
   const [skipVerification, setSkipVerification] = useState(false);
   const [turboStatus, setTurboStatus] = useState<TurboEngineStatus | null>(null);
   const [turboActiveMode, setTurboActiveMode] = useState(false);
+
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [tv247Health, setTv247Health] = useState<Tv247HealthStatus | null>(null);
 
   const [syncingTax, setSyncingTax] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -236,6 +243,7 @@ export function DirectoryHarvestTab({
           categorySlug: directUrls[0] ? undefined : selectedCategories[0],
           keyword: keyword.trim() || undefined,
           useChrome9222,
+          tv247PaceMode,
         }),
       });
       const data = (await res.json()) as {
@@ -409,6 +417,8 @@ export function DirectoryHarvestTab({
           body: JSON.stringify({
             mode: 'FULL_PIPELINE',
             speedProfile,
+            tv247PaceMode,
+            useChrome9222,
             earlyExitOnEmail,
             skipVerification,
             regionCodes: selectedRegions,
@@ -509,6 +519,7 @@ export function DirectoryHarvestTab({
               directUrl: job.directUrl,
               page,
               useChrome9222,
+              tv247PaceMode,
             }),
           });
           const data = (await res.json()) as {
@@ -642,6 +653,20 @@ export function DirectoryHarvestTab({
     }
   };
 
+  const handleCheckTv247Health = async () => {
+    setCheckingHealth(true);
+    try {
+      const res = await fetch('/api/scraper/health-tv247', { cache: 'no-store' });
+      const data = (await res.json()) as Tv247HealthStatus & { error?: string };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setTv247Health(data);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
@@ -649,20 +674,57 @@ export function DirectoryHarvestTab({
           <h2 className="text-base font-semibold text-[#0F172A]">
             {UI_CONFIG.harvest.taxonomyTitle}
           </h2>
-          <button
-            type="button"
-            disabled={syncingTax || running}
-            onClick={() => void handleSyncClick()}
-            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
-          >
-            <RefreshIcon className={`h-4 w-4 ${syncingTax ? 'animate-spin' : ''}`} />
-            <span>
-              {syncingTax
-                ? UI_CONFIG.harvest.syncingTaxonomyBtn
-                : UI_CONFIG.harvest.syncTaxonomyBtn}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={checkingHealth}
+              onClick={() => void handleCheckTv247Health()}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-4 w-4 ${checkingHealth ? 'animate-spin' : ''}`} />
+              <span>
+                {checkingHealth
+                  ? UI_CONFIG.harvest.tv247Health.checkingBtn
+                  : UI_CONFIG.harvest.tv247Health.checkBtn}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={syncingTax || running}
+              onClick={() => void handleSyncClick()}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-4 w-4 ${syncingTax ? 'animate-spin' : ''}`} />
+              <span>
+                {syncingTax
+                  ? UI_CONFIG.harvest.syncingTaxonomyBtn
+                  : UI_CONFIG.harvest.syncTaxonomyBtn}
+              </span>
+            </button>
+          </div>
         </div>
+
+        {tv247Health && (
+          <div
+            className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+              tv247Health.status === 'ONLINE'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                : tv247Health.status === 'SLOW'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900'
+                  : 'border-rose-200 bg-rose-50 text-rose-900'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+              <span>
+                {UI_CONFIG.harvest.tv247Health.statusLabels[tv247Health.status] ||
+                  tv247Health.status}{' '}
+                (HTTP {tv247Health.statusCode} - {tv247Health.latencyMs}ms)
+              </span>
+              <span>Website PENDING trong kho: {tv247Health.pendingWebsitesCount}</span>
+            </div>
+            <p className="mt-1 text-[11px]">{tv247Health.recommendation}</p>
+          </div>
+        )}
 
         {/* Priority region presets */}
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -864,29 +926,56 @@ export function DirectoryHarvestTab({
             )}
           </div>
 
-          <div className="mt-2.5">
-            <label
-              htmlFor="turbo-speed-select"
-              className="block text-xs font-medium text-slate-700"
-            >
-              {UI_CONFIG.harvest.turbo.speedLabel}
-            </label>
-            <select
-              id="turbo-speed-select"
-              disabled={running}
-              value={speedProfile}
-              onChange={(e) => setSpeedProfile(e.target.value as TurboSpeedProfileId)}
-              className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base font-medium text-[#0F172A] sm:text-sm"
-            >
-              {(Object.keys(TURBO_SPEED_PROFILES) as TurboSpeedProfileId[]).map((key) => (
-                <option key={key} value={key}>
-                  {TURBO_SPEED_PROFILES[key].label}
-                </option>
-              ))}
-            </select>
-            <p className="mt-1 text-[11px] text-slate-600">
-              {TURBO_SPEED_PROFILES[speedProfile].description}
-            </p>
+          <div className="mt-2.5 grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div>
+              <label
+                htmlFor="turbo-speed-select"
+                className="block text-xs font-medium text-slate-700"
+              >
+                {UI_CONFIG.harvest.turbo.speedLabel}
+              </label>
+              <select
+                id="turbo-speed-select"
+                disabled={running}
+                value={speedProfile}
+                onChange={(e) => setSpeedProfile(e.target.value as TurboSpeedProfileId)}
+                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base font-medium text-[#0F172A] sm:text-sm"
+              >
+                {(Object.keys(TURBO_SPEED_PROFILES) as TurboSpeedProfileId[]).map((key) => (
+                  <option key={key} value={key}>
+                    {TURBO_SPEED_PROFILES[key].label}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[11px] text-slate-600">
+                {TURBO_SPEED_PROFILES[speedProfile].description}
+              </p>
+            </div>
+
+            <div>
+              <label
+                htmlFor="tv247-pace-select"
+                className="block text-xs font-medium text-slate-700"
+              >
+                {UI_CONFIG.harvest.turbo.paceLabel}
+              </label>
+              <select
+                id="tv247-pace-select"
+                disabled={running}
+                value={tv247PaceMode}
+                onChange={(e) => setTv247PaceMode(e.target.value as Tv247PaceModeId)}
+                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base font-medium text-[#0F172A] sm:text-sm"
+              >
+                {(Object.keys(TV247_PACE_MODES) as Tv247PaceModeId[]).map((key) => (
+                  <option key={key} value={key}>
+                    {TV247_PACE_MODES[key].label}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[11px] text-slate-600">
+                {TV247_PACE_MODES[tv247PaceMode].description}
+              </p>
+            </div>
           </div>
 
           <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1079,6 +1168,11 @@ export function DirectoryHarvestTab({
                   Trang: {turboStatus.lane1.pagesScanned} | DN mới: {turboStatus.lane1.companiesSaved} | Web đẩy:{' '}
                   {turboStatus.lane1.websitesQueued}
                 </div>
+                {turboStatus.tv247CooldownActive && turboStatus.tv247CooldownMessage && (
+                  <div className="mt-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-900">
+                    {turboStatus.tv247CooldownMessage}
+                  </div>
+                )}
               </div>
 
               <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">

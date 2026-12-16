@@ -2,14 +2,15 @@ import * as cheerio from 'cheerio';
 import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
 import {
   DynamicWorkerQueue,
-  PerHostLimiter,
   fastFetchHtml,
-  fetchHtmlSmart,
-  fetchJsonSmart,
+  fetchTv247JsonResilient,
+  fetchTv247Resilient,
   formatTimeLog,
   isGlobalStopRequested,
   runConcurrent,
   sleep,
+  tv247OriginGate,
+  type Tv247PaceMode,
 } from '@/lib/async-queue';
 import {
   fetchHtmlViaTempChrome,
@@ -210,10 +211,18 @@ export async function syncTaxonomyFromTrangVang247(): Promise<{
   logs: string[];
 }> {
   const logs: string[] = [];
-  const [homeRes, catRes] = await Promise.all([
-    fetchHtmlSmart(`${TV247_ORIGIN}/`, { timeoutMs: 12000, maxBytes: 700 * 1024 }),
-    fetchHtmlSmart(`${TV247_ORIGIN}/danh-muc`, { timeoutMs: 12000, maxBytes: 700 * 1024 }),
-  ]);
+  const homeRes = await fetchTv247Resilient(`${TV247_ORIGIN}/`, {
+    headerTimeoutMs: 12000,
+    maxBytes: 700 * 1024,
+    maxRetries: 2,
+    onRetryLog: (m) => logs.push(m),
+  });
+  const catRes = await fetchTv247Resilient(`${TV247_ORIGIN}/danh-muc`, {
+    headerTimeoutMs: 12000,
+    maxBytes: 700 * 1024,
+    maxRetries: 2,
+    onRetryLog: (m) => logs.push(m),
+  });
 
   if (!homeRes.ok || !catRes.ok) {
     throw new Error(
@@ -318,9 +327,14 @@ export async function getTaxonomyGrouped() {
   return { regions, categories };
 }
 
+export interface EnrichTv247DetailOptions {
+  useChrome9222?: boolean;
+  useChromeFallback?: boolean;
+}
+
 export async function enrichFromTv247Detail(
   slug: string,
-  options: { useChrome9222?: boolean } = {}
+  options: EnrichTv247DetailOptions = {}
 ): Promise<{
   rawWebsiteUrl: string | null;
   websiteSourceMethod: 'TV247_JSON_LD' | 'TV247_GO_REDIRECT' | 'NONE';
@@ -333,18 +347,24 @@ export async function enrichFromTv247Detail(
   directoryWorkEmails: string[];
 }> {
   const detailUrl = `${TV247_ORIGIN}/doanh-nghiep/${slug}`;
-  const res = options.useChrome9222
+  let res: { ok: boolean; status: number; body: string } = options.useChrome9222
     ? await fetchHtmlViaTempChrome(detailUrl, {
         timeoutMs: 10000,
         actionLabel: `Đọc hồ sơ TV247: ${slug}`,
       })
-    : await fastFetchHtml(detailUrl, {
-        dnsTimeoutMs: 1500,
-        headerTimeoutMs: 6000,
-        bodyTimeoutMs: 4000,
+    : await fetchTv247Resilient(detailUrl, {
+        headerTimeoutMs: 12000,
+        bodyTimeoutMs: 8000,
         maxBytes: APP_FEATURES.maxHtmlBytes,
-        allowInsecureTls: true,
+        maxRetries: 2,
       });
+
+  if (!res.ok && !options.useChrome9222 && options.useChromeFallback && (res.status === 502 || res.status === 403)) {
+    res = await fetchHtmlViaTempChrome(detailUrl, {
+      timeoutMs: 10000,
+      actionLabel: `Fallback Chrome 9222 TV247: ${slug}`,
+    });
+  }
 
   if (!res.ok || !res.body) {
     return {
@@ -406,9 +426,10 @@ export async function enrichFromTv247Detail(
   if (!rawWebsiteUrl) {
     const goHref = $('a[href^="/go/biz/"]').first().attr('href');
     if (goHref) {
-      const redirectRes = await fetchHtmlSmart(`${TV247_ORIGIN}${goHref}`, {
-        timeoutMs: 6000,
+      const redirectRes = await fetchTv247Resilient(`${TV247_ORIGIN}${goHref}`, {
+        headerTimeoutMs: 10000,
         followRedirects: false,
+        maxRetries: 2,
       });
       if (redirectRes.locationHeader) {
         rawWebsiteUrl = redirectRes.locationHeader;
@@ -520,18 +541,93 @@ async function resolveApiItem(
   };
 }
 
+/**
+ * Builds normalized TrangVang247 pagination URL via URLSearchParams so double
+ * query marks (?a=1?page=2) or broken paths never cause upstream 502 errors.
+ */
+export function buildNormalizedTv247PageUrl(baseUrl: string, page: number): string {
+  const u = new URL(baseUrl, TV247_ORIGIN);
+  u.searchParams.set('page', String(Math.max(1, Math.floor(page))));
+  return u.toString();
+}
+
 function buildSearchApiUrl(params: {
   provinceSlug?: string;
   categorySlug?: string;
   keyword?: string;
   page: number;
 }): string {
-  const qs = new URLSearchParams();
-  if (params.provinceSlug) qs.set('province', params.provinceSlug);
-  if (params.categorySlug) qs.set('category', params.categorySlug);
-  if (params.keyword) qs.set('q', params.keyword);
-  qs.set('page', String(Math.max(1, params.page)));
-  return `${TV247_ORIGIN}/api/search?${qs.toString()}`;
+  const u = new URL('/api/search', TV247_ORIGIN);
+  if (params.provinceSlug) u.searchParams.set('province', params.provinceSlug);
+  if (params.categorySlug) u.searchParams.set('category', params.categorySlug);
+  if (params.keyword) u.searchParams.set('q', params.keyword);
+  u.searchParams.set('page', String(Math.max(1, Math.floor(params.page))));
+  return u.toString();
+}
+
+export async function checkTv247Health(): Promise<{
+  status: 'ONLINE' | 'SLOW' | 'UPSTREAM_502';
+  statusCode: number;
+  latencyMs: number;
+  pendingWebsitesCount: number;
+  gateState: ReturnType<typeof tv247OriginGate.getState>;
+  recommendation: string;
+}> {
+  const startedAt = Date.now();
+  const [probe, pendingWebsitesCount] = await Promise.all([
+    fastFetchHtml(`${TV247_ORIGIN}/`, {
+      dnsTimeoutMs: 2500,
+      headerTimeoutMs: 10000,
+      bodyTimeoutMs: 5000,
+      maxBytes: 120 * 1024,
+      allowInsecureTls: true,
+      skipNonHtmlContentType: false,
+      headers: {
+        'User-Agent': tv247OriginGate.nextUserAgent(),
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8',
+        'Cache-Control': 'no-cache',
+      },
+    }),
+    prisma.businessSite.count({
+      where: { webCrawlStatus: 'PENDING', websiteUrl: { not: null } },
+    }),
+  ]);
+  const latencyMs = probe.elapsedMs || Date.now() - startedAt;
+
+  if (probe.ok && probe.status === 200) {
+    if (latencyMs > 4000) {
+      return {
+        status: 'SLOW',
+        statusCode: probe.status,
+        latencyMs,
+        pendingWebsitesCount,
+        gateState: tv247OriginGate.getState(),
+        recommendation:
+          'Máy chủ trangvang247.com đang phản hồi chậm (> 4 giây). Nên chọn chế độ An toàn Đa máy (1 luồng giãn nhịp).',
+      };
+    }
+    return {
+      status: 'ONLINE',
+      statusCode: probe.status,
+      latencyMs,
+      pendingWebsitesCount,
+      gateState: tv247OriginGate.getState(),
+      recommendation: 'Máy chủ trangvang247.com hoạt động ổn định.',
+    };
+  }
+
+  return {
+    status: 'UPSTREAM_502',
+    statusCode: probe.status || 502,
+    latencyMs,
+    pendingWebsitesCount,
+    gateState: tv247OriginGate.getState(),
+    recommendation:
+      pendingWebsitesCount > 0
+        ? `Máy chủ trangvang247.com đang trả mã HTTP ${probe.status || 502}. Bạn có thể bấm "Chỉ Cào Tiếp Các Website Đang Chờ (PENDING)" để cào ngay ${pendingWebsitesCount} website sẵn có trong lúc chờ.`
+        : `Máy chủ trangvang247.com đang quá tải (HTTP ${probe.status || 502}). Hãy thử lại sau ít phút.`,
+  };
 }
 
 export async function previewTrangVang247(params: {
@@ -607,7 +703,10 @@ export async function previewTrangVang247(params: {
     }).catch(() => {});
   }
 
-  const apiRes = await fetchJsonSmart<Tv247SearchApiResponse>(apiUrl, { timeoutMs: 10000 });
+  const apiRes = await fetchTv247JsonResilient<Tv247SearchApiResponse>(apiUrl, {
+    maxRetries: 2,
+    onRetryLog: (m) => logs.push(m),
+  });
   if (!apiRes.ok || !apiRes.data) {
     throw new Error(`Không tải được dữ liệu trangvang247.com: ${apiRes.error || apiRes.status}`);
   }
@@ -616,7 +715,7 @@ export async function previewTrangVang247(params: {
   const resolved = await runConcurrent(
     slice,
     (it) => resolveApiItem(it, { useChrome9222: Boolean(params.useChrome9222) }),
-    { concurrency: APP_FEATURES.directoryConcurrency, minDelayMs: 60, maxDelayMs: 140 }
+    { concurrency: 2, minDelayMs: 60, maxDelayMs: 140 }
   );
 
   const webCount = resolved.filter((r) => r.websiteStatus === 'VALID').length;
@@ -726,7 +825,10 @@ export async function harvestDirectoryPage(params: {
     }).catch(() => {});
   }
 
-  const apiRes = await fetchJsonSmart<Tv247SearchApiResponse>(apiUrl, { timeoutMs: 10000 });
+  const apiRes = await fetchTv247JsonResilient<Tv247SearchApiResponse>(apiUrl, {
+    maxRetries: 4,
+    onRetryLog: (m) => logs.push(m),
+  });
   if (!apiRes.ok || !apiRes.data) {
     throw new Error(`Lỗi gọi trangvang247.com trang ${targetPage}: ${apiRes.error || apiRes.status}`);
   }
@@ -747,7 +849,7 @@ export async function harvestDirectoryPage(params: {
   const resolved = await runConcurrent(
     items,
     (it) => resolveApiItem(it, { useChrome9222: false }),
-    { concurrency: APP_FEATURES.directoryConcurrency, minDelayMs: 60, maxDelayMs: 140 }
+    { concurrency: 2, minDelayMs: 60, maxDelayMs: 140 }
   );
 
   const saved = await persistResolvedBusinesses(params.batchId, resolved);
@@ -926,18 +1028,28 @@ export interface StreamHarvestTurboParams {
   maxPages?: number;
   pageConcurrency?: number;
   detailConcurrency?: number;
+  tv247PaceMode?: Tv247PaceMode;
+  useChrome9222?: boolean;
+  cooldownMs?: number;
+  maxCooldownCycles?: number;
   signal?: AbortSignal;
   isPaused?: () => boolean;
   onLog?: (line: string) => void;
   onPageDone?: (info: { page: number; totalPages: number; companiesSaved: number }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
+  onUpstreamCooldown?: (info: {
+    cycle: number;
+    maxCycles: number;
+    page: number;
+    status: number;
+  }) => void;
 }
 
 /**
- * Lane 1 Producer: streams TrangVang247 pages using sliding-window concurrency,
- * RAM dedupe sets, selective detail resolution, batch DB inserts, and immediate
- * callback push to Lane 2 crawler.
+ * Lane 1 Producer: streams TrangVang247 pages strictly through tv247OriginGate
+ * (1-2 asymmetric connections with jitter + 502 Exponential Backoff + 45s Cooldown
+ * without ever losing pages or stopping Lane 2 website workers).
  */
 export async function streamHarvestTrangVang247ForTurbo(
   params: StreamHarvestTurboParams
@@ -947,16 +1059,18 @@ export async function streamHarvestTrangVang247ForTurbo(
   companiesSaved: number;
   websitesQueued: number;
   directGmailsSaved: number;
+  endedEarlyDueToUpstream502: boolean;
 }> {
   await ensureSqliteWalMode();
+  tv247OriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
 
   let provinceSlug = params.provinceSlug;
   let categorySlug = params.categorySlug;
   let keyword = params.keyword;
   let startPage = Math.max(1, params.startPage ?? 1);
   const maxPages = Math.max(1, params.maxPages ?? 500);
-  const pageConcurrency = Math.max(1, params.pageConcurrency ?? 4);
-  const detailConcurrency = Math.max(1, params.detailConcurrency ?? 10);
+  const cooldownMs = params.cooldownMs ?? 45000;
+  const maxCooldownCycles = Math.max(1, params.maxCooldownCycles ?? 3);
 
   if (params.directUrl?.trim()) {
     const parsed = parseTrangVang247Url(params.directUrl);
@@ -964,7 +1078,10 @@ export async function streamHarvestTrangVang247ForTurbo(
       throw new Error('URL không thuộc trangvang247.com hoặc sai cấu trúc.');
     }
     if (parsed.kind === 'DETAIL' && parsed.detailSlug) {
-      const detail = await enrichFromTv247Detail(parsed.detailSlug, { useChrome9222: false });
+      const detail = await enrichFromTv247Detail(parsed.detailSlug, {
+        useChrome9222: Boolean(params.useChrome9222),
+        useChromeFallback: Boolean(params.useChrome9222),
+      });
       const norm = normalizeBusinessWebsiteUrl(detail.rawWebsiteUrl);
       const biz: ResolvedTv247Business = {
         slug: parsed.detailSlug,
@@ -1015,6 +1132,7 @@ export async function streamHarvestTrangVang247ForTurbo(
         companiesSaved: saved.companiesSaved,
         websitesQueued: saved.websitesReady,
         directGmailsSaved: saved.directGmailsSaved,
+        endedEarlyDueToUpstream502: false,
       };
     }
     provinceSlug = parsed.provinceSlug;
@@ -1039,41 +1157,33 @@ export async function streamHarvestTrangVang247ForTurbo(
     { concurrency: 1, signal: params.signal }
   );
 
-  const apiLimiter = new PerHostLimiter(pageConcurrency, 120);
-  const detailLimiter = new PerHostLimiter(detailConcurrency, 60);
-
-  const fetchSearchPageWithBackoff = async (pageNum: number): Promise<Tv247SearchApiResponse | null> => {
+  const fetchSearchPageResilient = async (
+    pageNum: number
+  ): Promise<{
+    data: Tv247SearchApiResponse | null;
+    upstreamOverloaded: boolean;
+    status: number;
+  }> => {
     const apiUrl = buildSearchApiUrl({ provinceSlug, categorySlug, keyword, page: pageNum });
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (params.signal?.aborted || isGlobalStopRequested()) return null;
-      while (params.isPaused?.() && !params.signal?.aborted) {
-        await sleep(150);
-      }
-      const res = await apiLimiter.schedule(TV247_ORIGIN, () =>
-        fastFetchHtml(apiUrl, {
-          dnsTimeoutMs: 1500,
-          headerTimeoutMs: 6000,
-          bodyTimeoutMs: 6000,
-          maxBytes: 1500 * 1024,
-          skipNonHtmlContentType: false,
-          signal: params.signal,
-          headers: { Accept: 'application/json, text/plain, */*' },
-        })
-      );
-      if (res.status === 429 || res.status === 503) {
-        const waitMs = 1000 * Math.pow(2, attempt);
-        params.onLog?.(formatTimeLog(`[TV247] Giới hạn tốc độ HTTP ${res.status} ở trang ${pageNum}, lùi ${waitMs}ms.`));
-        await sleep(waitMs);
-        continue;
-      }
-      if (!res.ok || !res.body) return null;
-      try {
-        return JSON.parse(res.body) as Tv247SearchApiResponse;
-      } catch {
-        return null;
-      }
+    if (params.signal?.aborted || isGlobalStopRequested()) {
+      return { data: null, upstreamOverloaded: false, status: 0 };
     }
-    return null;
+    while (params.isPaused?.() && !params.signal?.aborted) {
+      await sleep(150);
+    }
+    const res = await fetchTv247JsonResilient<Tv247SearchApiResponse>(apiUrl, {
+      maxRetries: 4,
+      signal: params.signal,
+      onRetryLog: params.onLog,
+    });
+    if (res.ok && res.data) {
+      return { data: res.data, upstreamOverloaded: false, status: res.status };
+    }
+    return {
+      data: null,
+      upstreamOverloaded: res.upstreamOverloaded,
+      status: res.status || 502,
+    };
   };
 
   let pagesScanned = 0;
@@ -1145,9 +1255,10 @@ export async function streamHarvestTrangVang247ForTurbo(
           while (params.isPaused?.() && !params.signal?.aborted) {
             await sleep(150);
           }
-          const detail = await detailLimiter.schedule(TV247_ORIGIN, () =>
-            enrichFromTv247Detail(item.slug, { useChrome9222: false })
-          );
+          const detail = await enrichFromTv247Detail(item.slug, {
+            useChrome9222: false,
+            useChromeFallback: Boolean(params.useChrome9222),
+          });
           const rawWebsiteUrl = detail.rawWebsiteUrl;
           const normWeb = normalizeBusinessWebsiteUrl(rawWebsiteUrl);
           const mergedGmailsMap = new Map(inlineGmails.map((g) => [g.canonicalGmail, g]));
@@ -1178,7 +1289,7 @@ export async function streamHarvestTrangVang247ForTurbo(
             directoryWorkEmails: mergedWork,
           });
         },
-        { concurrency: detailConcurrency, minDelayMs: 10, maxDelayMs: 30 }
+        { concurrency: 2, minDelayMs: 10, maxDelayMs: 30 }
       );
     }
 
@@ -1321,36 +1432,87 @@ export async function streamHarvestTrangVang247ForTurbo(
     });
   };
 
-  // Fetch initial page to learn totalPages
-  const firstData = await fetchSearchPageWithBackoff(startPage);
-  if (firstData) {
-    effectiveTotalPages = Math.max(startPage, firstData.totalPages || startPage);
-    const endPage = Math.min(effectiveTotalPages, startPage + maxPages - 1);
-    await processApiPageData(startPage, firstData);
+  let consecutiveCooldownCycles = 0;
+  let endedEarlyDueToUpstream502 = false;
+  let endPage = startPage + maxPages - 1;
+  let totalPagesDiscovered = false;
 
-    const remainingPages: number[] = [];
-    for (let p = startPage + 1; p <= endPage; p += 1) {
-      remainingPages.push(p);
+  for (let p = startPage; p <= endPage; p += 1) {
+    if (params.signal?.aborted || isGlobalStopRequested()) break;
+    while (params.isPaused?.() && !params.signal?.aborted) {
+      await sleep(150);
     }
 
-    if (remainingPages.length > 0 && !params.signal?.aborted) {
-      const pagePool = new DynamicWorkerQueue<number>(
-        async (pageNum) => {
-          const data = await fetchSearchPageWithBackoff(pageNum);
-          if (data) {
-            await processApiPageData(pageNum, data);
-          }
-        },
-        {
-          concurrency: pageConcurrency,
-          signal: params.signal,
-          isPaused: params.isPaused,
-        }
+    const pageRes = await fetchSearchPageResilient(p);
+    if (pageRes.data) {
+      consecutiveCooldownCycles = 0;
+      if (!totalPagesDiscovered) {
+        effectiveTotalPages = Math.max(startPage, pageRes.data.totalPages || startPage);
+        endPage = Math.min(effectiveTotalPages, startPage + maxPages - 1);
+        totalPagesDiscovered = true;
+      }
+      await processApiPageData(p, pageRes.data);
+      continue;
+    }
+
+    if (pageRes.upstreamOverloaded) {
+      consecutiveCooldownCycles += 1;
+      params.onLog?.(
+        formatTimeLog(
+          `[Tạm hoãn TV247] Máy chủ trangvang247.com đang trả mã HTTP ${pageRes.status} -> Tạm nghỉ Làn 1 trong ${Math.round(
+            cooldownMs / 1000
+          )} giây để chờ máy chủ đích hồi phục (Làn 2 vẫn tiếp tục cào Website doanh nghiệp bình thường)...`
+        )
       );
-      pagePool.pushMany(remainingPages);
-      pagePool.markProducerDone();
-      await pagePool.waitIdle();
+      params.onUpstreamCooldown?.({
+        cycle: consecutiveCooldownCycles,
+        maxCycles: maxCooldownCycles,
+        page: p,
+        status: pageRes.status,
+      });
+
+      if (consecutiveCooldownCycles > maxCooldownCycles) {
+        endedEarlyDueToUpstream502 = true;
+        params.onLog?.(
+          formatTimeLog(
+            `[Tạm hoãn TV247] Máy chủ trangvang247.com vẫn lỗi sau ${maxCooldownCycles} chu kỳ hồi phục -> Kết thúc êm ái Làn 1 và giữ Làn 2 cào tiếp Website PENDING.`
+          )
+        );
+        break;
+      }
+
+      const waitEnd = Date.now() + cooldownMs;
+      while (Date.now() < waitEnd) {
+        if (params.signal?.aborted || isGlobalStopRequested()) break;
+        await sleep(Math.min(250, waitEnd - Date.now()));
+      }
+      if (params.signal?.aborted || isGlobalStopRequested()) break;
+
+      const probe = await fetchTv247Resilient(`${TV247_ORIGIN}/`, {
+        maxRetries: 0,
+        headerTimeoutMs: 10000,
+        bodyTimeoutMs: 5000,
+        maxBytes: 64 * 1024,
+        signal: params.signal,
+      });
+      if (probe.ok) {
+        params.onLog?.(
+          formatTimeLog(`[TV247 HỒI PHỤC] Máy chủ đã trả HTTP 200. Tiếp tục quét lại trang ${p}...`)
+        );
+      } else {
+        params.onLog?.(
+          formatTimeLog(
+            `[Tạm hoãn TV247] Ping kiểm tra vẫn gặp HTTP ${probe.status || 502}, thử lại trang ${p} ở chu kỳ ${consecutiveCooldownCycles}/${maxCooldownCycles}.`
+          )
+        );
+      }
+      // Re-attempt exact failed page p (no skipped pages)
+      p -= 1;
+      continue;
     }
+
+    // Non-502 failure or empty stop
+    break;
   }
 
   ramWriteQueue.markProducerDone();
@@ -1371,5 +1533,6 @@ export async function streamHarvestTrangVang247ForTurbo(
     companiesSaved,
     websitesQueued,
     directGmailsSaved,
+    endedEarlyDueToUpstream502,
   };
 }

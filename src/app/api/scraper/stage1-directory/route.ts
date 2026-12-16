@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { resetGlobalStop } from '@/lib/async-queue';
+import { resetGlobalStop, tv247OriginGate, type Tv247PaceMode } from '@/lib/async-queue';
 import { harvestDirectoryPage } from '@/services/trangvang247.service';
 import { UI_CONFIG } from '@/config/ui-config';
 
@@ -21,8 +21,13 @@ export async function POST(request: NextRequest) {
       directUrl?: string;
       page?: number;
       useChrome9222?: boolean;
+      tv247PaceMode?: Tv247PaceMode;
       finalStatus?: 'COMPLETED' | 'STOPPED';
     };
+
+    if (body.tv247PaceMode === 'MULTI_MACHINE_SAFE' || body.tv247PaceMode === 'SINGLE_MACHINE') {
+      tv247OriginGate.setMode(body.tv247PaceMode);
+    }
 
     if (body.action === 'START_BATCH') {
       resetGlobalStop();

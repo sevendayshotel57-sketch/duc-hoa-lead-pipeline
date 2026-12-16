@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { previewTrangVang247 } from '@/services/trangvang247.service';
+import { tv247OriginGate, type Tv247PaceMode } from '@/lib/async-queue';
 import { UI_CONFIG } from '@/config/ui-config';
 
 export const runtime = 'nodejs';
@@ -13,7 +14,12 @@ export async function POST(request: NextRequest) {
       keyword?: string;
       directUrl?: string;
       useChrome9222?: boolean;
+      tv247PaceMode?: Tv247PaceMode;
     };
+
+    if (body.tv247PaceMode === 'MULTI_MACHINE_SAFE' || body.tv247PaceMode === 'SINGLE_MACHINE') {
+      tv247OriginGate.setMode(body.tv247PaceMode);
+    }
 
     const result = await previewTrangVang247({
       provinceSlug: body.provinceSlug?.trim() || undefined,

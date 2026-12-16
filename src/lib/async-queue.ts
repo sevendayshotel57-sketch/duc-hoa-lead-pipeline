@@ -654,6 +654,7 @@ export interface FastFetchHtmlOptions {
   allowInsecureTls?: boolean;
   maxRedirects?: number;
   skipNonHtmlContentType?: boolean;
+  forceCloseConnection?: boolean;
   signal?: AbortSignal;
   headers?: Record<string, string>;
 }
@@ -673,6 +674,7 @@ function singleFastHttpRequest(
     maxBytes: number;
     allowInsecureTls: boolean;
     skipNonHtmlContentType: boolean;
+    forceCloseConnection?: boolean;
     signal?: AbortSignal;
     headers?: Record<string, string>;
   }
@@ -713,11 +715,13 @@ function singleFastHttpRequest(
 
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
-    const agent = isHttps
-      ? opts.allowInsecureTls
-        ? keepAliveInsecureHttpsAgent
-        : keepAliveHttpsAgent
-      : keepAliveHttpAgent;
+    const agent = opts.forceCloseConnection
+      ? false
+      : isHttps
+        ? opts.allowInsecureTls
+          ? keepAliveInsecureHttpsAgent
+          : keepAliveHttpsAgent
+        : keepAliveHttpAgent;
 
     let settled = false;
     let headerTimer: NodeJS.Timeout | undefined;
@@ -765,8 +769,8 @@ function singleFastHttpRequest(
         agent,
         headers: {
           ...DEFAULT_BROWSER_HEADERS,
-          Connection: 'keep-alive',
           ...opts.headers,
+          Connection: opts.forceCloseConnection ? 'close' : 'keep-alive',
         },
         ...(isHttps ? { rejectUnauthorized: !opts.allowInsecureTls } : {}),
       },
@@ -820,6 +824,7 @@ function singleFastHttpRequest(
         const decodedChunks: Buffer[] = [];
         let bytesRead = 0;
         let truncated = false;
+        let assembling = false;
 
         let decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
         if (enc === 'gzip' || enc === 'x-gzip') {
@@ -835,35 +840,13 @@ function singleFastHttpRequest(
             decodedChunks.push(chunk);
           });
           decoder.on('error', () => {
-            // Ignore partial stream decompression error when hitting 220KB limit
+            // Ignore partial stream decompression error when hitting maxBytes cutoff
           });
         }
 
-        bodyTimer = setTimeout(() => {
-          truncated = true;
-          res.destroy();
-          assemble();
-        }, opts.bodyTimeoutMs);
-
-        const assemble = () => {
-          if (settled) return;
-          if (decoder) {
-            try {
-              decoder.end();
-            } catch {
-              // ignore
-            }
-          }
-          const finalBuf =
-            isCompressed && decodedChunks.length > 0
-              ? Buffer.concat(decodedChunks)
-              : isCompressed && !truncated
-                ? decompressBuffer(Buffer.concat(rawChunks), enc)
-                : Buffer.concat(rawChunks);
-
+        const finalizeWithBuffer = (finalBuf: Buffer) => {
           const charsetIso = /charset=iso-8859-1|latin1/i.test(contentType);
           const text = finalBuf.toString(charsetIso ? 'latin1' : 'utf8');
-
           finish({
             ok: status >= 200 && status < 400,
             status,
@@ -876,8 +859,55 @@ function singleFastHttpRequest(
           });
         };
 
+        const assemble = () => {
+          if (settled || assembling) return;
+          assembling = true;
+
+          if (!truncated || !isCompressed || !decoder) {
+            if (decoder) {
+              try {
+                decoder.destroy();
+              } catch {
+                // ignore
+              }
+            }
+            const rawBuf = Buffer.concat(rawChunks);
+            const finalBuf = isCompressed ? decompressBuffer(rawBuf, enc) : rawBuf;
+            finalizeWithBuffer(finalBuf);
+            return;
+          }
+
+          let flushed = false;
+          const finishTruncated = () => {
+            if (flushed) return;
+            flushed = true;
+            const buf =
+              decodedChunks.length > 0
+                ? Buffer.concat(decodedChunks)
+                : Buffer.concat(rawChunks);
+            finalizeWithBuffer(buf);
+          };
+
+          const flushTimer = setTimeout(finishTruncated, 80);
+          try {
+            decoder.end(() => {
+              clearTimeout(flushTimer);
+              finishTruncated();
+            });
+          } catch {
+            clearTimeout(flushTimer);
+            finishTruncated();
+          }
+        };
+
+        bodyTimer = setTimeout(() => {
+          truncated = true;
+          res.destroy();
+          assemble();
+        }, opts.bodyTimeoutMs);
+
         res.on('data', (chunk: Buffer) => {
-          if (settled || truncated) return;
+          if (settled || truncated || assembling) return;
           const remaining = opts.maxBytes - bytesRead;
           if (remaining <= 0) {
             truncated = true;
@@ -887,10 +917,9 @@ function singleFastHttpRequest(
           }
           const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
           bytesRead += slice.length;
+          rawChunks.push(slice);
           if (decoder) {
             decoder.write(slice);
-          } else {
-            rawChunks.push(slice);
           }
           if (bytesRead >= opts.maxBytes) {
             truncated = true;
@@ -1017,6 +1046,7 @@ export async function fastFetchHtml(
       maxBytes,
       allowInsecureTls,
       skipNonHtmlContentType,
+      forceCloseConnection: options.forceCloseConnection,
       signal: options.signal,
       headers: options.headers,
     });
@@ -1044,4 +1074,402 @@ export async function fastFetchHtml(
     elapsedMs: Date.now() - startedAt,
     error: 'Quá số lần chuyển hướng tối đa',
   };
+}
+
+// =====================================================================
+// TRANGVANG247 ASYMMETRIC ORIGIN GATE & 502 EXPONENTIAL BACKOFF RETRY
+// =====================================================================
+
+export type Tv247PaceMode = 'SINGLE_MACHINE' | 'MULTI_MACHINE_SAFE';
+
+const TV247_PACE_CONFIG: Record<
+  Tv247PaceMode,
+  { concurrency: number; minDelayMs: number; maxDelayMs: number }
+> = {
+  SINGLE_MACHINE: { concurrency: 2, minDelayMs: 450, maxDelayMs: 850 },
+  MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1800 },
+};
+
+const TV247_USER_AGENTS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0',
+];
+
+const TV247_RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 524]);
+
+/**
+ * Dedicated origin gate for trangvang247.com ensuring Lane 1 stays strictly at
+ * 1-2 jittered connections regardless of how fast Lane 2 (32-50 website workers) runs.
+ */
+export class Tv247OriginGate {
+  private mode: Tv247PaceMode = 'SINGLE_MACHINE';
+  private active = 0;
+  private waiters: Array<() => void> = [];
+  private nextAllowedLaunchAt = 0;
+  private throttledUntilMs = 0;
+  private uaCursor = 0;
+
+  setMode(mode: Tv247PaceMode): void {
+    this.mode = mode;
+  }
+
+  getMode(): Tv247PaceMode {
+    return this.mode;
+  }
+
+  notifyUpstreamOverload(durationMs = 3 * 60 * 1000): void {
+    const target = Date.now() + durationMs;
+    if (target > this.throttledUntilMs) {
+      this.throttledUntilMs = target;
+    }
+  }
+
+  resetThrottleForTest(): void {
+    this.throttledUntilMs = 0;
+  }
+
+  isThrottled(): boolean {
+    return Date.now() < this.throttledUntilMs;
+  }
+
+  getEffectiveConcurrency(): number {
+    if (this.isThrottled()) return 1;
+    return TV247_PACE_CONFIG[this.mode].concurrency;
+  }
+
+  getEffectiveDelayRange(): { minDelayMs: number; maxDelayMs: number } {
+    const base = TV247_PACE_CONFIG[this.mode];
+    if (this.isThrottled()) {
+      return {
+        minDelayMs: base.minDelayMs * 2,
+        maxDelayMs: base.maxDelayMs * 2,
+      };
+    }
+    return {
+      minDelayMs: base.minDelayMs,
+      maxDelayMs: base.maxDelayMs,
+    };
+  }
+
+  getState(): {
+    mode: Tv247PaceMode;
+    active: number;
+    queued: number;
+    effectiveConcurrency: number;
+    throttledUntilMs: number;
+    isThrottled: boolean;
+  } {
+    return {
+      mode: this.mode,
+      active: this.active,
+      queued: this.waiters.length,
+      effectiveConcurrency: this.getEffectiveConcurrency(),
+      throttledUntilMs: this.throttledUntilMs,
+      isThrottled: this.isThrottled(),
+    };
+  }
+
+  nextUserAgent(): string {
+    const ua = TV247_USER_AGENTS[this.uaCursor % TV247_USER_AGENTS.length];
+    this.uaCursor += 1;
+    return ua;
+  }
+
+  async schedule<T>(
+    task: () => Promise<T>,
+    options: { signal?: AbortSignal; minDelayOverrideMs?: number; maxDelayOverrideMs?: number } = {}
+  ): Promise<T> {
+    while (this.active >= this.getEffectiveConcurrency()) {
+      if (options.signal?.aborted) {
+        throw new Error('ABORTED');
+      }
+      await new Promise<void>((resolve) => {
+        this.waiters.push(resolve);
+      });
+    }
+
+    if (options.signal?.aborted) {
+      const next = this.waiters.shift();
+      if (next) next();
+      throw new Error('ABORTED');
+    }
+
+    this.active += 1;
+    try {
+      const range = this.getEffectiveDelayRange();
+      const minGap = options.minDelayOverrideMs ?? range.minDelayMs;
+      const maxGap = options.maxDelayOverrideMs ?? range.maxDelayMs;
+      const jitterGap =
+        maxGap <= minGap
+          ? minGap
+          : minGap + Math.floor(Math.random() * (maxGap - minGap + 1));
+
+      const now = Date.now();
+      const scheduledAt = Math.max(now, this.nextAllowedLaunchAt);
+      this.nextAllowedLaunchAt = scheduledAt + jitterGap;
+
+      const waitMs = scheduledAt - now;
+      if (waitMs > 0) {
+        await sleepInterruptible(waitMs, options.signal);
+      }
+
+      if (options.signal?.aborted) {
+        throw new Error('ABORTED');
+      }
+
+      return await task();
+    } finally {
+      this.active -= 1;
+      const next = this.waiters.shift();
+      if (next) next();
+    }
+  }
+}
+
+const globalForTv247Gate = globalThis as unknown as {
+  __tv247OriginGate?: Tv247OriginGate;
+};
+
+export const tv247OriginGate: Tv247OriginGate =
+  globalForTv247Gate.__tv247OriginGate ??
+  (globalForTv247Gate.__tv247OriginGate = new Tv247OriginGate());
+
+async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (signal?.aborted || isGlobalStopRequested()) return;
+    await sleep(Math.min(200, end - Date.now()));
+  }
+}
+
+export function isTv247RetryableResult(res: {
+  status: number;
+  error?: string;
+  skipReason?: string;
+}): boolean {
+  if (TV247_RETRYABLE_STATUSES.has(res.status)) {
+    return true;
+  }
+  if (res.status === 0 && res.skipReason !== 'DNS_DEAD' && res.error !== 'ABORTED') {
+    const err = res.error || '';
+    if (/ECONNRESET|UND_ERR_SOCKET|socket hang up|ETIMEDOUT|Timeout|EPIPE|EAI_AGAIN/i.test(err)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const DEFAULT_TV247_RETRY_BASES_MS = [2500, 6000, 14000, 28000] as const;
+const DEFAULT_TV247_RETRY_JITTERS_MS = [1000, 1500, 2000, 3000] as const;
+
+export interface FetchTv247ResilientOptions {
+  headerTimeoutMs?: number;
+  bodyTimeoutMs?: number;
+  dnsTimeoutMs?: number;
+  maxBytes?: number;
+  maxRetries?: number;
+  followRedirects?: boolean;
+  expectJson?: boolean;
+  retryDelaysMs?: number[];
+  minGateDelayOverrideMs?: number;
+  maxGateDelayOverrideMs?: number;
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+  onRetryLog?: (msg: string) => void;
+}
+
+export interface Tv247ResilientResult extends FastFetchResult {
+  attempts: number;
+  upstreamOverloaded: boolean;
+  usedConnectionClose: boolean;
+}
+
+/**
+ * Dedicated resilient HTTP fetcher for trangvang247.com:
+ * - Routes every attempt strictly through tv247OriginGate.
+ * - Uses Chrome Windows headers + 12000ms header timeout.
+ * - On 500/502/503/504/429/520-524 or ECONNRESET: notifies adaptive throttling,
+ *   forces Connection: close (disabling Keep-Alive pool), and retries up to 4 times
+ *   with Exponential Backoff + Jitter.
+ */
+export async function fetchTv247Resilient(
+  url: string,
+  options: FetchTv247ResilientOptions = {}
+): Promise<Tv247ResilientResult> {
+  const maxRetries = Math.max(0, options.maxRetries ?? 4);
+  const headerTimeoutMs = options.headerTimeoutMs ?? 12000;
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? 10000;
+  const dnsTimeoutMs = options.dnsTimeoutMs ?? 2000;
+  const maxBytes = options.maxBytes ?? 1500 * 1024;
+  const maxRedirects = options.followRedirects === false ? 0 : 4;
+
+  let attempts = 0;
+  let upstreamOverloaded = false;
+  let usedConnectionClose = false;
+  let lastResult: FastFetchResult = {
+    ok: false,
+    status: 0,
+    finalUrl: url,
+    contentType: '',
+    body: '',
+    bytesRead: 0,
+    elapsedMs: 0,
+    error: 'Không nhận được phản hồi từ trangvang247.com',
+  };
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (options.signal?.aborted || isGlobalStopRequested()) {
+      break;
+    }
+
+    const forceCloseConnection = attempt > 0;
+    if (forceCloseConnection) {
+      usedConnectionClose = true;
+    }
+
+    attempts += 1;
+
+    try {
+      lastResult = await tv247OriginGate.schedule(
+        () =>
+          fastFetchHtml(url, {
+            dnsTimeoutMs,
+            headerTimeoutMs,
+            bodyTimeoutMs,
+            maxBytes,
+            maxRedirects,
+            allowInsecureTls: true,
+            skipNonHtmlContentType: false,
+            forceCloseConnection,
+            signal: options.signal,
+            headers: {
+              'User-Agent': tv247OriginGate.nextUserAgent(),
+              Accept: options.expectJson
+                ? 'application/json, text/plain, */*'
+                : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8',
+              'Cache-Control': 'no-cache',
+              ...options.headers,
+            },
+          }),
+        {
+          signal: options.signal,
+          minDelayOverrideMs: options.minGateDelayOverrideMs,
+          maxDelayOverrideMs: options.maxGateDelayOverrideMs,
+        }
+      );
+    } catch (err) {
+      lastResult = {
+        ok: false,
+        status: 0,
+        finalUrl: url,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: 0,
+        error: err instanceof Error ? err.message : 'ABORTED',
+      };
+      break;
+    }
+
+    const isRedirectSuccess =
+      options.followRedirects === false && lastResult.status >= 300 && lastResult.status < 400;
+
+    if (lastResult.ok || isRedirectSuccess) {
+      return {
+        ...lastResult,
+        attempts,
+        upstreamOverloaded,
+        usedConnectionClose,
+      };
+    }
+
+    if (!isTv247RetryableResult(lastResult)) {
+      return {
+        ...lastResult,
+        attempts,
+        upstreamOverloaded: false,
+        usedConnectionClose,
+      };
+    }
+
+    upstreamOverloaded = true;
+    tv247OriginGate.notifyUpstreamOverload();
+
+    if (attempt < maxRetries) {
+      const waitMs = options.retryDelaysMs
+        ? options.retryDelaysMs[Math.min(attempt, options.retryDelaysMs.length - 1)] ?? 100
+        : (DEFAULT_TV247_RETRY_BASES_MS[attempt] ?? 28000) +
+          Math.floor(Math.random() * ((DEFAULT_TV247_RETRY_JITTERS_MS[attempt] ?? 3000) + 1));
+
+      options.onRetryLog?.(
+        formatTimeLog(
+          `[TV247 HTTP ${lastResult.status || 'RESET'}] Thử lại lần ${attempt + 1}/${maxRetries} với Connection: close sau ${Math.round(waitMs / 100) / 10}s (giảm Làn 1 về 1 luồng).`
+        )
+      );
+
+      await sleepInterruptible(waitMs, options.signal);
+    }
+  }
+
+  return {
+    ...lastResult,
+    attempts,
+    upstreamOverloaded,
+    usedConnectionClose,
+  };
+}
+
+export async function fetchTv247JsonResilient<T>(
+  url: string,
+  options: Omit<FetchTv247ResilientOptions, 'expectJson'> = {}
+): Promise<{
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error?: string;
+  attempts: number;
+  upstreamOverloaded: boolean;
+  usedConnectionClose: boolean;
+}> {
+  const res = await fetchTv247Resilient(url, {
+    ...options,
+    expectJson: true,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      data: null,
+      error: res.error || `HTTP ${res.status}`,
+      attempts: res.attempts,
+      upstreamOverloaded: res.upstreamOverloaded,
+      usedConnectionClose: res.usedConnectionClose,
+    };
+  }
+
+  try {
+    const data = JSON.parse(res.body) as T;
+    return {
+      ok: true,
+      status: res.status,
+      data,
+      attempts: res.attempts,
+      upstreamOverloaded: res.upstreamOverloaded,
+      usedConnectionClose: res.usedConnectionClose,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: res.status,
+      data: null,
+      error: 'JSON không hợp lệ từ trangvang247.com',
+      attempts: res.attempts,
+      upstreamOverloaded: false,
+      usedConnectionClose: res.usedConnectionClose,
+    };
+  }
 }
