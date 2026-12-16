@@ -1,48 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { generateExportBuffer, type VaultStatusMode } from '@/services/export.service';
+import { generateGmailsExportBuffer } from '@/services/export-rollback.service';
+import { UI_CONFIG } from '@/config/ui-config';
 
+export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-
-const VALID_MODES = new Set<VaultStatusMode>([
-  'all_valid',
-  'live_only',
-  'syntax_mx',
-  'invalid',
-  'all',
-]);
 
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const formatParam = (searchParams.get('format') || 'xlsx').toLowerCase();
-    const format: 'csv' | 'xlsx' = formatParam === 'csv' ? 'csv' : 'xlsx';
+    const sp = request.nextUrl.searchParams;
+    const format = sp.get('format') === 'xlsx' ? 'xlsx' : 'csv';
+    const regionName = sp.get('regionName') || 'ALL';
+    const categoryName = sp.get('categoryName') || 'ALL';
+    const statusMode = (sp.get('statusMode') || 'ALL_VALID') as
+      | 'LIVE'
+      | 'ALL_VALID'
+      | 'UNVERIFIED'
+      | 'DEAD';
+    const origin = (sp.get('origin') || 'ALL') as
+      | 'ALL'
+      | 'COMPANY_WEBSITE'
+      | 'TV247_DIRECT';
+    const q = sp.get('q') || '';
 
-    const rawMode = (searchParams.get('statusMode') || 'all_valid') as VaultStatusMode;
-    const statusMode: VaultStatusMode = VALID_MODES.has(rawMode) ? rawMode : 'all_valid';
-
-    const { buffer, contentType, filename } = await generateExportBuffer(
-      {
-        statusMode,
-        clusterCode: searchParams.get('clusterCode') || undefined,
-        zoneCode: searchParams.get('zoneCode') || undefined,
-        department: searchParams.get('department') || undefined,
-        sourceEngine: searchParams.get('sourceEngine') || undefined,
-        search: searchParams.get('search') || undefined,
-      },
+    const out = await generateGmailsExportBuffer(
+      { regionName, categoryName, statusMode, origin, q },
       format
     );
 
-    return new NextResponse(new Uint8Array(buffer), {
+    return new NextResponse(new Uint8Array(out.buffer), {
       status: 200,
       headers: {
-        'Content-Type': contentType,
-        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Type': out.contentType,
+        'Content-Disposition': `attachment; filename="${out.filename}"`,
         'Cache-Control': 'no-store',
       },
     });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Lỗi xuất file' },
+      { error: err instanceof Error ? err.message : UI_CONFIG.errors.genericError },
       { status: 500 }
     );
   }

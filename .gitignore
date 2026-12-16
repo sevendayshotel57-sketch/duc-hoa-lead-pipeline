@@ -7,3 +7,4 @@ prisma/*.db-journal
 *.tsbuildinfo
 next-env.d.ts
 .chrome-observer-profile/
+backups/

@@ -1,258 +1,246 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { UI_CONFIG } from '@/config/ui-config';
-import { HeaderBar } from '@/components/HeaderBar';
-import { AutopilotTab } from '@/components/AutopilotTab';
-import { GmailVaultTab } from '@/components/GmailVaultTab';
-import { VipSignalHireAdminTab } from '@/components/VipSignalHireAdminTab';
-import type {
-  CreditsData,
-  DashboardPayload,
-  DashboardStats,
-  SystemSettingsState,
-} from '@/types/dashboard';
+import type { DashboardPayload, TaxonomyItemData } from '@/types/tv247';
+import { FunnelHeader } from '@/components/FunnelHeader';
+import { DirectoryHarvestTab } from '@/components/DirectoryHarvestTab';
+import { CompaniesWebsiteTab } from '@/components/CompaniesWebsiteTab';
+import { LiveGmailsExportTab } from '@/components/LiveGmailsExportTab';
 
-type TabKey = 'autopilot' | 'gmailVault' | 'vipAdmin';
+type TabKey = 'harvest' | 'companies' | 'gmails';
 
-const EMPTY_SETTINGS: SystemSettingsState = {
-  linkedinEnabled: false,
-  verifySmtpEnabled: true,
-};
-
-const EMPTY_STATS: DashboardStats = {
+const EMPTY_FUNNEL = {
   totalCompanies: 0,
-  totalGmails: 0,
-  liveGmails: 0,
-  syntaxMxGmails: 0,
-  unverifiedGmails: 0,
-  invalidGmails: 0,
-  cachedQueriesCount: 0,
-  totalLeads: 0,
-  pendingLeads: 0,
-  p1PendingLeads: 0,
+  withWebsiteCount: 0,
+  pendingWebsitesCount: 0,
+  workEmailOnlyCount: 0,
+  webDeadCount: 0,
+  totalGmailsCount: 0,
+  liveGmailsCount: 0,
+  deadGmailsCount: 0,
+  fromWebsiteGmailsCount: 0,
+  fromTv247GmailsCount: 0,
+  unverifiedGmailsCount: 0,
+  batchesCount: 0,
 };
 
 export default function HomePage() {
-  const [activeTab, setActiveTab] = useState<TabKey>('autopilot');
-  const [selectedZones, setSelectedZones] = useState<string[]>([
-    'KCN_TAN_DUC',
-    'KCN_HAI_SON',
-    'KCN_XUYEN_A',
-  ]);
-  const [credits, setCredits] = useState<CreditsData | null>(null);
-  const [updatingSettings, setUpdatingSettings] = useState(false);
-  const [dashboard, setDashboard] = useState<DashboardPayload>({
-    settings: EMPTY_SETTINGS,
-    stats: EMPTY_STATS,
-    gmailContacts: [],
-    companies: [],
-    leads: [],
-    jobs: [],
-    webhooks: [],
-    runs: [],
-  });
-  const [refreshingDashboard, setRefreshingDashboard] = useState(false);
-  const [notice, setNotice] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
+  const [activeTab, setActiveTab] = useState<TabKey>('harvest');
+  const [regions, setRegions] = useState<TaxonomyItemData[]>([]);
+  const [categories, setCategories] = useState<TaxonomyItemData[]>([]);
+  const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const notify = useCallback((type: 'success' | 'error', message: string) => {
-    setNotice({ type, message });
+  const [siteRegion, setSiteRegion] = useState('ALL');
+  const [siteCategory, setSiteCategory] = useState('ALL');
+  const [siteStatus, setSiteStatus] = useState('ALL');
+  const [siteQ, setSiteQ] = useState('');
+
+  const [gmailRegion, setGmailRegion] = useState('ALL');
+  const [gmailCategory, setGmailCategory] = useState('ALL');
+  const [gmailStatusMode, setGmailStatusMode] = useState<
+    'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD'
+  >('ALL_VALID');
+  const [gmailOrigin, setGmailOrigin] = useState<'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT'>(
+    'ALL'
+  );
+  const [gmailQ, setGmailQ] = useState('');
+
+  const showNotice = useCallback((type: 'success' | 'error', text: string) => {
+    setNotice({ type, text });
     setTimeout(() => {
-      setNotice((curr) => (curr?.message === message ? null : curr));
-    }, 5000);
+      setNotice((prev) => (prev?.text === text ? null : prev));
+    }, 4500);
   }, []);
 
-  const fetchCreditsIfUnlocked = useCallback(async (linkedinEnabled: boolean) => {
-    if (!linkedinEnabled) {
-      setCredits({
-        locked: true,
-        credits: 0,
-        minThreshold: 1,
-        sufficient: false,
-        lowCreditWarning: false,
+  const loadTaxonomy = useCallback(async () => {
+    const res = await fetch('/api/taxonomy', { cache: 'no-store' });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        regions?: TaxonomyItemData[];
+        categories?: TaxonomyItemData[];
+      };
+      setRegions(data.regions || []);
+      setCategories(data.categories || []);
+    }
+  }, []);
+
+  const syncTaxonomy = useCallback(async () => {
+    const res = await fetch('/api/taxonomy', { method: 'POST' });
+    const data = (await res.json()) as {
+      regions?: TaxonomyItemData[];
+      categories?: TaxonomyItemData[];
+      error?: string;
+    };
+    if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+    setRegions(data.regions || []);
+    setCategories(data.categories || []);
+  }, []);
+
+  const loadDashboard = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const qs = new URLSearchParams({
+        siteRegion,
+        siteCategory,
+        siteStatus,
+        siteQ,
+        gmailRegion,
+        gmailCategory,
+        gmailStatusMode,
+        gmailOrigin,
+        gmailQ,
       });
-      return;
-    }
-    try {
-      const res = await fetch('/api/credits');
-      const data = (await res.json()) as CreditsData;
-      if (res.ok) setCredits(data);
-    } catch {
-      // Keep previous credits on transient fetch error
-    }
-  }, []);
-
-  const fetchDashboard = useCallback(async () => {
-    setRefreshingDashboard(true);
-    try {
-      const res = await fetch('/api/dashboard');
-      const data = (await res.json()) as DashboardPayload & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || UI_CONFIG.errors.genericError);
+      const res = await fetch(`/api/dashboard?${qs.toString()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as DashboardPayload;
+        setDashboard(data);
       }
-      setDashboard(data);
-      await fetchCreditsIfUnlocked(Boolean(data.settings?.linkedinEnabled));
-    } catch (err) {
-      notify(
-        'error',
-        err instanceof Error ? err.message : UI_CONFIG.errors.networkError
-      );
     } finally {
-      setRefreshingDashboard(false);
+      setRefreshing(false);
     }
-  }, [fetchCreditsIfUnlocked, notify]);
+  }, [
+    siteRegion,
+    siteCategory,
+    siteStatus,
+    siteQ,
+    gmailRegion,
+    gmailCategory,
+    gmailStatusMode,
+    gmailOrigin,
+    gmailQ,
+  ]);
 
   useEffect(() => {
-    void fetchDashboard();
-  }, [fetchDashboard]);
+    void loadTaxonomy();
+  }, [loadTaxonomy]);
 
-  const handleToggleLinkedin = async (
-    enable: boolean,
-    confirmedDisableExtension = false
-  ) => {
-    setUpdatingSettings(true);
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          linkedinEnabled: enable,
-          confirmedDisableExtension,
-        }),
-      });
-      const data = (await res.json()) as SystemSettingsState & { error?: string };
-      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-      notify(
-        'success',
-        enable
-          ? UI_CONFIG.messages.linkedinUnlockedSuccess
-          : UI_CONFIG.messages.linkedinLockedSuccess
-      );
-      await fetchDashboard();
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
-    } finally {
-      setUpdatingSettings(false);
-    }
-  };
+  useEffect(() => {
+    void loadDashboard();
+  }, [loadDashboard]);
 
-  const handleExportLiveXlsx = () => {
-    window.location.href = '/api/export?format=xlsx&statusMode=live_only';
-  };
+  const exportQuerySuffix = useMemo(() => {
+    const qs = new URLSearchParams({
+      regionName: gmailRegion,
+      categoryName: gmailCategory,
+      statusMode: gmailStatusMode,
+      origin: gmailOrigin,
+      q: gmailQ,
+    });
+    return qs.toString();
+  }, [gmailRegion, gmailCategory, gmailStatusMode, gmailOrigin, gmailQ]);
 
-  const handleCopyLiveGmails = async () => {
-    const liveList = dashboard.gmailContacts
-      .filter((c) => c.isLive)
-      .map((c) => c.email);
-    const fallbackList =
-      liveList.length > 0
-        ? liveList
-        : dashboard.gmailContacts
-            .filter((c) => c.verifyStatus !== 'INVALID')
-            .map((c) => c.email);
+  const exportCsvHref = `/api/export?format=csv&${exportQuerySuffix}`;
+  const exportXlsxHref = `/api/export?format=xlsx&${exportQuerySuffix}`;
 
-    const unique = Array.from(new Set(fallbackList));
-    if (unique.length === 0) {
-      notify('error', UI_CONFIG.gmailVault.empty);
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(unique.join('\n'));
-      notify('success', `${UI_CONFIG.messages.copiedEmails} (${unique.length})`);
-    } catch {
-      notify('error', UI_CONFIG.errors.genericError);
-    }
-  };
-
-  const tabItems: Array<{ key: TabKey; label: string }> = [
-    { key: 'autopilot', label: UI_CONFIG.tabs.autopilot },
-    { key: 'gmailVault', label: UI_CONFIG.tabs.gmailVault },
-    { key: 'vipAdmin', label: UI_CONFIG.tabs.vipAdmin },
-  ];
+  const funnel = dashboard?.funnel ?? EMPTY_FUNNEL;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC]">
-      <HeaderBar
-        stats={dashboard.stats}
-        settings={dashboard.settings}
-        updatingSettings={updatingSettings}
-        refreshingDashboard={refreshingDashboard}
-        onToggleLinkedin={handleToggleLinkedin}
-        onRefreshDashboard={() => void fetchDashboard()}
-        onCopyLiveGmails={() => void handleCopyLiveGmails()}
-        onExportLiveXlsx={handleExportLiveXlsx}
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+      <FunnelHeader
+        funnel={funnel}
+        refreshing={refreshing}
+        onRefresh={() => void loadDashboard()}
+        exportCsvHref={exportCsvHref}
+        exportXlsxHref={exportXlsxHref}
       />
 
-      <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6">
+      <main className="mx-auto max-w-7xl px-3 py-4 sm:px-6 sm:py-6">
         {notice && (
           <div
-            role="status"
-            className={`mb-4 rounded-xl border px-4 py-3 text-sm font-medium ${
+            className={`mb-4 rounded-xl border px-4 py-3 text-xs font-semibold sm:text-sm ${
               notice.type === 'success'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
                 : 'border-rose-200 bg-rose-50 text-rose-900'
             }`}
           >
-            {notice.message}
+            {notice.text}
           </div>
         )}
 
-        <nav
-          aria-label="Pipeline tabs"
-          className="touch-scroll-x mb-5 flex gap-2 overflow-x-auto pb-1"
-        >
-          {tabItems.map((tab) => {
-            const active = activeTab === tab.key;
+        {/* 3 Minimal Light Tabs */}
+        <nav className="mb-4 flex flex-wrap gap-2 border-b border-[#E2E8F0] pb-3">
+          {(
+            [
+              { key: 'harvest', label: UI_CONFIG.tabs.harvest },
+              {
+                key: 'companies',
+                label: `${UI_CONFIG.tabs.companies} (${funnel.totalCompanies})`,
+              },
+              {
+                key: 'gmails',
+                label: `${UI_CONFIG.tabs.gmails} (${funnel.totalGmailsCount})`,
+              },
+            ] as const
+          ).map((t) => {
+            const active = activeTab === t.key;
             return (
               <button
-                key={tab.key}
+                key={t.key}
                 type="button"
-                onClick={() => setActiveTab(tab.key)}
-                className={`min-h-[44px] shrink-0 whitespace-nowrap rounded-xl border px-4 py-2 text-sm font-medium transition ${
+                onClick={() => setActiveTab(t.key)}
+                className={`min-h-[44px] rounded-xl border px-4 py-2 text-xs font-semibold transition sm:text-sm ${
                   active
-                    ? 'border-[#0F172A] bg-[#0F172A] text-white'
+                    ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
                     : 'border-[#E2E8F0] bg-[#FFFFFF] text-[#0F172A] hover:bg-slate-50'
                 }`}
               >
-                {tab.label}
+                {t.label}
               </button>
             );
           })}
         </nav>
 
-        {activeTab === 'autopilot' && (
-          <AutopilotTab
-            linkedinEnabled={dashboard.settings.linkedinEnabled}
-            selectedZones={selectedZones}
-            onChangeSelectedZones={setSelectedZones}
-            onActionComplete={fetchDashboard}
-            onOpenGmailVault={() => setActiveTab('gmailVault')}
-            onNotify={notify}
+        {activeTab === 'harvest' && (
+          <DirectoryHarvestTab
+            regions={regions}
+            categories={categories}
+            pendingWebsitesCount={funnel.pendingWebsitesCount}
+            chromeStatus={dashboard?.chromeStatus ?? null}
+            onSyncTaxonomy={syncTaxonomy}
+            onRefreshDashboard={loadDashboard}
+            onNotify={showNotice}
           />
         )}
 
-        {activeTab === 'gmailVault' && (
-          <GmailVaultTab
-            gmailContacts={dashboard.gmailContacts}
-            unverifiedCount={dashboard.stats.unverifiedGmails}
-            onActionComplete={fetchDashboard}
-            onNotify={notify}
+        {activeTab === 'companies' && (
+          <CompaniesWebsiteTab
+            sites={dashboard?.sites ?? []}
+            regionFilter={siteRegion}
+            categoryFilter={siteCategory}
+            statusFilter={siteStatus}
+            searchQuery={siteQ}
+            regionOptions={dashboard?.filterOptions.siteRegions ?? []}
+            categoryOptions={dashboard?.filterOptions.siteCategories ?? []}
+            onChangeRegion={setSiteRegion}
+            onChangeCategory={setSiteCategory}
+            onChangeStatus={setSiteStatus}
+            onChangeSearch={setSiteQ}
           />
         )}
 
-        {activeTab === 'vipAdmin' && (
-          <VipSignalHireAdminTab
-            linkedinEnabled={dashboard.settings.linkedinEnabled}
-            credits={credits}
-            leads={dashboard.leads}
-            companies={dashboard.companies}
-            runs={dashboard.runs}
-            onActionComplete={fetchDashboard}
-            onNotify={notify}
+        {activeTab === 'gmails' && (
+          <LiveGmailsExportTab
+            gmails={dashboard?.gmails ?? []}
+            batches={dashboard?.batches ?? []}
+            regionFilter={gmailRegion}
+            categoryFilter={gmailCategory}
+            statusMode={gmailStatusMode}
+            originFilter={gmailOrigin}
+            searchQuery={gmailQ}
+            regionOptions={dashboard?.filterOptions.gmailRegions ?? []}
+            categoryOptions={dashboard?.filterOptions.gmailCategories ?? []}
+            exportCsvHref={exportCsvHref}
+            exportXlsxHref={exportXlsxHref}
+            onChangeRegion={setGmailRegion}
+            onChangeCategory={setGmailCategory}
+            onChangeStatusMode={setGmailStatusMode}
+            onChangeOrigin={setGmailOrigin}
+            onChangeSearch={setGmailQ}
+            onRefreshDashboard={loadDashboard}
+            onNotify={showNotice}
           />
         )}
       </main>

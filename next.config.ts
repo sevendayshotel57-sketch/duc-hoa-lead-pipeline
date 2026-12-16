@@ -2,7 +2,8 @@ import path from 'node:path';
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ['exceljs', 'puppeteer-core'],
+  productionBrowserSourceMaps: false,
+  serverExternalPackages: ['puppeteer-core'],
   outputFileTracingRoot: path.join(__dirname),
 };
 

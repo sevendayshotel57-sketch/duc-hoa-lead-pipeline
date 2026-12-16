@@ -1,118 +1,170 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { syncBackfillGmailsFromDb } from '@/services/gmail-store.service';
-import { getSystemSettings } from '@/services/settings.service';
+import { getTempChromeStatus } from '@/lib/chrome-temp-9222';
+import { buildGmailWhereClause } from '@/services/export-rollback.service';
+import { UI_CONFIG } from '@/config/ui-config';
 
+export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
-    await syncBackfillGmailsFromDb();
-    const settings = await getSystemSettings();
+    const sp = request.nextUrl.searchParams;
+
+    const siteRegion = sp.get('siteRegion') || 'ALL';
+    const siteCategory = sp.get('siteCategory') || 'ALL';
+    const siteStatus = sp.get('siteStatus') || 'ALL';
+    const siteQ = sp.get('siteQ')?.trim() || '';
+
+    const gmailRegion = sp.get('gmailRegion') || 'ALL';
+    const gmailCategory = sp.get('gmailCategory') || 'ALL';
+    const gmailStatusMode = (sp.get('gmailStatusMode') || 'ALL_VALID') as
+      | 'LIVE'
+      | 'ALL_VALID'
+      | 'UNVERIFIED'
+      | 'DEAD';
+    const gmailOrigin = (sp.get('gmailOrigin') || 'ALL') as
+      | 'ALL'
+      | 'COMPANY_WEBSITE'
+      | 'TV247_DIRECT';
+    const gmailQ = sp.get('gmailQ')?.trim() || '';
 
     const [
       totalCompanies,
-      totalGmails,
-      liveGmails,
-      syntaxMxGmails,
-      unverifiedGmails,
-      invalidGmails,
-      cachedQueriesCount,
-      totalLeads,
-      pendingLeads,
-      p1PendingLeads,
-      gmailContacts,
-      companies,
-      leads,
-      jobs,
-      webhooks,
-      runs,
+      withWebsiteCount,
+      pendingWebsitesCount,
+      workEmailOnlyCount,
+      webDeadCount,
+      totalGmailsCount,
+      liveGmailsCount,
+      deadGmailsCount,
+      fromWebsiteGmailsCount,
+      fromTv247GmailsCount,
+      unverifiedGmailsCount,
+      batchesCount,
+      distinctSiteRegions,
+      distinctSiteCategories,
+      distinctGmailRegions,
+      distinctGmailCategories,
+      batches,
+      chromeStatus,
     ] = await Promise.all([
-      prisma.company.count(),
-      prisma.gmailContact.count({ where: { verifyStatus: { not: 'INVALID' } } }),
-      prisma.gmailContact.count({ where: { isLive: true } }),
-      prisma.gmailContact.count({ where: { verifyStatus: 'SYNTAX_MX_OK' } }),
-      prisma.gmailContact.count({ where: { verifyStatus: 'UNVERIFIED' } }),
-      prisma.gmailContact.count({ where: { verifyStatus: 'INVALID' } }),
-      prisma.searchQueryCache.count(),
-      prisma.lead.count(),
-      prisma.lead.count({ where: { enrichStatus: 'PENDING' } }),
-      prisma.lead.count({ where: { enrichStatus: 'PENDING', segment: 'P1_MANAGER' } }),
-      prisma.gmailContact.findMany({
-        orderBy: [{ isLive: 'desc' }, { updatedAt: 'desc' }],
-        take: 2000,
+      prisma.businessSite.count(),
+      prisma.businessSite.count({ where: { websiteUrl: { not: null } } }),
+      prisma.businessSite.count({
+        where: { webCrawlStatus: 'PENDING', websiteUrl: { not: null } },
+      }),
+      prisma.businessSite.count({ where: { webCrawlStatus: 'DONE_WORK_EMAIL_ONLY' } }),
+      prisma.businessSite.count({ where: { webCrawlStatus: 'WEB_DEAD' } }),
+      prisma.businessGmail.count({ where: { verifyStatus: { not: 'DEAD' } } }),
+      prisma.businessGmail.count({ where: { verifyStatus: 'LIVE' } }),
+      prisma.businessGmail.count({ where: { verifyStatus: 'DEAD' } }),
+      prisma.businessGmail.count({
+        where: { foundOrigin: 'COMPANY_WEBSITE', verifyStatus: { not: 'DEAD' } },
+      }),
+      prisma.businessGmail.count({
+        where: { foundOrigin: 'TV247_DIRECT', verifyStatus: { not: 'DEAD' } },
+      }),
+      prisma.businessGmail.count({
+        where: { verifyStatus: { in: ['UNVERIFIED', 'TEMP_DEFERRED'] } },
+      }),
+      prisma.scrapeBatch.count({ where: { status: { not: 'ROLLED_BACK' } } }),
+      prisma.businessSite.findMany({
+        distinct: ['regionName'],
+        select: { regionName: true },
+        orderBy: { regionName: 'asc' },
+      }),
+      prisma.businessSite.findMany({
+        distinct: ['categoryName'],
+        select: { categoryName: true },
+        orderBy: { categoryName: 'asc' },
+      }),
+      prisma.businessGmail.findMany({
+        distinct: ['regionName'],
+        select: { regionName: true },
+        orderBy: { regionName: 'asc' },
+      }),
+      prisma.businessGmail.findMany({
+        distinct: ['categoryName'],
+        select: { categoryName: true },
+        orderBy: { categoryName: 'asc' },
+      }),
+      prisma.scrapeBatch.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 40,
+      }),
+      getTempChromeStatus(),
+    ]);
+
+    const siteAnd: Array<Record<string, unknown>> = [];
+    if (siteRegion !== 'ALL') siteAnd.push({ regionName: siteRegion });
+    if (siteCategory !== 'ALL') siteAnd.push({ categoryName: siteCategory });
+    if (siteStatus !== 'ALL') siteAnd.push({ webCrawlStatus: siteStatus });
+    if (siteQ) {
+      siteAnd.push({
+        OR: [
+          { companyName: { contains: siteQ } },
+          { cleanDomain: { contains: siteQ } },
+          { workEmailsNote: { contains: siteQ } },
+          { phone: { contains: siteQ } },
+          { address: { contains: siteQ } },
+        ],
+      });
+    }
+
+    const [sites, gmails] = await Promise.all([
+      prisma.businessSite.findMany({
+        where: siteAnd.length > 0 ? { AND: siteAnd } : {},
         include: {
-          company: {
-            select: {
-              rawName: true,
-              website: true,
-              googleMapsUrl: true,
-            },
+          gmails: {
+            select: { id: true, email: true, verifyStatus: true, foundOnUrl: true },
           },
         },
+        orderBy: [{ createdAt: 'desc' }],
+        take: 250,
       }),
-      prisma.company.findMany({
-        orderBy: { createdAt: 'desc' },
-        take: 1000,
-        include: {
-          _count: {
-            select: { gmailContacts: true },
-          },
-        },
-      }),
-      settings.linkedinEnabled
-        ? prisma.lead.findMany({
-            orderBy: [{ segment: 'asc' }, { createdAt: 'desc' }],
-            take: 500,
-            include: {
-              company: {
-                select: {
-                  rawName: true,
-                  website: true,
-                  googleMapsUrl: true,
-                },
-              },
-            },
-          })
-        : Promise.resolve([]),
-      prisma.enrichmentJob.findMany({
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-      }),
-      prisma.webhookEvent.findMany({
-        orderBy: { receivedAt: 'desc' },
-        take: 50,
-      }),
-      prisma.pipelineRun.findMany({
-        orderBy: { createdAt: 'desc' },
-        take: 60,
+      prisma.businessGmail.findMany({
+        where: buildGmailWhereClause({
+          regionName: gmailRegion,
+          categoryName: gmailCategory,
+          statusMode: gmailStatusMode,
+          origin: gmailOrigin,
+          q: gmailQ,
+        }),
+        orderBy: [{ verifyStatus: 'asc' }, { createdAt: 'desc' }],
+        take: 400,
       }),
     ]);
 
     return NextResponse.json({
-      settings,
-      stats: {
+      funnel: {
         totalCompanies,
-        totalGmails,
-        liveGmails,
-        syntaxMxGmails,
-        unverifiedGmails,
-        invalidGmails,
-        cachedQueriesCount,
-        totalLeads,
-        pendingLeads,
-        p1PendingLeads,
+        withWebsiteCount,
+        pendingWebsitesCount,
+        workEmailOnlyCount,
+        webDeadCount,
+        totalGmailsCount,
+        liveGmailsCount,
+        deadGmailsCount,
+        fromWebsiteGmailsCount,
+        fromTv247GmailsCount,
+        unverifiedGmailsCount,
+        batchesCount,
       },
-      gmailContacts,
-      companies,
-      leads,
-      jobs,
-      webhooks,
-      runs,
+      filterOptions: {
+        siteRegions: distinctSiteRegions.map((r) => r.regionName),
+        siteCategories: distinctSiteCategories.map((c) => c.categoryName),
+        gmailRegions: distinctGmailRegions.map((r) => r.regionName),
+        gmailCategories: distinctGmailCategories.map((c) => c.categoryName),
+      },
+      sites,
+      gmails,
+      batches,
+      chromeStatus,
     });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Lỗi tải dữ liệu dashboard' },
+      { error: err instanceof Error ? err.message : UI_CONFIG.errors.genericError },
       { status: 500 }
     );
   }

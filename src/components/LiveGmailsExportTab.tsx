@@ -1,0 +1,449 @@
+'use client';
+
+import React, { useState } from 'react';
+import { APP_FEATURES, UI_CONFIG } from '@/config/ui-config';
+import type { BusinessGmailData, ScrapeBatchData } from '@/types/tv247';
+import { CopyIcon, DownloadIcon, ExternalLinkIcon, PlayIcon } from '@/components/Icons';
+
+interface LiveGmailsExportTabProps {
+  gmails: BusinessGmailData[];
+  batches: ScrapeBatchData[];
+  regionFilter: string;
+  categoryFilter: string;
+  statusMode: 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD';
+  originFilter: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT';
+  searchQuery: string;
+  regionOptions: string[];
+  categoryOptions: string[];
+  exportCsvHref: string;
+  exportXlsxHref: string;
+  onChangeRegion: (v: string) => void;
+  onChangeCategory: (v: string) => void;
+  onChangeStatusMode: (v: 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD') => void;
+  onChangeOrigin: (v: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT') => void;
+  onChangeSearch: (v: string) => void;
+  onRefreshDashboard: () => Promise<void>;
+  onNotify: (type: 'success' | 'error', message: string) => void;
+}
+
+export function LiveGmailsExportTab({
+  gmails,
+  batches,
+  regionFilter,
+  categoryFilter,
+  statusMode,
+  originFilter,
+  searchQuery,
+  regionOptions,
+  categoryOptions,
+  exportCsvHref,
+  exportXlsxHref,
+  onChangeRegion,
+  onChangeCategory,
+  onChangeStatusMode,
+  onChangeOrigin,
+  onChangeSearch,
+  onRefreshDashboard,
+  onNotify,
+}: LiveGmailsExportTabProps) {
+  const [verifying, setVerifying] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [rollbackPreview, setRollbackPreview] = useState<{
+    batchId: string;
+    regionLabel: string;
+    categoryLabel: string;
+    sitesToDelete: number;
+    gmailsToDelete: number;
+  } | null>(null);
+  const [rollingBack, setRollingBack] = useState(false);
+
+  const handleCopyAll = async () => {
+    const list = gmails.map((g) => g.email).join('\n');
+    if (!list) return;
+    await navigator.clipboard.writeText(list);
+    onNotify('success', `${UI_CONFIG.messages.copiedGmails} (${gmails.length})`);
+  };
+
+  const handleCopyOne = async (id: string, email: string) => {
+    await navigator.clipboard.writeText(email);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+  };
+
+  const handleVerifyLoop = async (reverifyAll: boolean) => {
+    setVerifying(true);
+    try {
+      let rounds = 0;
+      while (rounds < 30) {
+        rounds += 1;
+        const res = await fetch('/api/scraper/stage3-verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            reverifyAll: reverifyAll && rounds === 1,
+            limit: APP_FEATURES.verifyBatchSize,
+          }),
+        });
+        const data = (await res.json()) as {
+          checkedCount?: number;
+          remainingUnverified?: number;
+          error?: string;
+        };
+        if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+        await onRefreshDashboard();
+        if (!data.checkedCount || !data.remainingUnverified) break;
+      }
+      onNotify('success', UI_CONFIG.messages.verifyDone);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleDryRunRollback = async (batchId: string) => {
+    try {
+      const res = await fetch(`/api/batches/${batchId}/rollback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setRollbackPreview(data);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    }
+  };
+
+  const handleConfirmRollback = async () => {
+    if (!rollbackPreview) return;
+    setRollingBack(true);
+    try {
+      const res = await fetch(`/api/batches/${rollbackPreview.batchId}/rollback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun: false }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setRollbackPreview(null);
+      await onRefreshDashboard();
+      onNotify('success', UI_CONFIG.messages.rollbackDone);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setRollingBack(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-base font-semibold text-[#0F172A]">
+            {UI_CONFIG.gmails.title} ({gmails.length})
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={verifying}
+              onClick={() => void handleVerifyLoop(false)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              <PlayIcon className="h-4 w-4" />
+              <span>
+                {verifying ? UI_CONFIG.gmails.verifyingBtn : UI_CONFIG.gmails.verifyPendingBtn}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={verifying || gmails.length === 0}
+              onClick={() => void handleVerifyLoop(true)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
+            >
+              <span>{UI_CONFIG.gmails.reverifyAllBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={gmails.length === 0}
+              onClick={() => void handleCopyAll()}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 disabled:opacity-50"
+            >
+              <CopyIcon className="h-4 w-4" />
+              <span>{UI_CONFIG.gmails.copyBtn}</span>
+            </button>
+
+            <a
+              href={exportCsvHref}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-50"
+            >
+              <DownloadIcon className="h-4 w-4" />
+              <span>{UI_CONFIG.gmails.exportCsvBtn}</span>
+            </a>
+
+            <a
+              href={exportXlsxHref}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+            >
+              <DownloadIcon className="h-4 w-4" />
+              <span>{UI_CONFIG.gmails.exportXlsxBtn}</span>
+            </a>
+          </div>
+        </div>
+
+        {/* Filters */}
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => onChangeSearch(e.target.value)}
+            placeholder={UI_CONFIG.gmails.searchPlaceholder}
+            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+          />
+
+          <select
+            value={statusMode}
+            onChange={(e) =>
+              onChangeStatusMode(
+                e.target.value as 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD'
+              )
+            }
+            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+          >
+            {UI_CONFIG.gmails.statusOptions.map((opt) => (
+              <option key={opt.code} value={opt.code}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={originFilter}
+            onChange={(e) =>
+              onChangeOrigin(
+                e.target.value as 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT'
+              )
+            }
+            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+          >
+            {UI_CONFIG.gmails.originOptions.map((opt) => (
+              <option key={opt.code} value={opt.code}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={regionFilter}
+            onChange={(e) => onChangeRegion(e.target.value)}
+            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+          >
+            <option value="ALL">
+              {UI_CONFIG.gmails.filterRegion}: {UI_CONFIG.gmails.allOption}
+            </option>
+            {regionOptions.map((r) => (
+              <option key={r} value={r}>
+                {r}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={categoryFilter}
+            onChange={(e) => onChangeCategory(e.target.value)}
+            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+          >
+            <option value="ALL">
+              {UI_CONFIG.gmails.filterCategory}: {UI_CONFIG.gmails.allOption}
+            </option>
+            {categoryOptions.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Gmail Table */}
+        <div className="touch-scroll-x mt-4 overflow-x-auto">
+          {gmails.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-[#E2E8F0] p-6 text-center text-sm text-slate-500">
+              {UI_CONFIG.gmails.empty}
+            </p>
+          ) : (
+            <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
+                  <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.gmail}</th>
+                  <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.verify}</th>
+                  <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.company}</th>
+                  <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.contact}</th>
+                  <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.source}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {gmails.map((g) => {
+                  const verifyClass =
+                    g.verifyStatus === 'LIVE'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : g.verifyStatus === 'DEAD'
+                        ? 'border-rose-200 bg-rose-50 text-rose-800'
+                        : 'border-slate-200 bg-slate-100 text-slate-700';
+
+                  return (
+                    <tr key={g.id} className="align-top hover:bg-slate-50">
+                      <td className="px-3 py-3">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-[#1D4ED8]">{g.email}</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyOne(g.id, g.email)}
+                            className="rounded border border-[#E2E8F0] bg-white px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+                          >
+                            {copiedId === g.id ? UI_CONFIG.gmails.copiedBtn : 'Copy'}
+                          </button>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {UI_CONFIG.statusLabels.foundOrigin[g.foundOrigin] || g.foundOrigin}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <span
+                          className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-semibold ${verifyClass}`}
+                        >
+                          {UI_CONFIG.statusLabels.verifyStatus[g.verifyStatus] || g.verifyStatus}
+                        </span>
+                        {g.verifyNote && (
+                          <div className="mt-1 max-w-[210px] text-[11px] text-slate-500">
+                            {g.verifyNote}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="font-semibold text-[#0F172A]">{g.companyName}</div>
+                        <div className="mt-0.5 text-[11px] text-slate-600">
+                          {g.regionName} | {g.categoryName}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-slate-700">
+                        <div>{g.phone || '-'}</div>
+                        {g.address && (
+                          <div className="mt-0.5 max-w-[200px] text-[11px] text-slate-500">
+                            {g.address}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-3">
+                        <a
+                          href={g.foundOnUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex max-w-[220px] items-center gap-1 truncate text-[#1D4ED8] hover:underline"
+                        >
+                          <span className="truncate">{g.foundOnUrl}</span>
+                          <ExternalLinkIcon />
+                        </a>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+
+      {/* Batch History & Safe Rollback */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
+        <h3 className="text-sm font-semibold text-[#0F172A]">{UI_CONFIG.gmails.batchesTitle}</h3>
+
+        {rollbackPreview && (
+          <div className="mt-3 flex flex-col gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+            <div className="text-amber-950">
+              Sẽ xóa <strong>{rollbackPreview.sitesToDelete}</strong> doanh nghiệp và{' '}
+              <strong>{rollbackPreview.gmailsToDelete}</strong> Gmail của đợt{' '}
+              <strong>
+                {rollbackPreview.regionLabel} x {rollbackPreview.categoryLabel}
+              </strong>
+              .
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={rollingBack}
+                onClick={() => void handleConfirmRollback()}
+                className="min-h-[38px] rounded-lg bg-rose-700 px-3 py-1.5 font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
+              >
+                {UI_CONFIG.gmails.confirmRollbackBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRollbackPreview(null)}
+                className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 font-semibold text-slate-700"
+              >
+                {UI_CONFIG.gmails.cancelRollbackBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="touch-scroll-x mt-3 overflow-x-auto">
+          {batches.length === 0 ? (
+            <p className="text-xs text-slate-500">{UI_CONFIG.gmails.batchesEmpty}</p>
+          ) : (
+            <table className="w-full min-w-[700px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
+                  <th className="px-3 py-2 font-semibold">{UI_CONFIG.gmails.batchCols.id}</th>
+                  <th className="px-3 py-2 font-semibold">{UI_CONFIG.gmails.batchCols.scope}</th>
+                  <th className="px-3 py-2 font-semibold">{UI_CONFIG.gmails.batchCols.counts}</th>
+                  <th className="px-3 py-2 font-semibold">{UI_CONFIG.gmails.batchCols.status}</th>
+                  <th className="px-3 py-2 font-semibold">
+                    {UI_CONFIG.gmails.batchCols.createdAt}
+                  </th>
+                  <th className="px-3 py-2 font-semibold">{UI_CONFIG.gmails.batchCols.action}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {batches.map((b) => (
+                  <tr key={b.id}>
+                    <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                      {b.id.slice(0, 8)}
+                    </td>
+                    <td className="px-3 py-2 font-medium text-[#0F172A]">
+                      {b.regionLabel} x {b.categoryLabel}
+                    </td>
+                    <td className="px-3 py-2 text-slate-700">
+                      {b.companiesFound} / {b.websitesFound} / {b.gmailsFound}
+                    </td>
+                    <td className="px-3 py-2 text-slate-700">
+                      {UI_CONFIG.statusLabels.batchStatus[b.status] || b.status}
+                    </td>
+                    <td className="px-3 py-2 text-slate-500">
+                      {new Date(b.createdAt).toLocaleString('vi-VN')}
+                    </td>
+                    <td className="px-3 py-2">
+                      {b.status !== 'ROLLED_BACK' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDryRunRollback(b.id)}
+                          className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100"
+                        >
+                          {UI_CONFIG.gmails.dryRunBtn}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

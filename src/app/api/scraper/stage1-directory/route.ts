@@ -1,0 +1,98 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { prisma } from '@/lib/prisma';
+import { resetGlobalStop } from '@/lib/async-queue';
+import { harvestDirectoryPage } from '@/services/trangvang247.service';
+import { UI_CONFIG } from '@/config/ui-config';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json().catch(() => ({}))) as {
+      action?: 'START_BATCH' | 'HARVEST_PAGE' | 'FINISH_BATCH';
+      batchId?: string;
+      regionLabel?: string;
+      categoryLabel?: string;
+      sourceEntryUrl?: string;
+      provinceSlug?: string;
+      categorySlug?: string;
+      keyword?: string;
+      directUrl?: string;
+      page?: number;
+      useChrome9222?: boolean;
+      finalStatus?: 'COMPLETED' | 'STOPPED';
+    };
+
+    if (body.action === 'START_BATCH') {
+      resetGlobalStop();
+      const batch = await prisma.scrapeBatch.create({
+        data: {
+          regionLabel: body.regionLabel || 'Tùy chọn',
+          categoryLabel: body.categoryLabel || 'Tất cả',
+          sourceEntryUrl: body.sourceEntryUrl || null,
+          status: 'RUNNING',
+        },
+      });
+      return NextResponse.json({ batchId: batch.id });
+    }
+
+    if (body.action === 'FINISH_BATCH') {
+      if (!body.batchId) {
+        return NextResponse.json({ error: 'Thiếu batchId' }, { status: 400 });
+      }
+      const [companiesFound, websitesFound, gmailsFound] = await Promise.all([
+        prisma.businessSite.count({ where: { batchId: body.batchId } }),
+        prisma.businessSite.count({
+          where: { batchId: body.batchId, websiteUrl: { not: null } },
+        }),
+        prisma.businessGmail.count({ where: { batchId: body.batchId } }),
+      ]);
+
+      const batch = await prisma.scrapeBatch.update({
+        where: { id: body.batchId },
+        data: {
+          status: body.finalStatus === 'STOPPED' ? 'STOPPED' : 'COMPLETED',
+          companiesFound,
+          websitesFound,
+          gmailsFound,
+        },
+      });
+      return NextResponse.json({ batch });
+    }
+
+    let batchId = body.batchId;
+    if (!batchId) {
+      resetGlobalStop();
+      const batch = await prisma.scrapeBatch.create({
+        data: {
+          regionLabel: body.regionLabel || body.provinceSlug || 'Toàn quốc',
+          categoryLabel: body.categoryLabel || body.categorySlug || 'Tất cả',
+          sourceEntryUrl: body.directUrl || null,
+          status: 'RUNNING',
+        },
+      });
+      batchId = batch.id;
+    }
+
+    const result = await harvestDirectoryPage({
+      batchId,
+      provinceSlug: body.provinceSlug?.trim() || undefined,
+      categorySlug: body.categorySlug?.trim() || undefined,
+      keyword: body.keyword?.trim() || undefined,
+      directUrl: body.directUrl?.trim() || undefined,
+      page: Math.max(1, body.page ?? 1),
+      useChrome9222: Boolean(body.useChrome9222),
+    });
+
+    return NextResponse.json({
+      batchId,
+      ...result,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : UI_CONFIG.errors.genericError },
+      { status: 500 }
+    );
+  }
+}

@@ -1,5 +1,6 @@
 generator client {
-  provider = "prisma-client-js"
+  provider      = "prisma-client-js"
+  binaryTargets = ["native"]
 }
 
 datasource db {
@@ -7,184 +8,89 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-model SystemSetting {
-  key       String   @id
-  value     String
-  updatedAt DateTime @updatedAt
+model TaxonomyItem {
+  id         String   @id @default(uuid())
+  type       String
+  code       String
+  name       String
+  url        String?
+  parentCode String?
+  updatedAt  DateTime @updatedAt
+
+  @@unique([type, code])
+  @@index([type])
 }
 
-model SearchQueryCache {
-  id              String   @id @default(uuid())
-  queryHash       String   @unique
-  engine          String
-  zoneCode        String
-  queryText       String
-  page            Int
-  urlsCrawled     Int      @default(0)
-  gmailsExtracted Int      @default(0)
-  createdAt       DateTime @default(now())
+model ScrapeBatch {
+  id             String   @id @default(uuid())
+  regionLabel    String
+  categoryLabel  String
+  sourceEntryUrl String?
+  companiesFound Int      @default(0)
+  websitesFound  Int      @default(0)
+  gmailsFound    Int      @default(0)
+  status         String   @default("RUNNING")
+  createdAt      DateTime @default(now())
 
-  @@index([engine])
-  @@index([zoneCode])
-  @@index([createdAt])
+  sites  BusinessSite[]
+  gmails BusinessGmail[]
 }
 
-model PipelineRun {
-  id            String   @id @default(uuid())
-  stage         String
-  zoneCodesJson String
-  status        String   @default("RUNNING")
-  summaryJson   String   @default("{}")
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+model BusinessSite {
+  id              String    @id @default(uuid())
+  dedupeKey       String    @unique
+  batchId         String
+  companyName     String
+  regionName      String
+  categoryName    String
+  address         String?
+  phone           String?
+  tv247ListingUrl String
+  rawWebsiteUrl   String?
+  websiteUrl      String?
+  cleanDomain     String?
+  directoryEmail  String?
+  webCrawlStatus  String    @default("PENDING")
+  httpStatus      Int?
+  subpagesScanned Int       @default(0)
+  workEmailsNote  String?
+  errorNote       String?
+  crawledAt       DateTime?
+  createdAt       DateTime  @default(now())
 
-  @@index([stage])
-  @@index([status])
-  @@index([createdAt])
+  batch  ScrapeBatch     @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  gmails BusinessGmail[]
+
+  @@index([batchId])
+  @@index([webCrawlStatus])
+  @@index([regionName])
+  @@index([categoryName])
 }
 
-model Company {
-  id                 String         @id @default(uuid())
-  placeId            String         @unique
-  runId              String
-  zoneCode           String
-  rawName            String
-  normalizedName     String
-  coreBrand          String?
-  englishName        String?
-  address            String?
-  googleMapsUrl      String?
-  phone              String?
-  website            String?
-  websiteDomain      String?
-  websiteStatus      String         @default("UNCHECKED")
-  publicGmail        String?
-  linkedinCompanyUrl String?
-  lastCrawledAt      DateTime?
-  status             String         @default("MAPS_SYNCED")
-  createdAt          DateTime       @default(now())
-  updatedAt          DateTime       @updatedAt
-  leads              Lead[]
-  gmailContacts      GmailContact[]
+model BusinessGmail {
+  id             String    @id @default(uuid())
+  canonicalGmail String    @unique
+  email          String
+  businessId     String
+  batchId        String
+  companyName    String
+  regionName     String
+  categoryName   String
+  phone          String?
+  address        String?
+  websiteUrl     String?
+  foundOnUrl     String
+  foundOrigin    String
+  verifyStatus   String    @default("UNVERIFIED")
+  verifyNote     String?
+  verifiedAt     DateTime?
+  createdAt      DateTime  @default(now())
 
-  @@index([runId])
-  @@index([zoneCode])
-  @@index([status])
-  @@index([websiteStatus])
-}
+  business BusinessSite @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  batch    ScrapeBatch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
 
-model GmailContact {
-  id               String    @id @default(uuid())
-  canonicalGmail   String    @unique
-  email            String
-  zoneCode         String
-  companyId        String?
-  company          Company?  @relation(fields: [companyId], references: [id], onDelete: SetNull)
-  companyName      String?
-  contactPerson    String?
-  roleOrDepartment String?
-  department       String?
-  categoryTag      String?
-  phone            String?
-  workEmailBackup  String?
-  addressSnippet   String?
-  sourceType       String    @default("MAPS_WEBSITE")
-  sourceEngine     String    @default("MAPS_COMPANY_WEB")
-  sourceDomain     String?
-  sourceUrl        String?
-  evidenceSnippet  String?
-  verifyStatus     String    @default("UNVERIFIED")
-  verifyMethod     String    @default("NONE")
-  verifyNote       String?
-  isLive           Boolean   @default(false)
-  runId            String?
-  verifiedAt       DateTime?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
-
-  @@index([zoneCode])
-  @@index([companyId])
-  @@index([sourceType])
-  @@index([sourceEngine])
-  @@index([department])
-  @@index([categoryTag])
-  @@index([sourceDomain])
+  @@index([batchId])
   @@index([verifyStatus])
-  @@index([isLive])
-  @@index([runId])
-}
-
-model Lead {
-  id                String   @id @default(uuid())
-  linkedinUrl       String   @unique
-  companyId         String?
-  company           Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
-  runId             String
-  zoneCode          String
-  companyNameRef    String
-  fullName          String
-  headline          String?
-  jobTitle          String?
-  segment           String
-  signalhireUid     String?
-  personalGmail     String?
-  workEmail         String?
-  personalPhone     String?
-  emailVerifyStatus String   @default("UNVERIFIED")
-  source            String
-  enrichStatus      String   @default("PENDING")
-  readyForOutreach  Boolean  @default(false)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-
-  @@index([runId])
-  @@index([zoneCode])
-  @@index([segment])
-  @@index([enrichStatus])
-  @@index([emailVerifyStatus])
-  @@index([companyId])
-}
-
-model EnrichmentJob {
-  id            String   @id @default(uuid())
-  requestId     String   @unique
-  runId         String
-  batchSize     Int
-  leadIdsJson   String
-  status        String   @default("SUBMITTED")
-  creditsBefore Int?
-  creditsAfter  Int?
-  errorMessage  String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-
-  @@index([runId])
-  @@index([status])
-}
-
-model WebhookEvent {
-  id          String    @id @default(uuid())
-  requestId   String    @unique
-  rawPayload  String
-  processed   Boolean   @default(false)
-  errorLog    String?
-  receivedAt  DateTime  @default(now())
-  processedAt DateTime?
-
-  @@index([processed])
-  @@index([receivedAt])
-}
-
-model RejectedRecord {
-  id              String   @id @default(uuid())
-  runId           String
-  stage           String
-  rawTitle        String
-  rawAddressOrUrl String
-  rejectReason    String
-  createdAt       DateTime @default(now())
-
-  @@index([runId])
-  @@index([stage])
-  @@index([createdAt])
+  @@index([regionName])
+  @@index([categoryName])
 }

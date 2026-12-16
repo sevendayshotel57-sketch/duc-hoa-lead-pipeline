@@ -1,0 +1,282 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import puppeteer, { type Browser, type Page } from 'puppeteer-core';
+
+const TEMP_CHROME_PROFILE_DIR = path.join(os.tmpdir(), 'tv247-light-chrome');
+
+export interface TempChromeStatus {
+  isOpen: boolean;
+  port: number;
+  profileDir: string;
+  currentUrl: string;
+  lastAction: string;
+}
+
+interface TempChromeState {
+  browser: Browser | null;
+  page: Page | null;
+  childPid: number | null;
+  launchLock: Promise<{ browser: Browser; page: Page }> | null;
+  status: TempChromeStatus;
+}
+
+const globalChrome = globalThis as unknown as {
+  __tv247TempChrome?: TempChromeState;
+};
+
+function getChromeState(): TempChromeState {
+  if (!globalChrome.__tv247TempChrome) {
+    globalChrome.__tv247TempChrome = {
+      browser: null,
+      page: null,
+      childPid: null,
+      launchLock: null,
+      status: {
+        isOpen: false,
+        port: 9222,
+        profileDir: TEMP_CHROME_PROFILE_DIR,
+        currentUrl: '',
+        lastAction: 'Đang dùng HTTP Fetch siêu nhẹ (chưa mở Chrome)',
+      },
+    };
+  }
+  return globalChrome.__tv247TempChrome;
+}
+
+function detectWindowsChromePath(): string | null {
+  const candidates = [
+    process.env.CHROME_EXECUTABLE_PATH?.trim() || '',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe')
+      : '',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean);
+
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // Ignore permission probes
+    }
+  }
+  return null;
+}
+
+async function isPort9222Open(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const res = await fetch('http://127.0.0.1:9222/json/version', {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function getTempChromeStatus(): Promise<TempChromeStatus> {
+  const st = getChromeState();
+  const open = await isPort9222Open();
+  if (!open && st.status.isOpen) {
+    st.browser = null;
+    st.page = null;
+    st.status.isOpen = false;
+    st.status.lastAction = 'Chrome 9222 đã đóng';
+  }
+  return { ...st.status, isOpen: open || Boolean(st.browser?.connected) };
+}
+
+export async function launchOrConnectTempChrome(): Promise<{
+  browser: Browser;
+  page: Page;
+}> {
+  const st = getChromeState();
+  if (st.launchLock) return st.launchLock;
+
+  const start = async () => {
+    if (st.browser && st.browser.connected && st.page && !st.page.isClosed()) {
+      st.status.isOpen = true;
+      return { browser: st.browser, page: st.page };
+    }
+
+    let reachable = await isPort9222Open();
+    if (!reachable) {
+      const exePath = detectWindowsChromePath();
+      if (!exePath) {
+        throw new Error(
+          'Không tìm thấy Chrome/Edge trên Windows. Hãy cấu hình CHROME_EXECUTABLE_PATH trong .env.'
+        );
+      }
+      fs.mkdirSync(TEMP_CHROME_PROFILE_DIR, { recursive: true });
+
+      const child = spawn(
+        exePath,
+        [
+          '--remote-debugging-port=9222',
+          `--user-data-dir=${TEMP_CHROME_PROFILE_DIR}`,
+          '--disk-cache-size=1',
+          '--media-cache-size=1',
+          '--disable-component-update',
+          '--disable-background-networking',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--ignore-certificate-errors',
+          '--start-maximized',
+          'about:blank',
+        ],
+        { detached: true, stdio: 'ignore' }
+      );
+      st.childPid = child.pid ?? null;
+      child.unref();
+
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        reachable = await isPort9222Open();
+        if (reachable) break;
+      }
+      if (!reachable) {
+        throw new Error('Cổng Chrome 9222 không phản hồi sau 10 giây.');
+      }
+    }
+
+    const browser = await puppeteer.connect({
+      browserURL: 'http://127.0.0.1:9222',
+      defaultViewport: null,
+      acceptInsecureCerts: true,
+    });
+
+    browser.on('disconnected', () => {
+      st.browser = null;
+      st.page = null;
+      st.status.isOpen = false;
+      st.status.lastAction = 'Cửa sổ Chrome 9222 đã đóng';
+    });
+
+    const pages = (await browser.pages()).filter((p) => !p.isClosed());
+    const page = pages[0] || (await browser.newPage());
+
+    st.browser = browser;
+    st.page = page;
+    st.status.isOpen = true;
+    st.status.lastAction = 'Đã kết nối Chrome 9222 (Profile tạm ngoài dự án)';
+    return { browser, page };
+  };
+
+  st.launchLock = start().finally(() => {
+    st.launchLock = null;
+  });
+
+  return st.launchLock;
+}
+
+export async function closeAndCleanTempChrome(): Promise<TempChromeStatus> {
+  const st = getChromeState();
+  try {
+    if (st.browser && st.browser.connected) {
+      await st.browser.close();
+    }
+  } catch {
+    if (st.childPid) {
+      try {
+        process.kill(st.childPid);
+      } catch {
+        // Ignore already-closed PID
+      }
+    }
+  }
+
+  st.browser = null;
+  st.page = null;
+  st.childPid = null;
+
+  await new Promise((r) => setTimeout(r, 400));
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      fs.rmSync(TEMP_CHROME_PROFILE_DIR, { recursive: true, force: true });
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  st.status.isOpen = false;
+  st.status.currentUrl = '';
+  st.status.lastAction = 'Đã đóng Chrome 9222 và xóa sạch thư mục tạm os.tmpdir()';
+  return { ...st.status };
+}
+
+export async function fetchHtmlViaTempChrome(
+  url: string,
+  options: { timeoutMs?: number; actionLabel?: string } = {}
+): Promise<{ ok: boolean; status: number; finalUrl: string; body: string; error?: string }> {
+  const { page } = await launchOrConnectTempChrome();
+  const st = getChromeState();
+  const timeoutMs = options.timeoutMs ?? 10000;
+
+  st.status.currentUrl = url;
+  st.status.lastAction = options.actionLabel || `Đang mở ${url.slice(0, 70)}`;
+
+  try {
+    const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+    const status = res?.status() ?? 200;
+    const html = await page.content().catch(() => '');
+    const finalUrl = page.url();
+    st.status.currentUrl = finalUrl;
+
+    return {
+      ok: status >= 200 && status < 400 && html.length > 0,
+      status,
+      finalUrl,
+      body: html,
+    };
+  } catch (err) {
+    const finalUrl = page.url();
+    const html = await page.content().catch(() => '');
+    if (html.length > 500) {
+      return { ok: true, status: 200, finalUrl, body: html };
+    }
+    return {
+      ok: false,
+      status: 0,
+      finalUrl,
+      body: '',
+      error: err instanceof Error ? err.message : 'Lỗi tải trang Chrome',
+    };
+  }
+}
+
+export async function highlightGmailsOnTempChrome(emails: string[]): Promise<void> {
+  const st = getChromeState();
+  if (!st.page || st.page.isClosed() || emails.length === 0) return;
+  const targets = emails.map((e) => e.toLowerCase());
+  try {
+    await st.page.evaluate((list) => {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode()) !== null) {
+        const text = (node.textContent || '').toLowerCase();
+        if (text.includes('@') && list.some((em) => text.includes(em))) {
+          const parent = node.parentElement;
+          if (parent) {
+            parent.style.outline = '3px solid #16A34A';
+            parent.style.backgroundColor = '#DCFCE7';
+            parent.style.color = '#0F172A';
+            parent.style.borderRadius = '4px';
+          }
+        }
+      }
+    }, targets);
+  } catch {
+    // Ignore transient DOM detachment
+  }
+}
