@@ -1,11 +1,18 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
-import { APP_FEATURES, PRIORITY_REGION_CODES, UI_CONFIG } from '@/config/ui-config';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  APP_FEATURES,
+  PRIORITY_REGION_CODES,
+  TURBO_SPEED_PROFILES,
+  UI_CONFIG,
+  type TurboSpeedProfileId,
+} from '@/config/ui-config';
 import type {
   PreviewBusinessItem,
   TaxonomyItemData,
   TempChromeStatusData,
+  TurboEngineStatus,
 } from '@/types/tv247';
 import {
   ExternalLinkIcon,
@@ -44,6 +51,13 @@ export function DirectoryHarvestTab({
   const [maxPages, setMaxPages] = useState<number>(APP_FEATURES.defaultMaxPages);
   const [useChrome9222, setUseChrome9222] = useState(false);
 
+  // Turbo Streaming controls
+  const [speedProfile, setSpeedProfile] = useState<TurboSpeedProfileId>('TURBO');
+  const [earlyExitOnEmail, setEarlyExitOnEmail] = useState(true);
+  const [skipVerification, setSkipVerification] = useState(false);
+  const [turboStatus, setTurboStatus] = useState<TurboEngineStatus | null>(null);
+  const [turboActiveMode, setTurboActiveMode] = useState(false);
+
   const [syncingTax, setSyncingTax] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [previewItems, setPreviewItems] = useState<PreviewBusinessItem[]>([]);
@@ -57,6 +71,80 @@ export function DirectoryHarvestTab({
 
   const pauseRef = useRef(false);
   const stopRef = useRef(false);
+  const pollTickRef = useRef(0);
+
+  const pollTurboStatusOnce = useCallback(async (): Promise<TurboEngineStatus | null> => {
+    try {
+      const res = await fetch('/api/scraper/turbo-status', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const st = (await res.json()) as TurboEngineStatus;
+      setTurboStatus(st);
+      if (st.logs && st.logs.length > 0) {
+        setLogs([...st.logs].reverse().slice(0, 350));
+      }
+
+      const isActive = st.state === 'RUNNING' || st.state === 'PAUSED' || st.state === 'STOPPING';
+      if (isActive) {
+        setTurboActiveMode(true);
+        setRunning(true);
+        setPaused(st.state === 'PAUSED');
+        setProgressText(`${UI_CONFIG.harvest.turbo.stateLabels[st.state] || st.state}: ${st.currentScopeLabel}`);
+        const totalEst = Math.max(1, st.totalCombinations);
+        const comboPct = Math.round((st.completedCombinations / totalEst) * 65);
+        const totalWebs = Math.max(1, st.lane2.completed + st.lane2.pending + st.lane2.active);
+        const crawlPct = st.lane2.completed > 0 ? Math.round((st.lane2.completed / totalWebs) * 30) : 0;
+        setProgressPct(Math.min(97, Math.max(8, comboPct + crawlPct)));
+      }
+      return st;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void pollTurboStatusOnce();
+  }, [pollTurboStatusOnce]);
+
+  useEffect(() => {
+    if (!turboActiveMode) return;
+    const timer = setInterval(async () => {
+      pollTickRef.current += 1;
+      const st = await pollTurboStatusOnce();
+      if (!st) return;
+
+      if (pollTickRef.current % 3 === 0) {
+        void onRefreshDashboard();
+      }
+
+      if (st.state === 'COMPLETED' || st.state === 'STOPPED' || st.state === 'ERROR') {
+        setTurboActiveMode(false);
+        setRunning(false);
+        setPaused(false);
+        setProgressPct(st.state === 'COMPLETED' ? 100 : 0);
+        setProgressText(
+          st.state === 'COMPLETED'
+            ? st.mode === 'PENDING_ONLY'
+              ? UI_CONFIG.messages.crawlPendingDone
+              : UI_CONFIG.messages.fullPipelineDone
+            : st.state === 'ERROR'
+              ? st.errorMessage || UI_CONFIG.errors.genericError
+              : 'Đã dừng tiến trình Turbo an toàn.'
+        );
+        if (st.state === 'COMPLETED') {
+          onNotify(
+            'success',
+            st.mode === 'PENDING_ONLY'
+              ? UI_CONFIG.messages.crawlPendingDone
+              : UI_CONFIG.messages.fullPipelineDone
+          );
+        } else if (st.state === 'ERROR') {
+          onNotify('error', st.errorMessage || UI_CONFIG.errors.genericError);
+        }
+        await onRefreshDashboard();
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [turboActiveMode, pollTurboStatusOnce, onRefreshDashboard, onNotify]);
 
   const addLogs = (lines: string[]) => {
     if (!lines || lines.length === 0) return;
@@ -188,7 +276,26 @@ export function DirectoryHarvestTab({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'STOP' }),
     }).catch(() => {});
+    if (turboActiveMode) {
+      await pollTurboStatusOnce();
+    }
     onNotify('success', UI_CONFIG.messages.stoppedRun);
+  };
+
+  const handleTogglePause = async () => {
+    if (turboActiveMode) {
+      const nextPause = !paused;
+      await fetch('/api/scraper/turbo-start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: nextPause ? 'PAUSE' : 'RESUME' }),
+      }).catch(() => {});
+      setPaused(nextPause);
+      await pollTurboStatusOnce();
+      return;
+    }
+    pauseRef.current = !pauseRef.current;
+    setPaused(pauseRef.current);
   };
 
   const runWebsiteAndVerifyLoop = async (batchId?: string) => {
@@ -272,12 +379,6 @@ export function DirectoryHarvestTab({
       return;
     }
 
-    stopRef.current = false;
-    pauseRef.current = false;
-    setPaused(false);
-    setRunning(true);
-    setProgressPct(5);
-
     const clampedPages = Math.min(
       APP_FEATURES.maxMaxPages,
       Math.max(APP_FEATURES.minMaxPages, Number(maxPages) || APP_FEATURES.defaultMaxPages)
@@ -293,6 +394,60 @@ export function DirectoryHarvestTab({
         .map((c) => categories.find((x) => x.code === c)?.name || c)
         .slice(0, 3)
         .join(', ') || 'Tất cả';
+
+    // Default fast path: Server-side 3-lane Turbo Streaming Engine
+    if (!useChrome9222) {
+      try {
+        setRunning(true);
+        setPaused(false);
+        setProgressPct(6);
+        setProgressText('Đang khởi động động cơ Turbo Streaming 3 làn...');
+
+        const res = await fetch('/api/scraper/turbo-start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'FULL_PIPELINE',
+            speedProfile,
+            earlyExitOnEmail,
+            skipVerification,
+            regionCodes: selectedRegions,
+            categoryCodes: selectedCategories,
+            regionLabel: regionNames,
+            categoryLabel: catNames,
+            keyword: keyword.trim() || undefined,
+            directUrls,
+            maxPages: clampedPages,
+          }),
+        });
+        const data = (await res.json()) as {
+          started?: boolean;
+          alreadyRunning?: boolean;
+          status?: TurboEngineStatus;
+          error?: string;
+        };
+        if (!res.ok && !data.alreadyRunning) {
+          throw new Error(data.error || UI_CONFIG.errors.genericError);
+        }
+        if (data.status) {
+          setTurboStatus(data.status);
+        }
+        pollTickRef.current = 0;
+        setTurboActiveMode(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
+        addLogs([`[LỖI TURBO] ${msg}`]);
+        onNotify('error', msg);
+        setRunning(false);
+      }
+      return;
+    }
+
+    stopRef.current = false;
+    pauseRef.current = false;
+    setPaused(false);
+    setRunning(true);
+    setProgressPct(5);
 
     let batchId: string | undefined;
 
@@ -418,6 +573,43 @@ export function DirectoryHarvestTab({
   const handleCrawlPendingOnly = async () => {
     if (pendingWebsitesCount === 0) {
       onNotify('error', UI_CONFIG.errors.noPendingWebsites);
+      return;
+    }
+
+    if (!useChrome9222) {
+      try {
+        setRunning(true);
+        setPaused(false);
+        setProgressPct(10);
+        setProgressText('Đang nạp Website PENDING vào Turbo Worker Pool...');
+
+        const res = await fetch('/api/scraper/turbo-start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'PENDING_ONLY',
+            speedProfile,
+            earlyExitOnEmail,
+            skipVerification,
+          }),
+        });
+        const data = (await res.json()) as {
+          status?: TurboEngineStatus;
+          alreadyRunning?: boolean;
+          error?: string;
+        };
+        if (!res.ok && !data.alreadyRunning) {
+          throw new Error(data.error || UI_CONFIG.errors.genericError);
+        }
+        if (data.status) setTurboStatus(data.status);
+        pollTickRef.current = 0;
+        setTurboActiveMode(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
+        addLogs([`[LỖI TURBO] ${msg}`]);
+        onNotify('error', msg);
+        setRunning(false);
+      }
       return;
     }
 
@@ -659,6 +851,69 @@ export function DirectoryHarvestTab({
           </div>
         </div>
 
+        {/* Turbo Streaming Speed Profile & Pipeline Options */}
+        <div className="mt-4 rounded-xl border border-blue-200 bg-[#F8FAFC] p-3.5">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <h3 className="text-xs font-semibold text-[#0F172A]">
+              {UI_CONFIG.harvest.turbo.panelTitle}
+            </h3>
+            {useChrome9222 && (
+              <span className="text-[11px] font-medium text-amber-800">
+                Đang bật Chrome 9222 tuần tự (tắt Chrome 9222 để chạy đa luồng Turbo tối đa)
+              </span>
+            )}
+          </div>
+
+          <div className="mt-2.5">
+            <label
+              htmlFor="turbo-speed-select"
+              className="block text-xs font-medium text-slate-700"
+            >
+              {UI_CONFIG.harvest.turbo.speedLabel}
+            </label>
+            <select
+              id="turbo-speed-select"
+              disabled={running}
+              value={speedProfile}
+              onChange={(e) => setSpeedProfile(e.target.value as TurboSpeedProfileId)}
+              className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base font-medium text-[#0F172A] sm:text-sm"
+            >
+              {(Object.keys(TURBO_SPEED_PROFILES) as TurboSpeedProfileId[]).map((key) => (
+                <option key={key} value={key}>
+                  {TURBO_SPEED_PROFILES[key].label}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-[11px] text-slate-600">
+              {TURBO_SPEED_PROFILES[speedProfile].description}
+            </p>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
+              <input
+                type="checkbox"
+                checked={earlyExitOnEmail}
+                disabled={running}
+                onChange={(e) => setEarlyExitOnEmail(e.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
+              />
+              <span>{UI_CONFIG.harvest.turbo.earlyExitLabel}</span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
+              <input
+                type="checkbox"
+                checked={skipVerification}
+                disabled={running}
+                onChange={(e) => setSkipVerification(e.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
+              />
+              <span>{UI_CONFIG.harvest.turbo.skipVerifyLabel}</span>
+            </label>
+          </div>
+        </div>
+
         {/* Optional Lightweight Chrome 9222 Temp Profile Toggle */}
         <div className="mt-4 flex flex-col gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 sm:flex-row sm:items-center sm:justify-between">
           <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-[#0F172A]">
@@ -729,10 +984,7 @@ export function DirectoryHarvestTab({
             <>
               <button
                 type="button"
-                onClick={() => {
-                  pauseRef.current = !pauseRef.current;
-                  setPaused(pauseRef.current);
-                }}
+                onClick={() => void handleTogglePause()}
                 className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900"
               >
                 {paused ? <PlayIcon className="h-4 w-4" /> : <PauseIcon className="h-4 w-4" />}
@@ -765,6 +1017,97 @@ export function DirectoryHarvestTab({
                 className="h-full rounded-full bg-[#1D4ED8] transition-all duration-300"
                 style={{ width: `${progressPct}%` }}
               />
+            </div>
+          </div>
+        )}
+
+        {/* Live Speed Gauge & 3-Lane Telemetry Strip */}
+        {turboStatus && turboStatus.state !== 'IDLE' && (
+          <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[#0F172A]">
+                {UI_CONFIG.harvest.turbo.gaugeTitle}
+              </h3>
+              <span className="rounded-md border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#1D4ED8]">
+                {UI_CONFIG.harvest.turbo.stateLabels[turboStatus.state] || turboStatus.state} -{' '}
+                {turboStatus.elapsedSec}s
+              </span>
+            </div>
+
+            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {UI_CONFIG.harvest.turbo.websitesPerMinLabel}
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-[#1D4ED8]">
+                  {turboStatus.websitesPerMin}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {UI_CONFIG.harvest.turbo.emailsPerMinLabel}
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-emerald-700">
+                  {turboStatus.emailsPerMin}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {UI_CONFIG.harvest.turbo.verifiedPerMinLabel}
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
+                  {turboStatus.lane3.enabled ? turboStatus.verifiedPerMin : 'Tắt'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {UI_CONFIG.harvest.turbo.elapsedLabel}
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
+                  {Math.floor(turboStatus.elapsedSec / 60)}:
+                  {String(turboStatus.elapsedSec % 60).padStart(2, '0')}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-3">
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
+                <div className="font-semibold text-[#0F172A]">
+                  {UI_CONFIG.harvest.turbo.lane1Label}
+                </div>
+                <div className="mt-1 text-slate-600">
+                  Trang: {turboStatus.lane1.pagesScanned} | DN mới: {turboStatus.lane1.companiesSaved} | Web đẩy:{' '}
+                  {turboStatus.lane1.websitesQueued}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
+                <div className="font-semibold text-[#0F172A]">
+                  {UI_CONFIG.harvest.turbo.lane2Label}
+                </div>
+                <div className="mt-1 text-slate-600">
+                  Đang chạy: {turboStatus.lane2.active} | Chờ: {turboStatus.lane2.pending} | Xong:{' '}
+                  {turboStatus.lane2.completed} | Email mới:{' '}
+                  {turboStatus.lane2.newEmailsSaved + turboStatus.lane1.directEmailsSaved}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
+                <div className="font-semibold text-[#0F172A]">
+                  {UI_CONFIG.harvest.turbo.lane3Label}
+                </div>
+                {turboStatus.lane3.enabled ? (
+                  <div className="mt-1 text-slate-600">
+                    Cty ({turboStatus.lane3.corpActive}/{turboStatus.lane3.corpPending}) | Gmail (
+                    {turboStatus.lane3.gmailActive}/{turboStatus.lane3.gmailPending}) | 250 OK:{' '}
+                    {turboStatus.lane3.liveCount}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-slate-500">
+                    {UI_CONFIG.harvest.turbo.lane3BypassedText}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

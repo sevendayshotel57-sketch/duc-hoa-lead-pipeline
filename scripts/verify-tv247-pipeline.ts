@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 
-import { prisma } from '../src/lib/prisma';
-import { fetchHtmlSmart } from '../src/lib/async-queue';
+import { ensureSqliteWalMode, prisma } from '../src/lib/prisma';
+import {
+  DynamicWorkerQueue,
+  clearDnsAliveCache,
+  fastFetchHtml,
+  fetchHtmlSmart,
+  sleep,
+} from '../src/lib/async-queue';
 import {
   classifyAndNormalizeAnyEmail,
   decodeCloudflareEmail,
@@ -17,13 +24,23 @@ import {
   previewTrangVang247,
   syncTaxonomyFromTrangVang247,
 } from '../src/services/trangvang247.service';
-import { crawlSingleWebsiteUrlForTest } from '../src/services/website-crawler.service';
+import {
+  crawlSingleWebsiteUrlForTest,
+  crawlSiteWithEarlyExit,
+} from '../src/services/website-crawler.service';
 import {
   createVerifyContext,
   SmtpLineReader,
   verifyGmailLiveStatus,
 } from '../src/services/gmail-verifier.service';
-import { buildSimpleXlsxBuffer } from '../src/services/export-rollback.service';
+import {
+  buildSimpleXlsxBuffer,
+  executeBatchRollback,
+} from '../src/services/export-rollback.service';
+import {
+  commitMultiMachineImport,
+  previewMultiMachineImport,
+} from '../src/services/import-merge.service';
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -210,7 +227,269 @@ async function main() {
   // Quick sanity check on fetchHtmlSmart timeout/redirects export usage
   assert.equal(typeof fetchHtmlSmart, 'function');
 
-  console.log('\n=== TAT CA 5 NHOM NGHIEM THU DA DAT 100% ===');
+  // 6. Round-trip Multi-Machine Excel (.xlsx) & CSV Smart Merge + Safe Rollback Isolation Test
+  const [sitesBefore, emailsBefore, existingLiveRow] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+    prisma.businessGmail.findFirst({ where: { verifyStatus: 'LIVE' } }),
+  ]);
+
+  const xlsxHeaders = [
+    'Địa chỉ Email',
+    'Loại Email',
+    'Tên miền Email',
+    'Trạng thái xác thực',
+    'Ghi chú máy chủ Mail',
+    'Tên doanh nghiệp',
+    'Khu vực',
+    'Danh mục ngành nghề',
+    'Số điện thoại',
+    'Địa chỉ',
+    'Website doanh nghiệp',
+    'Trang nguồn tìm thấy',
+  ];
+
+  const xlsxSampleBuf = buildSimpleXlsxBuffer(xlsxHeaders, [
+    [
+      'roundtrip.corp.test@baobitest9988.vn',
+      'Email doanh nghiệp',
+      'baobitest9988.vn',
+      'SỐNG 100% (250 OK)',
+      '250 OK test',
+      'Công Ty Bao Bì Test 9988',
+      'TP. Hồ Chí Minh',
+      'Xây dựng & Kiến trúc',
+      '0909888777',
+      'Quận 1, TP.HCM',
+      'https://baobitest9988.vn',
+      'https://baobitest9988.vn/lien-he',
+    ],
+    [
+      'roundtrip.gmail.9988@gmail.com',
+      'Gmail',
+      'gmail.com',
+      'Chưa kiểm tra',
+      '',
+      'Xưởng Cơ Khí Test 9988',
+      'Tây Ninh',
+      'Công nghệ & Phần mềm',
+      '',
+      'Đức Hòa, Tây Ninh',
+      'https://cokhitest9988.vn',
+      'https://cokhitest9988.vn/contact',
+    ],
+    ...(existingLiveRow
+      ? [
+          [
+            existingLiveRow.email,
+            'Gmail',
+            existingLiveRow.emailDomain,
+            'Chưa kiểm tra',
+            '',
+            existingLiveRow.companyName,
+            existingLiveRow.regionName,
+            existingLiveRow.categoryName,
+            existingLiveRow.phone || '0900000000',
+            existingLiveRow.address || '',
+            existingLiveRow.websiteUrl || '',
+            existingLiveRow.foundOnUrl,
+          ],
+        ]
+      : []),
+  ]);
+
+  const csvRows = [
+    'email,company,region,phone,website,status',
+    'round.trip.gmail.9988@gmail.com,Xưởng Cơ Khí Test 9988,Tây Ninh,0911222333,https://cokhitest9988.vn,LIVE 250 OK',
+  ].join('\r\n');
+
+  const uploadFiles = [
+    { fileName: 'may2_test.xlsx', buffer: xlsxSampleBuf },
+    { fileName: 'may3_test.csv', buffer: Buffer.from('\uFEFF' + csvRows, 'utf8') },
+  ];
+
+  let batchId1: string | null = null;
+  let batchId2: string | null = null;
+  try {
+    const dryRun = await previewMultiMachineImport(uploadFiles, { markWebsitesCrawled: true });
+    assert.equal(dryRun.newTotal, 2, 'Phai nhan dien 2 email moi (1 Corporate + 1 Gmail)');
+    assert.equal(dryRun.newCorporate, 1);
+    assert.equal(dryRun.newGmail, 1);
+    assert.equal(dryRun.intraFileMerged, 1, 'Phai hop nhat trung Gmail bo dau cham giua XLSX va CSV');
+
+    const commit1 = await commitMultiMachineImport(uploadFiles, {
+      sourceMachineName: 'TEST-MAY-02',
+      markWebsitesCrawled: true,
+    });
+    batchId1 = commit1.batchId;
+    assert.equal(commit1.createdCount, 2);
+
+    // Verify intra-file merged row got upgraded to LIVE and received phone 0911222333 from CSV
+    const mergedGmail = await prisma.businessGmail.findUnique({
+      where: { canonicalGmail: 'roundtripgmail9988@gmail.com' },
+    });
+    assert.ok(mergedGmail);
+    assert.equal(mergedGmail.verifyStatus, 'LIVE');
+    assert.equal(mergedGmail.phone, '0911222333');
+    assert.equal(mergedGmail.batchId, batchId1);
+
+    // Verify existing LIVE row on main machine was NOT downgraded to UNVERIFIED
+    if (existingLiveRow) {
+      const stillLive = await prisma.businessGmail.findUnique({
+        where: { id: existingLiveRow.id },
+      });
+      assert.equal(stillLive?.verifyStatus, 'LIVE');
+      assert.equal(stillLive?.batchId, existingLiveRow.batchId);
+    }
+
+    // Second import attempting to downgrade roundtrip.corp.test@baobitest9988.vn -> UNVERIFIED
+    const downgradeCsv = Buffer.from(
+      '\uFEFFemail,company,status\r\nroundtrip.corp.test@baobitest9988.vn,Công Ty Bao Bì Test 9988,UNVERIFIED\r\nsecond.only@baobisecond99.vn,Công Ty Second 99,UNVERIFIED',
+      'utf8'
+    );
+    const commit2 = await commitMultiMachineImport(
+      [{ fileName: 'may4_downgrade_check.csv', buffer: downgradeCsv }],
+      { sourceMachineName: 'TEST-MAY-04', markWebsitesCrawled: true }
+    );
+    batchId2 = commit2.batchId;
+
+    const corpAfter2 = await prisma.businessGmail.findUnique({
+      where: { canonicalGmail: 'roundtrip.corp.test@baobitest9988.vn' },
+    });
+    assert.equal(corpAfter2?.verifyStatus, 'LIVE', 'Khong duoc ghi de lui tu LIVE ve UNVERIFIED');
+    assert.equal(corpAfter2?.batchId, batchId1, 'Phai giu nguyen batchId goc khi import trung');
+  } finally {
+    if (batchId2) {
+      await executeBatchRollback(batchId2).catch(() => {});
+      await prisma.scrapeBatch.delete({ where: { id: batchId2 } }).catch(() => {});
+    }
+    if (batchId1) {
+      await executeBatchRollback(batchId1).catch(() => {});
+      await prisma.scrapeBatch.delete({ where: { id: batchId1 } }).catch(() => {});
+    }
+  }
+
+  const [sitesAfter, emailsAfter] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(sitesAfter, sitesBefore, 'BusinessSite count phai giu nguyen 100% sau test & rollback');
+  assert.equal(emailsAfter, emailsBefore, 'BusinessGmail count phai giu nguyen 100% sau test & rollback');
+  console.log(
+    `6. PASS: Round-trip XLSX/CSV Smart Merge, chong ha bac LIVE & Rollback an toan (${sitesAfter} DN, ${emailsAfter} Email nguyen ven 100%).`
+  );
+
+  // 7. Turbo Streaming: SQLite WAL, DNS Fast-Fail, PDF 0-byte abort, 220KB cap, Early-Exit & 3-Lane Overlap
+  const walMode = await ensureSqliteWalMode();
+  assert.equal(walMode, 'wal', 'SQLite WAL mode phai duoc kich hoat');
+
+  clearDnsAliveCache();
+  const dnsDeadStart = Date.now();
+  const dnsDeadRes = await fastFetchHtml('https://nonexistent-turbo-test-99887766.vn', {
+    dnsTimeoutMs: 1200,
+  });
+  const dnsDeadMs = Date.now() - dnsDeadStart;
+  assert.equal(dnsDeadRes.ok, false);
+  assert.equal(dnsDeadRes.skipReason, 'DNS_DEAD');
+  assert.ok(dnsDeadMs < 1800, `DNS Fast-Fail phai huy duoi 1800ms (thuc te ${dnsDeadMs}ms)`);
+
+  const mockServer = http.createServer((req, res) => {
+    if (req.url === '/big.pdf') {
+      res.writeHead(200, { 'Content-Type': 'application/pdf' });
+      res.end(Buffer.alloc(512 * 1024, 65));
+      return;
+    }
+    if (req.url === '/huge.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const headHtml = '<html><body><p>sales@hugecorp9988.vn</p>';
+      const pad = 'x'.repeat(500 * 1024);
+      res.end(headHtml + pad + '</body></html>');
+      return;
+    }
+    if (req.url === '/home-with-email') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<html><body><a href="/lien-he">Lien he</a><p>Email: cto@earlyexit99.vn</p></body></html>'
+      );
+      return;
+    }
+    if (req.url === '/home-no-email') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<html><body><a href="/lien-he">Lien he</a><a href="/bao-mat">Chinh sach bao mat</a></body></html>'
+      );
+      return;
+    }
+    if (req.url === '/lien-he') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body><p>Lien he qua email info@earlyexit99.vn</p></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<html><body>Empty</body></html>');
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = mockServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    const pdfRes = await fastFetchHtml(`${base}/big.pdf`);
+    assert.equal(pdfRes.ok, false);
+    assert.equal(pdfRes.bytesRead, 0, 'Tep PDF phai bi huy sau 0 byte body');
+    assert.ok(pdfRes.skipReason?.startsWith('NON_HTML'));
+
+    const hugeRes = await fastFetchHtml(`${base}/huge.html`, { maxBytes: 220 * 1024 });
+    assert.equal(hugeRes.ok, true);
+    assert.ok(hugeRes.bytesRead <= 220 * 1024, 'Stream HTML phai cat som khong qua 220KB');
+    assert.ok(hugeRes.body.includes('sales@hugecorp9988.vn'));
+
+    const earlyHome = await crawlSiteWithEarlyExit(`${base}/home-with-email`, {
+      earlyExitOnEmail: true,
+    });
+    assert.equal(earlyHome.ok, true);
+    assert.equal(earlyHome.subpagesScanned, 0, 'Early-Exit phai dung ngay tai trang chu khi co Email');
+    assert.ok(earlyHome.allEmails.some((e) => e.email === 'cto@earlyexit99.vn'));
+
+    const subpageFound = await crawlSiteWithEarlyExit(`${base}/home-no-email`, {
+      earlyExitOnEmail: true,
+    });
+    assert.equal(subpageFound.ok, true);
+    assert.ok(subpageFound.allEmails.some((e) => e.email === 'info@earlyexit99.vn'));
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
+
+  // Rolling queue producer-consumer overlap proof
+  let lane2FirstRunAt = 0;
+  let lane1DoneAt = 0;
+  const processedSeq: number[] = [];
+  const q = new DynamicWorkerQueue<number>(
+    async (n) => {
+      if (lane2FirstRunAt === 0) lane2FirstRunAt = Date.now();
+      await sleep(10);
+      processedSeq.push(n);
+    },
+    { concurrency: 4 }
+  );
+  q.pushMany([1, 2]);
+  await sleep(60);
+  q.pushMany([3, 4]);
+  lane1DoneAt = Date.now();
+  q.markProducerDone();
+  await q.waitIdle();
+  assert.equal(processedSeq.length, 4);
+  assert.ok(
+    lane2FirstRunAt > 0 && lane2FirstRunAt <= lane1DoneAt,
+    'Lan 2 phai bat dau xu ly goi dau truoc khi Lan 1 ket thuc'
+  );
+
+  console.log(
+    `7. PASS: Turbo Streaming (SQLite WAL=${walMode}, DNS Fast-Fail=${dnsDeadMs}ms, PDF 0-byte abort, 220KB cap, Early-Exit & 3-Lane Overlap).`
+  );
+
+  console.log('\n=== TAT CA 7 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

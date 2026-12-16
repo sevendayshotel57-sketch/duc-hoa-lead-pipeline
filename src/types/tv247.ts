@@ -8,6 +8,12 @@ export type EmailStatusFilterMode =
   | 'UNVERIFIED'
   | 'DEAD';
 
+export type EmailOriginFilter =
+  | 'ALL'
+  | 'COMPANY_WEBSITE'
+  | 'TV247_DIRECT'
+  | 'MULTI_MACHINE_IMPORT';
+
 export interface TaxonomyItemData {
   id: string;
   type: 'REGION' | 'CATEGORY';
@@ -142,4 +148,131 @@ export interface PreviewBusinessItem {
   websiteSourceMethod: string;
   directoryGmails: Array<{ canonicalGmail: string; email: string }>;
   directoryWorkEmails: string[];
+}
+
+export interface NormalizedImportRow {
+  canonicalGmail: string;
+  email: string;
+  emailType: EmailProviderType;
+  emailDomain: string;
+  companyName: string;
+  regionName: string;
+  categoryName: string;
+  phone: string | null;
+  address: string | null;
+  websiteUrl: string | null;
+  cleanDomain: string | null;
+  foundOnUrl: string;
+  verifyStatus: string;
+  isCatchAll: boolean;
+  verifyNote: string | null;
+  sourceFileName: string;
+}
+
+export interface ImportPreviewSampleRow extends NormalizedImportRow {
+  mergeAction: 'NEW' | 'UPGRADE' | 'SKIP';
+}
+
+export interface ImportPreviewReport {
+  filesCount: number;
+  sheetsRead: number;
+  totalRowsRead: number;
+  uniqueEmailsInUpload: number;
+  intraFileMerged: number;
+  invalidRowsSkipped: number;
+  newTotal: number;
+  newCorporate: number;
+  newGmail: number;
+  newOther: number;
+  newUnverifiedCount: number;
+  duplicateUpgradeCount: number;
+  duplicateSkipCount: number;
+  newWebsitesToMarkCrawled: number;
+  detectedColumns: string[];
+  sampleRows: ImportPreviewSampleRow[];
+  fileSummaries: Array<{
+    fileName: string;
+    sheetsTotal: number;
+    sheetsParsed: number;
+    rowsExtracted: number;
+    skippedSummarySheets: string[];
+  }>;
+}
+
+export interface ImportCommitResult {
+  batchId: string;
+  sourceMachineName: string;
+  filesCount: number;
+  totalProcessed: number;
+  createdCount: number;
+  createdCorporate: number;
+  createdGmail: number;
+  createdOther: number;
+  newUnverifiedCount: number;
+  upgradedCount: number;
+  skippedCount: number;
+  websitesMarkedCount: number;
+}
+
+export type TurboSpeedProfileKey = 'STANDARD' | 'TURBO' | 'MAX_THROUGHPUT';
+
+export type TurboEngineRunState =
+  | 'IDLE'
+  | 'RUNNING'
+  | 'PAUSED'
+  | 'STOPPING'
+  | 'COMPLETED'
+  | 'STOPPED'
+  | 'ERROR';
+
+export interface TurboEngineStatus {
+  state: TurboEngineRunState;
+  mode: 'FULL_PIPELINE' | 'PENDING_ONLY';
+  batchId: string | null;
+  speedProfile: TurboSpeedProfileKey;
+  earlyExitOnEmail: boolean;
+  skipVerification: boolean;
+  currentScopeLabel: string;
+  totalCombinations: number;
+  completedCombinations: number;
+  elapsedSec: number;
+  websitesPerMin: number;
+  emailsPerMin: number;
+  verifiedPerMin: number;
+  lane1: {
+    active: boolean;
+    pagesScanned: number;
+    companiesSaved: number;
+    websitesQueued: number;
+    directEmailsSaved: number;
+  };
+  lane2: {
+    pending: number;
+    active: number;
+    completed: number;
+    failed: number;
+    hasGmailCount: number;
+    workEmailOnlyCount: number;
+    noEmailCount: number;
+    deadCount: number;
+    newEmailsSaved: number;
+    agencyFiltered: number;
+  };
+  lane3: {
+    enabled: boolean;
+    corpPending: number;
+    corpActive: number;
+    corpCompleted: number;
+    gmailPending: number;
+    gmailActive: number;
+    gmailCompleted: number;
+    checkedCount: number;
+    liveCount: number;
+    catchAllCount: number;
+    deadCount: number;
+    syntaxMxCount: number;
+    deferredCount: number;
+  };
+  errorMessage: string | null;
+  logs: string[];
 }

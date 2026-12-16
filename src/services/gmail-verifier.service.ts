@@ -1,7 +1,12 @@
 import dns from 'node:dns';
 import net from 'node:net';
-import { prisma } from '@/lib/prisma';
-import { formatTimeLog, isGlobalStopRequested } from '@/lib/async-queue';
+import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
+import {
+  DynamicWorkerQueue,
+  PerHostLimiter,
+  formatTimeLog,
+  isGlobalStopRequested,
+} from '@/lib/async-queue';
 import { classifyAndNormalizeAnyEmail, type EmailType } from '@/lib/email-extractor';
 import { APP_FEATURES } from '@/config/ui-config';
 
@@ -485,6 +490,211 @@ export async function verifyGmailLiveStatus(
   }
 }
 
+export interface VerifyQueueTarget {
+  id: string;
+  email: string;
+  emailType?: EmailType;
+  emailDomain?: string;
+}
+
+interface BufferedVerifyUpdate {
+  id: string;
+  outcome: VerifyGmailOutcome;
+}
+
+export interface DualLaneVerifierStats {
+  laneAPending: number;
+  laneAActive: number;
+  laneACompleted: number;
+  laneBPending: number;
+  laneBActive: number;
+  laneBCompleted: number;
+  checkedCount: number;
+  liveCount: number;
+  catchAllCount: number;
+  deadCount: number;
+  syntaxMxCount: number;
+  deferredCount: number;
+}
+
+/**
+ * Dual-lane Email verifier pool:
+ * - Lane A (CORPORATE / OTHER_PROVIDER): high concurrency (15) with shared mxCache + catchAllCache.
+ * - Lane B (GMAIL): throttled concurrency (2) with 450ms stagger on gmail-smtp-in.l.google.com:25.
+ * Buffers updates to SQLite inside single transactions every 20 rows or 1200ms.
+ */
+export class DualLaneVerifierPool {
+  private readonly ctx: VerifyContext = createVerifyContext();
+  private readonly laneACorpQueue: DynamicWorkerQueue<VerifyQueueTarget>;
+  private readonly laneBGmailQueue: DynamicWorkerQueue<VerifyQueueTarget>;
+  private readonly corpDomainLimiter = new PerHostLimiter(3, 60);
+  private readonly gmailMxLimiter = new PerHostLimiter(2, 450);
+  private readonly enqueuedIds = new Set<string>();
+  private readonly pendingDbUpdates: BufferedVerifyUpdate[] = [];
+  private readonly signal?: AbortSignal;
+  private readonly onOutcome?: (outcome: VerifyGmailOutcome) => void;
+
+  private flushTimer: NodeJS.Timeout | null = null;
+  private activeFlush: Promise<void> | null = null;
+
+  public checkedCount = 0;
+  public liveCount = 0;
+  public catchAllCount = 0;
+  public deadCount = 0;
+  public syntaxMxCount = 0;
+  public deferredCount = 0;
+
+  constructor(
+    options: {
+      corpConcurrency?: number;
+      gmailConcurrency?: number;
+      signal?: AbortSignal;
+      isPaused?: () => boolean;
+      onOutcome?: (outcome: VerifyGmailOutcome) => void;
+    } = {}
+  ) {
+    this.signal = options.signal;
+    this.onOutcome = options.onOutcome;
+
+    const processTarget = async (target: VerifyQueueTarget) => {
+      if (this.signal?.aborted || isGlobalStopRequested()) return;
+
+      const resolvedType =
+        target.emailType ?? classifyAndNormalizeAnyEmail(target.email).emailType ?? 'GMAIL';
+      const domainKey =
+        target.emailDomain ||
+        target.email.split('@')[1]?.trim().toLowerCase() ||
+        'gmail.com';
+
+      const outcome =
+        resolvedType === 'GMAIL'
+          ? await this.gmailMxLimiter.schedule('gmail.com', () =>
+              verifyGmailLiveStatus(target.email, this.ctx)
+            )
+          : await this.corpDomainLimiter.schedule(domainKey, () =>
+              verifyGmailLiveStatus(target.email, this.ctx)
+            );
+
+      this.checkedCount += 1;
+      if (outcome.verifyStatus === 'LIVE') this.liveCount += 1;
+      else if (outcome.verifyStatus === 'CATCH_ALL') this.catchAllCount += 1;
+      else if (outcome.verifyStatus === 'DEAD') this.deadCount += 1;
+      else if (outcome.verifyStatus === 'SYNTAX_MX_OK') this.syntaxMxCount += 1;
+      else if (outcome.verifyStatus === 'TEMP_DEFERRED') this.deferredCount += 1;
+
+      this.onOutcome?.(outcome);
+      this.pendingDbUpdates.push({ id: target.id, outcome });
+      if (this.pendingDbUpdates.length >= 20) {
+        void this.flushDbUpdates();
+      }
+    };
+
+    this.laneACorpQueue = new DynamicWorkerQueue<VerifyQueueTarget>(processTarget, {
+      concurrency: Math.max(1, options.corpConcurrency ?? 15),
+      signal: options.signal,
+      isPaused: options.isPaused,
+    });
+
+    this.laneBGmailQueue = new DynamicWorkerQueue<VerifyQueueTarget>(processTarget, {
+      concurrency: Math.max(1, options.gmailConcurrency ?? 2),
+      signal: options.signal,
+      isPaused: options.isPaused,
+    });
+
+    this.flushTimer = setInterval(() => {
+      if (this.pendingDbUpdates.length > 0) {
+        void this.flushDbUpdates();
+      }
+    }, 1200);
+  }
+
+  pushEmail(target: VerifyQueueTarget): void {
+    if (this.signal?.aborted || this.enqueuedIds.has(target.id)) return;
+    this.enqueuedIds.add(target.id);
+    const eType = target.emailType ?? classifyAndNormalizeAnyEmail(target.email).emailType;
+    if (eType === 'GMAIL') {
+      this.laneBGmailQueue.push({ ...target, emailType: 'GMAIL' });
+    } else {
+      this.laneACorpQueue.push({ ...target, emailType: eType });
+    }
+  }
+
+  pushMany(targets: VerifyQueueTarget[]): void {
+    for (const t of targets) {
+      this.pushEmail(t);
+    }
+  }
+
+  markProducerDone(): void {
+    this.laneACorpQueue.markProducerDone();
+    this.laneBGmailQueue.markProducerDone();
+  }
+
+  getStats(): DualLaneVerifierStats {
+    const a = this.laneACorpQueue.getStats();
+    const b = this.laneBGmailQueue.getStats();
+    return {
+      laneAPending: a.pending,
+      laneAActive: a.active,
+      laneACompleted: a.completed,
+      laneBPending: b.pending,
+      laneBActive: b.active,
+      laneBCompleted: b.completed,
+      checkedCount: this.checkedCount,
+      liveCount: this.liveCount,
+      catchAllCount: this.catchAllCount,
+      deadCount: this.deadCount,
+      syntaxMxCount: this.syntaxMxCount,
+      deferredCount: this.deferredCount,
+    };
+  }
+
+  async flushDbUpdates(): Promise<void> {
+    if (this.activeFlush) {
+      await this.activeFlush;
+    }
+    if (this.pendingDbUpdates.length === 0) return;
+
+    const batch = this.pendingDbUpdates.splice(0, this.pendingDbUpdates.length);
+    this.activeFlush = (async () => {
+      await ensureSqliteWalMode();
+      await prisma.$transaction(async (tx) => {
+        for (const row of batch) {
+          await tx.businessGmail.update({
+            where: { id: row.id },
+            data: {
+              emailType: row.outcome.emailType,
+              emailDomain: row.outcome.emailDomain || 'gmail.com',
+              isCatchAll: row.outcome.isCatchAll,
+              verifyStatus: row.outcome.verifyStatus,
+              verifyNote: row.outcome.verifyNote,
+              verifiedAt: new Date(),
+            },
+          });
+        }
+      });
+    })();
+
+    try {
+      await this.activeFlush;
+    } finally {
+      this.activeFlush = null;
+    }
+  }
+
+  async waitIdle(): Promise<void> {
+    await Promise.all([this.laneACorpQueue.waitIdle(), this.laneBGmailQueue.waitIdle()]);
+    await this.flushDbUpdates();
+  }
+
+  dispose(): void {
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+}
+
 export async function verifyPendingGmailsBatch(params: {
   batchId?: string;
   emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
@@ -500,6 +710,7 @@ export async function verifyPendingGmailsBatch(params: {
   remainingUnverified: number;
   logs: string[];
 }> {
+  await ensureSqliteWalMode();
   const limit = params.limit ?? APP_FEATURES.verifyBatchSize;
   const targets = await prisma.businessGmail.findMany({
     where: {
@@ -526,35 +737,36 @@ export async function verifyPendingGmailsBatch(params: {
     };
   }
 
-  const ctx = createVerifyContext();
-  const logs: string[] = [];
-  let liveCount = 0;
-  let catchAllCount = 0;
-  let deadCount = 0;
-  let syntaxMxCount = 0;
-  let deferredCount = 0;
+  const controller = new AbortController();
+  const stopMonitor = setInterval(() => {
+    if (isGlobalStopRequested()) {
+      controller.abort();
+    }
+  }, 150);
 
-  for (const row of targets) {
-    if (isGlobalStopRequested()) break;
-    const outcome = await verifyGmailLiveStatus(row.email, ctx);
+  const pool = new DualLaneVerifierPool({
+    corpConcurrency: 15,
+    gmailConcurrency: 2,
+    signal: controller.signal,
+  });
 
-    await prisma.businessGmail.update({
-      where: { id: row.id },
-      data: {
-        emailType: outcome.emailType,
-        emailDomain: outcome.emailDomain || row.emailDomain,
-        isCatchAll: outcome.isCatchAll,
-        verifyStatus: outcome.verifyStatus,
-        verifyNote: outcome.verifyNote,
-        verifiedAt: new Date(),
-      },
-    });
-
-    if (outcome.verifyStatus === 'LIVE') liveCount += 1;
-    else if (outcome.verifyStatus === 'CATCH_ALL') catchAllCount += 1;
-    else if (outcome.verifyStatus === 'DEAD') deadCount += 1;
-    else if (outcome.verifyStatus === 'SYNTAX_MX_OK') syntaxMxCount += 1;
-    else if (outcome.verifyStatus === 'TEMP_DEFERRED') deferredCount += 1;
+  try {
+    pool.pushMany(
+      targets.map((row) => ({
+        id: row.id,
+        email: row.email,
+        emailType:
+          row.emailType === 'CORPORATE' || row.emailType === 'OTHER_PROVIDER'
+            ? row.emailType
+            : 'GMAIL',
+        emailDomain: row.emailDomain,
+      }))
+    );
+    pool.markProducerDone();
+    await pool.waitIdle();
+  } finally {
+    clearInterval(stopMonitor);
+    pool.dispose();
   }
 
   const remainingUnverified = await prisma.businessGmail.count({
@@ -565,19 +777,19 @@ export async function verifyPendingGmailsBatch(params: {
     },
   });
 
-  logs.push(
+  const logs: string[] = [
     formatTimeLog(
-      `Xác thực ${targets.length} Email đa tên miền: ${liveCount} SỐNG (250 OK), ${catchAllCount} Catch-All, ${syntaxMxCount} MX sống, ${deadCount} CHẾT, ${deferredCount} hoãn. Còn lại: ${remainingUnverified}.`
-    )
-  );
+      `Xác thực ${pool.checkedCount} Email đa tên miền: ${pool.liveCount} SỐNG (250 OK), ${pool.catchAllCount} Catch-All, ${pool.syntaxMxCount} MX sống, ${pool.deadCount} CHẾT, ${pool.deferredCount} hoãn. Còn lại: ${remainingUnverified}.`
+    ),
+  ];
 
   return {
-    checkedCount: targets.length,
-    liveCount,
-    catchAllCount,
-    deadCount,
-    syntaxMxCount,
-    deferredCount,
+    checkedCount: pool.checkedCount,
+    liveCount: pool.liveCount,
+    catchAllCount: pool.catchAllCount,
+    deadCount: pool.deadCount,
+    syntaxMxCount: pool.syntaxMxCount,
+    deferredCount: pool.deferredCount,
     remainingUnverified,
     logs,
   };

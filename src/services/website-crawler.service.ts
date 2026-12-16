@@ -1,7 +1,7 @@
 import * as cheerio from 'cheerio';
-import { prisma } from '@/lib/prisma';
+import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
 import {
-  fetchHtmlSmart,
+  fastFetchHtml,
   formatTimeLog,
   isGlobalStopRequested,
   runConcurrent,
@@ -101,28 +101,6 @@ export function pickPrioritySubpages(
     .map(([u]) => u);
 }
 
-async function isRepeatedCrossDomainAgencyEmail(
-  canonicalKey: string,
-  emailType: EmailType,
-  emailDomain: string,
-  currentCleanDomain: string | null
-): Promise<boolean> {
-  if (emailType !== 'GMAIL' && isDomainMatchOrSubdomain(emailDomain, currentCleanDomain)) {
-    return false;
-  }
-  const existingMatches = await prisma.businessGmail.findMany({
-    where: { canonicalGmail: canonicalKey },
-    include: { business: { select: { cleanDomain: true } } },
-  });
-  const domains = new Set<string>();
-  for (const row of existingMatches) {
-    if (row.business.cleanDomain) domains.add(row.business.cleanDomain);
-  }
-  if (currentCleanDomain) domains.add(currentCleanDomain);
-  const threshold = emailType === 'GMAIL' ? 3 : 4;
-  return domains.size >= threshold;
-}
-
 export interface CrawledEmailEntry {
   canonicalKey: string;
   email: string;
@@ -131,10 +109,7 @@ export interface CrawledEmailEntry {
   foundOnUrl: string;
 }
 
-export async function crawlSingleWebsiteUrlForTest(
-  websiteUrl: string,
-  options: { useChrome9222?: boolean; maxSubpages?: number } = {}
-): Promise<{
+export interface CrawlSiteResult {
   ok: boolean;
   httpStatus: number;
   subpagesScanned: number;
@@ -142,26 +117,57 @@ export async function crawlSingleWebsiteUrlForTest(
   workEmails: string[];
   allEmails: CrawledEmailEntry[];
   errorNote?: string;
-}> {
+}
+
+/**
+ * Crawls a single company website using fast-fail 2-tier HTTP and Early-Exit:
+ * stops as soon as homepage yields an email, or races top 2 subpages and aborts
+ * the sibling subpage immediately once either returns an email.
+ */
+export async function crawlSiteWithEarlyExit(
+  websiteUrl: string,
+  options: {
+    earlyExitOnEmail?: boolean;
+    maxSubpages?: number;
+    useChrome9222?: boolean;
+    signal?: AbortSignal;
+  } = {}
+): Promise<CrawlSiteResult> {
+  const earlyExitOnEmail = options.earlyExitOnEmail !== false;
   const cleanDomain = extractCleanDomain(websiteUrl) || '';
+
   let homeRes = options.useChrome9222
     ? await fetchHtmlViaTempChrome(websiteUrl, {
         timeoutMs: 10000,
         actionLabel: `Mở trang chủ: ${cleanDomain}`,
       })
-    : await fetchHtmlSmart(websiteUrl, {
-        timeoutMs: 8000,
-        maxBytes: APP_FEATURES.maxHtmlBytes,
+    : await fastFetchHtml(websiteUrl, {
+        dnsTimeoutMs: 1500,
+        headerTimeoutMs: 3000,
+        bodyTimeoutMs: 3500,
+        maxBytes: 220 * 1024,
         allowInsecureTls: true,
+        signal: options.signal,
       });
 
-  if ((!homeRes.ok || !homeRes.body) && homeRes.status === 0 && !options.useChrome9222 && /^https:\/\//i.test(websiteUrl)) {
+  const canTryHttpFallback =
+    !options.useChrome9222 &&
+    !options.signal?.aborted &&
+    (!homeRes.ok || !homeRes.body) &&
+    homeRes.status === 0 &&
+    /^https:\/\//i.test(websiteUrl) &&
+    (!('skipReason' in homeRes) || homeRes.skipReason !== 'DNS_DEAD');
+
+  if (canTryHttpFallback) {
     const httpFallbackUrl = websiteUrl.replace(/^https:\/\//i, 'http://');
-    homeRes = await fetchHtmlSmart(httpFallbackUrl, {
-      timeoutMs: 7000,
-      maxBytes: APP_FEATURES.maxHtmlBytes,
+    homeRes = await fastFetchHtml(httpFallbackUrl, {
+      dnsTimeoutMs: 1200,
+      headerTimeoutMs: 2800,
+      bodyTimeoutMs: 3000,
+      maxBytes: 220 * 1024,
       allowInsecureTls: true,
-      maxRetries: 0,
+      maxRedirects: 2,
+      signal: options.signal,
     });
   }
 
@@ -181,60 +187,77 @@ export async function crawlSingleWebsiteUrlForTest(
   const allEmailsByKey = new Map<string, CrawledEmailEntry>();
   const workSet = new Set<string>();
 
-  const homeExtracted = extractEmailsFromHtml(homeRes.body, homeRes.finalUrl);
-  for (const g of homeExtracted.gmails) {
-    gmailByCanonical.set(g.canonicalGmail, { ...g, foundOnUrl: homeRes.finalUrl });
-  }
-  for (const item of homeExtracted.allEmails) {
-    allEmailsByKey.set(item.canonicalKey, { ...item, foundOnUrl: homeRes.finalUrl });
-  }
-  for (const w of homeExtracted.workEmails) workSet.add(w);
+  const collectExtracted = (body: string, sourceUrl: string): number => {
+    const ext = extractEmailsFromHtml(body, sourceUrl);
+    for (const g of ext.gmails) {
+      if (!gmailByCanonical.has(g.canonicalGmail)) {
+        gmailByCanonical.set(g.canonicalGmail, { ...g, foundOnUrl: sourceUrl });
+      }
+    }
+    for (const item of ext.allEmails) {
+      if (!allEmailsByKey.has(item.canonicalKey)) {
+        allEmailsByKey.set(item.canonicalKey, { ...item, foundOnUrl: sourceUrl });
+      }
+    }
+    for (const w of ext.workEmails) workSet.add(w);
+    return ext.allEmails.length;
+  };
 
-  const subpages = pickPrioritySubpages(
-    homeRes.body,
-    homeRes.finalUrl,
-    cleanDomain,
-    options.maxSubpages ?? APP_FEATURES.maxSubpages
-  );
+  const homeEmailCount = collectExtracted(homeRes.body, homeRes.finalUrl);
 
+  if (earlyExitOnEmail && homeEmailCount > 0) {
+    if (options.useChrome9222 && gmailByCanonical.size > 0) {
+      await highlightGmailsOnTempChrome(Array.from(gmailByCanonical.values()).map((x) => x.email));
+    }
+    return {
+      ok: true,
+      httpStatus: homeRes.status || 200,
+      subpagesScanned: 0,
+      gmails: Array.from(gmailByCanonical.values()),
+      workEmails: Array.from(workSet),
+      allEmails: Array.from(allEmailsByKey.values()),
+    };
+  }
+
+  const targetSubpageLimit = earlyExitOnEmail
+    ? Math.min(2, options.maxSubpages ?? 2)
+    : options.maxSubpages ?? APP_FEATURES.maxSubpages;
+
+  const subpages = pickPrioritySubpages(homeRes.body, homeRes.finalUrl, cleanDomain, targetSubpageLimit);
   let subpagesScanned = 0;
-  if (subpages.length > 0) {
-    const subResults = await runConcurrent(
-      subpages,
-      async (subUrl) => {
-        const res = await fetchHtmlSmart(subUrl, {
-          timeoutMs: 6000,
-          maxBytes: APP_FEATURES.maxHtmlBytes,
-          allowInsecureTls: true,
-        });
-        return { subUrl, res };
-      },
-      { concurrency: 3, minDelayMs: 40, maxDelayMs: 100 }
-    );
 
-    for (const { subUrl, res } of subResults) {
-      if (!res.ok || !res.body) continue;
-      subpagesScanned += 1;
-      const ext = extractEmailsFromHtml(res.body, res.finalUrl || subUrl);
-      const exactUrl = res.finalUrl || subUrl;
-      for (const g of ext.gmails) {
-        if (!gmailByCanonical.has(g.canonicalGmail)) {
-          gmailByCanonical.set(g.canonicalGmail, { ...g, foundOnUrl: exactUrl });
-        }
-      }
-      for (const item of ext.allEmails) {
-        if (!allEmailsByKey.has(item.canonicalKey)) {
-          allEmailsByKey.set(item.canonicalKey, { ...item, foundOnUrl: exactUrl });
-        }
-      }
-      for (const w of ext.workEmails) workSet.add(w);
+  if (subpages.length > 0 && !options.signal?.aborted) {
+    const subController = new AbortController();
+    const onParentAbort = () => subController.abort();
+    options.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      await Promise.all(
+        subpages.map(async (subUrl) => {
+          if (subController.signal.aborted) return;
+          const res = await fastFetchHtml(subUrl, {
+            dnsTimeoutMs: 1500,
+            headerTimeoutMs: 2800,
+            bodyTimeoutMs: 3000,
+            maxBytes: 220 * 1024,
+            allowInsecureTls: true,
+            signal: subController.signal,
+          });
+          if (!res.ok || !res.body) return;
+          subpagesScanned += 1;
+          const foundCount = collectExtracted(res.body, res.finalUrl || subUrl);
+          if (earlyExitOnEmail && foundCount > 0) {
+            subController.abort();
+          }
+        })
+      );
+    } finally {
+      options.signal?.removeEventListener('abort', onParentAbort);
     }
   }
 
   if (options.useChrome9222 && gmailByCanonical.size > 0) {
-    await highlightGmailsOnTempChrome(
-      Array.from(gmailByCanonical.values()).map((x) => x.email)
-    );
+    await highlightGmailsOnTempChrome(Array.from(gmailByCanonical.values()).map((x) => x.email));
   }
 
   return {
@@ -247,11 +270,259 @@ export async function crawlSingleWebsiteUrlForTest(
   };
 }
 
+export async function crawlSingleWebsiteUrlForTest(
+  websiteUrl: string,
+  options: { useChrome9222?: boolean; maxSubpages?: number; earlyExitOnEmail?: boolean } = {}
+): Promise<CrawlSiteResult> {
+  return crawlSiteWithEarlyExit(websiteUrl, options);
+}
+
+export interface SiteUpdatePayload {
+  id: string;
+  batchId: string;
+  webCrawlStatus: string;
+  httpStatus: number;
+  subpagesScanned: number;
+  workEmailsNote?: string | null;
+  errorNote?: string | null;
+  crawledAt: Date;
+}
+
+export interface BufferedEmailInsert {
+  canonicalGmail: string;
+  email: string;
+  emailType: EmailType;
+  emailDomain: string;
+  businessId: string;
+  batchId: string;
+  companyName: string;
+  regionName: string;
+  categoryName: string;
+  phone: string | null;
+  address: string | null;
+  websiteUrl: string | null;
+  foundOnUrl: string;
+}
+
+export interface SavedEmailNotification {
+  id: string;
+  canonicalGmail: string;
+  email: string;
+  emailType: EmailType;
+  emailDomain: string;
+}
+
+/**
+ * Buffers SQLite writes for Lane 2 crawler and commits them in single transactions
+ * every 25 sites or 1500ms, dramatically cutting SQLite disk fsync overhead.
+ */
+export class BufferedCrawlWriter {
+  private siteUpdates: SiteUpdatePayload[] = [];
+  private emailInserts: BufferedEmailInsert[] = [];
+  private touchedBatchIds = new Set<string>();
+  private knownCanonicalKeys = new Set<string>();
+  private agencyDomainCache = new Map<string, Set<string>>();
+  private initialized = false;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private activeFlush: Promise<void> | null = null;
+  private readonly flushThreshold: number;
+  private readonly flushIntervalMs: number;
+  private readonly onEmailsCommitted?: (emails: SavedEmailNotification[]) => void;
+
+  public totalNewGmailsSaved = 0;
+  public totalAgencyFiltered = 0;
+
+  constructor(
+    options: {
+      flushThreshold?: number;
+      flushIntervalMs?: number;
+      onEmailsCommitted?: (emails: SavedEmailNotification[]) => void;
+    } = {}
+  ) {
+    this.flushThreshold = options.flushThreshold ?? 25;
+    this.flushIntervalMs = options.flushIntervalMs ?? 1500;
+    this.onEmailsCommitted = options.onEmailsCommitted;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    await ensureSqliteWalMode();
+    const existingRows = await prisma.businessGmail.findMany({
+      select: {
+        canonicalGmail: true,
+        business: { select: { cleanDomain: true } },
+      },
+    });
+    for (const row of existingRows) {
+      this.knownCanonicalKeys.add(row.canonicalGmail);
+      if (row.business?.cleanDomain) {
+        let domSet = this.agencyDomainCache.get(row.canonicalGmail);
+        if (!domSet) {
+          domSet = new Set<string>();
+          this.agencyDomainCache.set(row.canonicalGmail, domSet);
+        }
+        domSet.add(row.business.cleanDomain);
+      }
+    }
+    this.initialized = true;
+    this.flushTimer = setInterval(() => {
+      if (this.siteUpdates.length > 0 || this.emailInserts.length > 0) {
+        void this.flush();
+      }
+    }, this.flushIntervalMs);
+  }
+
+  filterAgencyAndDedupeEmails(
+    candidates: CrawledEmailEntry[],
+    cleanDomain: string | null
+  ): CrawledEmailEntry[] {
+    const accepted: CrawledEmailEntry[] = [];
+    for (const em of candidates) {
+      if (em.emailType === 'GMAIL' || !isDomainMatchOrSubdomain(em.emailDomain, cleanDomain)) {
+        let domSet = this.agencyDomainCache.get(em.canonicalKey);
+        if (!domSet) {
+          domSet = new Set<string>();
+          this.agencyDomainCache.set(em.canonicalKey, domSet);
+        }
+        if (cleanDomain) domSet.add(cleanDomain);
+        const threshold = em.emailType === 'GMAIL' ? 3 : 4;
+        if (domSet.size >= threshold) {
+          this.totalAgencyFiltered += 1;
+          continue;
+        }
+      }
+      accepted.push(em);
+    }
+    return accepted;
+  }
+
+  enqueueResult(
+    siteUpdate: SiteUpdatePayload,
+    emails: BufferedEmailInsert[]
+  ): void {
+    this.touchedBatchIds.add(siteUpdate.batchId);
+    this.siteUpdates.push(siteUpdate);
+
+    for (const em of emails) {
+      if (this.knownCanonicalKeys.has(em.canonicalGmail)) continue;
+      this.knownCanonicalKeys.add(em.canonicalGmail);
+      this.emailInserts.push(em);
+    }
+
+    if (this.siteUpdates.length >= this.flushThreshold) {
+      void this.flush();
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (this.activeFlush) {
+      await this.activeFlush;
+    }
+    if (this.siteUpdates.length === 0 && this.emailInserts.length === 0) return;
+
+    const sitesBatch = this.siteUpdates.splice(0, this.siteUpdates.length);
+    const emailsBatch = this.emailInserts.splice(0, this.emailInserts.length);
+
+    this.activeFlush = (async () => {
+      const committedNotifications: SavedEmailNotification[] = [];
+
+      await prisma.$transaction(async (tx) => {
+        for (const s of sitesBatch) {
+          await tx.businessSite.update({
+            where: { id: s.id },
+            data: {
+              webCrawlStatus: s.webCrawlStatus,
+              httpStatus: s.httpStatus,
+              subpagesScanned: s.subpagesScanned,
+              ...(s.workEmailsNote !== undefined ? { workEmailsNote: s.workEmailsNote } : {}),
+              ...(s.errorNote !== undefined ? { errorNote: s.errorNote } : {}),
+              crawledAt: s.crawledAt,
+            },
+          });
+        }
+
+        for (const em of emailsBatch) {
+          try {
+            const created = await tx.businessGmail.create({
+              data: {
+                canonicalGmail: em.canonicalGmail,
+                email: em.email,
+                emailType: em.emailType,
+                emailDomain: em.emailDomain,
+                isCatchAll: false,
+                businessId: em.businessId,
+                batchId: em.batchId,
+                companyName: em.companyName,
+                regionName: em.regionName,
+                categoryName: em.categoryName,
+                phone: em.phone,
+                address: em.address,
+                websiteUrl: em.websiteUrl,
+                foundOnUrl: em.foundOnUrl,
+                foundOrigin: 'COMPANY_WEBSITE',
+                verifyStatus: 'UNVERIFIED',
+              },
+            });
+            this.totalNewGmailsSaved += 1;
+            committedNotifications.push({
+              id: created.id,
+              canonicalGmail: created.canonicalGmail,
+              email: created.email,
+              emailType: em.emailType,
+              emailDomain: em.emailDomain,
+            });
+          } catch {
+            // Skip duplicate if another process inserted the same canonical key
+          }
+        }
+      });
+
+      if (committedNotifications.length > 0) {
+        this.onEmailsCommitted?.(committedNotifications);
+      }
+    })();
+
+    try {
+      await this.activeFlush;
+    } finally {
+      this.activeFlush = null;
+    }
+  }
+
+  async flushAllAndUpdateBatches(): Promise<void> {
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+    await this.flush();
+
+    for (const bId of this.touchedBatchIds) {
+      const gmCount = await prisma.businessGmail.count({ where: { batchId: bId } });
+      await prisma.scrapeBatch
+        .update({
+          where: { id: bId },
+          data: { gmailsFound: gmCount },
+        })
+        .catch(() => {});
+    }
+  }
+
+  dispose(): void {
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+}
+
 export async function crawlPendingWebsitesBatch(params: {
   batchId?: string;
   limit?: number;
   useChrome9222?: boolean;
+  earlyExitOnEmail?: boolean;
+  concurrency?: number;
 }): Promise<WebsiteBatchResult> {
+  await ensureSqliteWalMode();
   const limit = params.limit ?? APP_FEATURES.websiteBatchSize;
   const pendingSites = await prisma.businessSite.findMany({
     where: {
@@ -286,144 +557,122 @@ export async function crawlPendingWebsitesBatch(params: {
   let workEmailOnlyCount = 0;
   let noEmailCount = 0;
   let deadCount = 0;
-  let newGmailsSaved = 0;
-  const touchedBatchIds = new Set<string>();
+  let abortedCount = 0;
 
-  await runConcurrent(
-    pendingSites,
-    async (site) => {
-      if (isGlobalStopRequested() || !site.websiteUrl) {
-        await prisma.businessSite.update({
-          where: { id: site.id },
-          data: { webCrawlStatus: 'PENDING' },
+  const writer = new BufferedCrawlWriter({ flushThreshold: 25, flushIntervalMs: 1500 });
+  await writer.init();
+
+  try {
+    await runConcurrent(
+      pendingSites,
+      async (site) => {
+        if (isGlobalStopRequested() || !site.websiteUrl) {
+          abortedCount += 1;
+          await prisma.businessSite.update({
+            where: { id: site.id },
+            data: { webCrawlStatus: 'PENDING' },
+          });
+          return;
+        }
+
+        const result = await crawlSiteWithEarlyExit(site.websiteUrl, {
+          useChrome9222: Boolean(params.useChrome9222),
+          earlyExitOnEmail: params.earlyExitOnEmail !== false,
         });
-        return;
-      }
 
-      touchedBatchIds.add(site.batchId);
-      const result = await crawlSingleWebsiteUrlForTest(site.websiteUrl, {
-        useChrome9222: Boolean(params.useChrome9222),
-      });
-
-      if (!result.ok) {
-        deadCount += 1;
-        await prisma.businessSite.update({
-          where: { id: site.id },
-          data: {
-            webCrawlStatus: 'WEB_DEAD',
-            httpStatus: result.httpStatus || 0,
-            errorNote: result.errorNote || 'Không kết nối được website',
-            crawledAt: new Date(),
-          },
-        });
-        logs.push(
-          formatTimeLog(
-            `[WEB LỖI] ${site.companyName} (${site.cleanDomain}): ${result.errorNote || `HTTP ${result.httpStatus}`}`
-          )
-        );
-        return;
-      }
-
-      const validAllEmails: CrawledEmailEntry[] = [];
-      for (const em of result.allEmails) {
-        const isAgency = await isRepeatedCrossDomainAgencyEmail(
-          em.canonicalKey,
-          em.emailType,
-          em.emailDomain,
-          site.cleanDomain
-        );
-        if (isAgency) {
+        if (!result.ok) {
+          deadCount += 1;
+          writer.enqueueResult(
+            {
+              id: site.id,
+              batchId: site.batchId,
+              webCrawlStatus: 'WEB_DEAD',
+              httpStatus: result.httpStatus || 0,
+              subpagesScanned: 0,
+              errorNote: result.errorNote || 'Không kết nối được website',
+              crawledAt: new Date(),
+            },
+            []
+          );
           logs.push(
             formatTimeLog(
-              `[LỌC AGENCY] Bỏ qua ${em.email} (xuất hiện trùng trên nhiều website khác nhau)`
+              `[WEB LỖI] ${site.companyName} (${site.cleanDomain}): ${result.errorNote || `HTTP ${result.httpStatus}`}`
             )
           );
-          continue;
+          return;
         }
-        validAllEmails.push(em);
-      }
 
-      for (const em of validAllEmails) {
-        const exists = await prisma.businessGmail.findUnique({
-          where: { canonicalGmail: em.canonicalKey },
-          select: { id: true },
-        });
-        if (!exists) {
-          await prisma.businessGmail.create({
-            data: {
-              canonicalGmail: em.canonicalKey,
-              email: em.email,
-              emailType: em.emailType,
-              emailDomain: em.emailDomain,
-              isCatchAll: false,
-              businessId: site.id,
-              batchId: site.batchId,
-              companyName: site.companyName,
-              regionName: site.regionName,
-              categoryName: site.categoryName,
-              phone: site.phone,
-              address: site.address,
-              websiteUrl: site.websiteUrl,
-              foundOnUrl: em.foundOnUrl,
-              foundOrigin: 'COMPANY_WEBSITE',
-              verifyStatus: 'UNVERIFIED',
-            },
-          });
-          newGmailsSaved += 1;
+        const validAllEmails = writer.filterAgencyAndDedupeEmails(
+          result.allEmails,
+          site.cleanDomain
+        );
+
+        const validGmails = validAllEmails.filter((e) => e.emailType === 'GMAIL');
+        const validCorpOrOther = validAllEmails.filter((e) => e.emailType !== 'GMAIL');
+        const workNote =
+          result.workEmails.length > 0 ? result.workEmails.slice(0, 8).join(', ') : null;
+
+        let finalStatus: string;
+        if (validGmails.length > 0) {
+          finalStatus = 'DONE_HAS_GMAIL';
+          hasGmailCount += 1;
+          logs.push(
+            formatTimeLog(
+              `[+EMAIL] ${site.companyName} (${site.cleanDomain}, ${result.subpagesScanned} trang con): bắt ${validAllEmails.map((g) => g.email).join(', ')}`
+            )
+          );
+        } else if (validCorpOrOther.length > 0 || result.workEmails.length > 0) {
+          finalStatus = 'DONE_WORK_EMAIL_ONLY';
+          workEmailOnlyCount += 1;
+          logs.push(
+            formatTimeLog(
+              `[+EMAIL CÔNG TY] ${site.companyName} (${site.cleanDomain}): ${workNote || validCorpOrOther.map((e) => e.email).join(', ')}`
+            )
+          );
+        } else {
+          finalStatus = 'DONE_NO_EMAIL';
+          noEmailCount += 1;
         }
-      }
 
-      const validGmails = validAllEmails.filter((e) => e.emailType === 'GMAIL');
-      const validCorpOrOther = validAllEmails.filter((e) => e.emailType !== 'GMAIL');
-      const workNote =
-        result.workEmails.length > 0 ? result.workEmails.slice(0, 8).join(', ') : null;
-
-      let finalStatus: string;
-      if (validGmails.length > 0) {
-        finalStatus = 'DONE_HAS_GMAIL';
-        hasGmailCount += 1;
-        logs.push(
-          formatTimeLog(
-            `[+EMAIL] ${site.companyName} (${site.cleanDomain}, ${result.subpagesScanned} trang con): bắt ${validAllEmails.map((g) => g.email).join(', ')}`
-          )
+        writer.enqueueResult(
+          {
+            id: site.id,
+            batchId: site.batchId,
+            webCrawlStatus: finalStatus,
+            httpStatus: result.httpStatus,
+            subpagesScanned: result.subpagesScanned,
+            workEmailsNote: workNote ?? site.workEmailsNote,
+            crawledAt: new Date(),
+          },
+          validAllEmails.map((em) => ({
+            canonicalGmail: em.canonicalKey,
+            email: em.email,
+            emailType: em.emailType,
+            emailDomain: em.emailDomain,
+            businessId: site.id,
+            batchId: site.batchId,
+            companyName: site.companyName,
+            regionName: site.regionName,
+            categoryName: site.categoryName,
+            phone: site.phone,
+            address: site.address,
+            websiteUrl: site.websiteUrl,
+            foundOnUrl: em.foundOnUrl,
+          }))
         );
-      } else if (validCorpOrOther.length > 0 || result.workEmails.length > 0) {
-        finalStatus = 'DONE_WORK_EMAIL_ONLY';
-        workEmailOnlyCount += 1;
-        logs.push(
-          formatTimeLog(
-            `[+EMAIL CÔNG TY] ${site.companyName} (${site.cleanDomain}): ${workNote || validCorpOrOther.map((e) => e.email).join(', ')}`
-          )
-        );
-      } else {
-        finalStatus = 'DONE_NO_EMAIL';
-        noEmailCount += 1;
+      },
+      {
+        concurrency: params.useChrome9222
+          ? 1
+          : Math.max(APP_FEATURES.websiteConcurrency, params.concurrency ?? 24),
+        minDelayMs: 0,
+        maxDelayMs: 20,
       }
+    );
 
-      await prisma.businessSite.update({
-        where: { id: site.id },
-        data: {
-          webCrawlStatus: finalStatus,
-          httpStatus: result.httpStatus,
-          subpagesScanned: result.subpagesScanned,
-          workEmailsNote: workNote ?? site.workEmailsNote,
-          crawledAt: new Date(),
-        },
-      });
-    },
-    {
-      concurrency: params.useChrome9222 ? 1 : APP_FEATURES.websiteConcurrency,
-      minDelayMs: 60,
-      maxDelayMs: 140,
-    }
-  );
-
-  for (const bId of touchedBatchIds) {
-    const gmCount = await prisma.businessGmail.count({ where: { batchId: bId } });
-    await prisma.scrapeBatch.update({
-      where: { id: bId },
-      data: { gmailsFound: gmCount },
-    });
+    await writer.flushAllAndUpdateBatches();
+  } finally {
+    writer.dispose();
   }
 
   const pendingRemaining = await prisma.businessSite.count({
@@ -435,12 +684,12 @@ export async function crawlPendingWebsitesBatch(params: {
   });
 
   return {
-    processedCount: pendingSites.length,
+    processedCount: pendingSites.length - abortedCount,
     hasGmailCount,
     workEmailOnlyCount,
     noEmailCount,
     deadCount,
-    newGmailsSaved,
+    newGmailsSaved: writer.totalNewGmailsSaved,
     pendingRemaining,
     logs,
   };

@@ -1,11 +1,15 @@
 import * as cheerio from 'cheerio';
-import { prisma } from '@/lib/prisma';
+import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
 import {
+  DynamicWorkerQueue,
+  PerHostLimiter,
+  fastFetchHtml,
   fetchHtmlSmart,
   fetchJsonSmart,
   formatTimeLog,
   isGlobalStopRequested,
   runConcurrent,
+  sleep,
 } from '@/lib/async-queue';
 import {
   fetchHtmlViaTempChrome,
@@ -334,9 +338,12 @@ export async function enrichFromTv247Detail(
         timeoutMs: 10000,
         actionLabel: `Đọc hồ sơ TV247: ${slug}`,
       })
-    : await fetchHtmlSmart(detailUrl, {
-        timeoutMs: 8000,
+    : await fastFetchHtml(detailUrl, {
+        dnsTimeoutMs: 1500,
+        headerTimeoutMs: 6000,
+        bodyTimeoutMs: 4000,
         maxBytes: APP_FEATURES.maxHtmlBytes,
+        allowInsecureTls: true,
       });
 
   if (!res.ok || !res.body) {
@@ -886,4 +893,483 @@ async function persistResolvedBusinesses(
   });
 
   return { companiesSaved, websitesReady, directGmailsSaved };
+}
+
+export interface TurboDiscoveredWebsiteItem {
+  id: string;
+  batchId: string;
+  companyName: string;
+  regionName: string;
+  categoryName: string;
+  phone: string | null;
+  address: string | null;
+  websiteUrl: string;
+  cleanDomain: string | null;
+  workEmailsNote: string | null;
+}
+
+export interface TurboDiscoveredDirectEmail {
+  id: string;
+  canonicalGmail: string;
+  email: string;
+  emailType: 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
+  emailDomain: string;
+}
+
+export interface StreamHarvestTurboParams {
+  batchId: string;
+  provinceSlug?: string;
+  categorySlug?: string;
+  keyword?: string;
+  directUrl?: string;
+  startPage?: number;
+  maxPages?: number;
+  pageConcurrency?: number;
+  detailConcurrency?: number;
+  signal?: AbortSignal;
+  isPaused?: () => boolean;
+  onLog?: (line: string) => void;
+  onPageDone?: (info: { page: number; totalPages: number; companiesSaved: number }) => void;
+  onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
+  onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
+}
+
+/**
+ * Lane 1 Producer: streams TrangVang247 pages using sliding-window concurrency,
+ * RAM dedupe sets, selective detail resolution, batch DB inserts, and immediate
+ * callback push to Lane 2 crawler.
+ */
+export async function streamHarvestTrangVang247ForTurbo(
+  params: StreamHarvestTurboParams
+): Promise<{
+  pagesScanned: number;
+  totalPages: number;
+  companiesSaved: number;
+  websitesQueued: number;
+  directGmailsSaved: number;
+}> {
+  await ensureSqliteWalMode();
+
+  let provinceSlug = params.provinceSlug;
+  let categorySlug = params.categorySlug;
+  let keyword = params.keyword;
+  let startPage = Math.max(1, params.startPage ?? 1);
+  const maxPages = Math.max(1, params.maxPages ?? 500);
+  const pageConcurrency = Math.max(1, params.pageConcurrency ?? 4);
+  const detailConcurrency = Math.max(1, params.detailConcurrency ?? 10);
+
+  if (params.directUrl?.trim()) {
+    const parsed = parseTrangVang247Url(params.directUrl);
+    if (parsed.kind === 'INVALID') {
+      throw new Error('URL không thuộc trangvang247.com hoặc sai cấu trúc.');
+    }
+    if (parsed.kind === 'DETAIL' && parsed.detailSlug) {
+      const detail = await enrichFromTv247Detail(parsed.detailSlug, { useChrome9222: false });
+      const norm = normalizeBusinessWebsiteUrl(detail.rawWebsiteUrl);
+      const biz: ResolvedTv247Business = {
+        slug: parsed.detailSlug,
+        tv247ListingUrl: `${TV247_ORIGIN}/doanh-nghiep/${parsed.detailSlug}`,
+        companyName: detail.nameFromDetail || parsed.detailSlug,
+        regionName: detail.regionFromDetail || 'Việt Nam',
+        categoryName: detail.categoryFromDetail || 'Tổng hợp',
+        address: detail.addressFromDetail ?? null,
+        phone: detail.phoneFromDetail ?? null,
+        rawWebsiteUrl: detail.rawWebsiteUrl,
+        websiteUrl: norm.websiteUrl,
+        cleanDomain: norm.cleanDomain,
+        websiteStatus:
+          norm.status === 'VALID'
+            ? 'VALID'
+            : norm.status === 'SOCIAL_SKIPPED'
+              ? 'SOCIAL_SKIPPED'
+              : 'MISSING',
+        websiteSourceMethod: detail.websiteSourceMethod,
+        directoryGmails: detail.directoryGmails,
+        directoryWorkEmails: detail.directoryWorkEmails,
+      };
+      const saved = await persistResolvedBusinesses(params.batchId, [biz]);
+      if (biz.websiteStatus === 'VALID' && biz.websiteUrl) {
+        const row = await prisma.businessSite.findUnique({
+          where: { dedupeKey: biz.cleanDomain || biz.tv247ListingUrl },
+        });
+        if (row?.websiteUrl && row.webCrawlStatus === 'PENDING') {
+          params.onSitesDiscovered?.([
+            {
+              id: row.id,
+              batchId: row.batchId,
+              companyName: row.companyName,
+              regionName: row.regionName,
+              categoryName: row.categoryName,
+              phone: row.phone,
+              address: row.address,
+              websiteUrl: row.websiteUrl,
+              cleanDomain: row.cleanDomain,
+              workEmailsNote: row.workEmailsNote,
+            },
+          ]);
+        }
+      }
+      return {
+        pagesScanned: 1,
+        totalPages: 1,
+        companiesSaved: saved.companiesSaved,
+        websitesQueued: saved.websitesReady,
+        directGmailsSaved: saved.directGmailsSaved,
+      };
+    }
+    provinceSlug = parsed.provinceSlug;
+    categorySlug = parsed.categorySlug;
+    keyword = parsed.keyword ?? keyword;
+    if (params.startPage === undefined && parsed.page) {
+      startPage = parsed.page;
+    }
+  }
+
+  // Preload dedupe sets once into RAM so page workers do zero per-row SELECT queries
+  const [existingSiteKeys, existingGmailKeys] = await Promise.all([
+    prisma.businessSite.findMany({ select: { dedupeKey: true } }),
+    prisma.businessGmail.findMany({ select: { canonicalGmail: true } }),
+  ]);
+  const knownDedupeKeys = new Set<string>(existingSiteKeys.map((r) => r.dedupeKey));
+  const knownCanonicalGmails = new Set<string>(existingGmailKeys.map((g) => g.canonicalGmail));
+  const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
+    async (task) => {
+      await task();
+    },
+    { concurrency: 1, signal: params.signal }
+  );
+
+  const apiLimiter = new PerHostLimiter(pageConcurrency, 120);
+  const detailLimiter = new PerHostLimiter(detailConcurrency, 60);
+
+  const fetchSearchPageWithBackoff = async (pageNum: number): Promise<Tv247SearchApiResponse | null> => {
+    const apiUrl = buildSearchApiUrl({ provinceSlug, categorySlug, keyword, page: pageNum });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (params.signal?.aborted || isGlobalStopRequested()) return null;
+      while (params.isPaused?.() && !params.signal?.aborted) {
+        await sleep(150);
+      }
+      const res = await apiLimiter.schedule(TV247_ORIGIN, () =>
+        fastFetchHtml(apiUrl, {
+          dnsTimeoutMs: 1500,
+          headerTimeoutMs: 6000,
+          bodyTimeoutMs: 6000,
+          maxBytes: 1500 * 1024,
+          skipNonHtmlContentType: false,
+          signal: params.signal,
+          headers: { Accept: 'application/json, text/plain, */*' },
+        })
+      );
+      if (res.status === 429 || res.status === 503) {
+        const waitMs = 1000 * Math.pow(2, attempt);
+        params.onLog?.(formatTimeLog(`[TV247] Giới hạn tốc độ HTTP ${res.status} ở trang ${pageNum}, lùi ${waitMs}ms.`));
+        await sleep(waitMs);
+        continue;
+      }
+      if (!res.ok || !res.body) return null;
+      try {
+        return JSON.parse(res.body) as Tv247SearchApiResponse;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  let pagesScanned = 0;
+  let companiesSaved = 0;
+  let websitesQueued = 0;
+  let directGmailsSaved = 0;
+  let effectiveTotalPages = startPage;
+
+  const processApiPageData = async (pageNum: number, data: Tv247SearchApiResponse) => {
+    const items = data.items || [];
+    if (items.length === 0) return;
+
+    const resolved: ResolvedTv247Business[] = [];
+    const needDetailItems: Array<{
+      item: Tv247SearchApiItem;
+      listingUrl: string;
+      inlineGmails: Array<{ canonicalGmail: string; email: string }>;
+      inlineWorkEmails: string[];
+    }> = [];
+
+    for (const item of items) {
+      const listingUrl = `${TV247_ORIGIN}/doanh-nghiep/${item.slug}`;
+      const inlineRawWeb = extractWebsiteFromDescription(item.shortDesc, item.description);
+      const inlineEmails = item.description
+        ? extractEmailsFromHtml(item.description, listingUrl)
+        : { gmails: [], workEmails: [], allEmails: [] };
+
+      if (inlineRawWeb) {
+        const normWeb = normalizeBusinessWebsiteUrl(inlineRawWeb);
+        const dedupeKey = normWeb.cleanDomain || listingUrl;
+        if (!knownDedupeKeys.has(dedupeKey)) {
+          resolved.push({
+            slug: item.slug,
+            tv247ListingUrl: listingUrl,
+            companyName: stripDecorativeEmoji(item.name || item.slug),
+            regionName: stripDecorativeEmoji(item.provinceName || 'Toàn quốc'),
+            categoryName: stripDecorativeEmoji(item.categoryNames?.[0] || 'Tổng hợp'),
+            address: item.address ? stripDecorativeEmoji(item.address) : null,
+            phone: item.phone ? item.phone.trim() : null,
+            rawWebsiteUrl: inlineRawWeb,
+            websiteUrl: normWeb.websiteUrl,
+            cleanDomain: normWeb.cleanDomain,
+            websiteStatus:
+              normWeb.status === 'VALID'
+                ? 'VALID'
+                : normWeb.status === 'SOCIAL_SKIPPED'
+                  ? 'SOCIAL_SKIPPED'
+                  : 'MISSING',
+            websiteSourceMethod: 'API_DESCRIPTION',
+            directoryGmails: inlineEmails.gmails,
+            directoryWorkEmails: inlineEmails.workEmails,
+          });
+        }
+      } else if (!knownDedupeKeys.has(listingUrl)) {
+        needDetailItems.push({
+          item,
+          listingUrl,
+          inlineGmails: inlineEmails.gmails,
+          inlineWorkEmails: inlineEmails.workEmails,
+        });
+      }
+    }
+
+    if (needDetailItems.length > 0 && !params.signal?.aborted) {
+      await runConcurrent(
+        needDetailItems,
+        async ({ item, listingUrl, inlineGmails, inlineWorkEmails }) => {
+          if (params.signal?.aborted || isGlobalStopRequested()) return;
+          while (params.isPaused?.() && !params.signal?.aborted) {
+            await sleep(150);
+          }
+          const detail = await detailLimiter.schedule(TV247_ORIGIN, () =>
+            enrichFromTv247Detail(item.slug, { useChrome9222: false })
+          );
+          const rawWebsiteUrl = detail.rawWebsiteUrl;
+          const normWeb = normalizeBusinessWebsiteUrl(rawWebsiteUrl);
+          const mergedGmailsMap = new Map(inlineGmails.map((g) => [g.canonicalGmail, g]));
+          for (const g of detail.directoryGmails) mergedGmailsMap.set(g.canonicalGmail, g);
+          const mergedWork = Array.from(
+            new Set([...inlineWorkEmails, ...detail.directoryWorkEmails])
+          );
+
+          resolved.push({
+            slug: item.slug,
+            tv247ListingUrl: listingUrl,
+            companyName: stripDecorativeEmoji(item.name || item.slug),
+            regionName: stripDecorativeEmoji(item.provinceName || 'Toàn quốc'),
+            categoryName: stripDecorativeEmoji(item.categoryNames?.[0] || 'Tổng hợp'),
+            address: item.address ? stripDecorativeEmoji(item.address) : null,
+            phone: item.phone ? item.phone.trim() : null,
+            rawWebsiteUrl,
+            websiteUrl: normWeb.websiteUrl,
+            cleanDomain: normWeb.cleanDomain,
+            websiteStatus:
+              normWeb.status === 'VALID'
+                ? 'VALID'
+                : normWeb.status === 'SOCIAL_SKIPPED'
+                  ? 'SOCIAL_SKIPPED'
+                  : 'MISSING',
+            websiteSourceMethod: detail.websiteSourceMethod,
+            directoryGmails: Array.from(mergedGmailsMap.values()),
+            directoryWorkEmails: mergedWork,
+          });
+        },
+        { concurrency: detailConcurrency, minDelayMs: 10, maxDelayMs: 30 }
+      );
+    }
+
+    // Persist discovered companies & direct emails in serialized batch chunks
+    if (resolved.length > 0 && !params.signal?.aborted) {
+      await new Promise<void>((resolveDone) => {
+        ramWriteQueue.push(async () => {
+          try {
+            const sitesToInsert: ResolvedTv247Business[] = [];
+            for (const biz of resolved) {
+              const dedupeKey = biz.cleanDomain || biz.tv247ListingUrl;
+              if (knownDedupeKeys.has(dedupeKey)) continue;
+              knownDedupeKeys.add(dedupeKey);
+              sitesToInsert.push(biz);
+            }
+
+            const newWebsitesForLane2: TurboDiscoveredWebsiteItem[] = [];
+            const newDirectEmailsForLane3: TurboDiscoveredDirectEmail[] = [];
+
+            for (let i = 0; i < sitesToInsert.length; i += 30) {
+              const chunk = sitesToInsert.slice(i, i + 30);
+              await prisma.$transaction(async (tx) => {
+                for (const biz of chunk) {
+                  const dedupeKey = biz.cleanDomain || biz.tv247ListingUrl;
+                  const initialStatus =
+                    biz.websiteStatus === 'VALID'
+                      ? 'PENDING'
+                      : biz.websiteStatus === 'SOCIAL_SKIPPED'
+                        ? 'SOCIAL_SKIPPED'
+                        : 'NO_WEBSITE';
+
+                  let savedSite;
+                  try {
+                    savedSite = await tx.businessSite.create({
+                      data: {
+                        dedupeKey,
+                        batchId: params.batchId,
+                        companyName: biz.companyName,
+                        regionName: biz.regionName,
+                        categoryName: biz.categoryName,
+                        address: biz.address,
+                        phone: biz.phone,
+                        tv247ListingUrl: biz.tv247ListingUrl,
+                        rawWebsiteUrl: biz.rawWebsiteUrl,
+                        websiteUrl: biz.websiteUrl,
+                        cleanDomain: biz.cleanDomain,
+                        directoryEmail:
+                          biz.directoryGmails[0]?.email ?? biz.directoryWorkEmails[0] ?? null,
+                        webCrawlStatus: initialStatus,
+                        workEmailsNote:
+                          biz.directoryWorkEmails.length > 0
+                            ? biz.directoryWorkEmails.join(', ')
+                            : null,
+                      },
+                    });
+                    companiesSaved += 1;
+                  } catch {
+                    continue;
+                  }
+
+                  if (savedSite.webCrawlStatus === 'PENDING' && savedSite.websiteUrl) {
+                    websitesQueued += 1;
+                    newWebsitesForLane2.push({
+                      id: savedSite.id,
+                      batchId: savedSite.batchId,
+                      companyName: savedSite.companyName,
+                      regionName: savedSite.regionName,
+                      categoryName: savedSite.categoryName,
+                      phone: savedSite.phone,
+                      address: savedSite.address,
+                      websiteUrl: savedSite.websiteUrl,
+                      cleanDomain: savedSite.cleanDomain,
+                      workEmailsNote: savedSite.workEmailsNote,
+                    });
+                  }
+
+                  const allTokens = [
+                    ...biz.directoryGmails.map((g) => g.email),
+                    ...biz.directoryWorkEmails,
+                  ];
+                  for (const rawEmail of allTokens) {
+                    const norm = classifyAndNormalizeAnyEmail(rawEmail);
+                    if (!norm.valid || knownCanonicalGmails.has(norm.canonicalKey)) continue;
+                    knownCanonicalGmails.add(norm.canonicalKey);
+                    try {
+                      const createdEmail = await tx.businessGmail.create({
+                        data: {
+                          canonicalGmail: norm.canonicalKey,
+                          email: norm.email,
+                          emailType: norm.emailType,
+                          emailDomain: norm.emailDomain,
+                          isCatchAll: false,
+                          businessId: savedSite.id,
+                          batchId: params.batchId,
+                          companyName: savedSite.companyName,
+                          regionName: savedSite.regionName,
+                          categoryName: savedSite.categoryName,
+                          phone: savedSite.phone,
+                          address: savedSite.address,
+                          websiteUrl: savedSite.websiteUrl,
+                          foundOnUrl: savedSite.tv247ListingUrl,
+                          foundOrigin: 'TV247_DIRECT',
+                          verifyStatus: 'UNVERIFIED',
+                        },
+                      });
+                      directGmailsSaved += 1;
+                      newDirectEmailsForLane3.push({
+                        id: createdEmail.id,
+                        canonicalGmail: createdEmail.canonicalGmail,
+                        email: createdEmail.email,
+                        emailType: norm.emailType,
+                        emailDomain: norm.emailDomain,
+                      });
+                    } catch {
+                      // Skip concurrent duplicate
+                    }
+                  }
+                }
+              });
+            }
+
+            if (newWebsitesForLane2.length > 0) {
+              params.onSitesDiscovered?.(newWebsitesForLane2);
+            }
+            if (newDirectEmailsForLane3.length > 0) {
+              params.onDirectEmailsSaved?.(newDirectEmailsForLane3);
+            }
+          } finally {
+            resolveDone();
+          }
+        });
+      });
+    }
+
+    pagesScanned += 1;
+    params.onPageDone?.({
+      page: pageNum,
+      totalPages: effectiveTotalPages,
+      companiesSaved,
+    });
+  };
+
+  // Fetch initial page to learn totalPages
+  const firstData = await fetchSearchPageWithBackoff(startPage);
+  if (firstData) {
+    effectiveTotalPages = Math.max(startPage, firstData.totalPages || startPage);
+    const endPage = Math.min(effectiveTotalPages, startPage + maxPages - 1);
+    await processApiPageData(startPage, firstData);
+
+    const remainingPages: number[] = [];
+    for (let p = startPage + 1; p <= endPage; p += 1) {
+      remainingPages.push(p);
+    }
+
+    if (remainingPages.length > 0 && !params.signal?.aborted) {
+      const pagePool = new DynamicWorkerQueue<number>(
+        async (pageNum) => {
+          const data = await fetchSearchPageWithBackoff(pageNum);
+          if (data) {
+            await processApiPageData(pageNum, data);
+          }
+        },
+        {
+          concurrency: pageConcurrency,
+          signal: params.signal,
+          isPaused: params.isPaused,
+        }
+      );
+      pagePool.pushMany(remainingPages);
+      pagePool.markProducerDone();
+      await pagePool.waitIdle();
+    }
+  }
+
+  ramWriteQueue.markProducerDone();
+  await ramWriteQueue.waitIdle();
+
+  await prisma.scrapeBatch.update({
+    where: { id: params.batchId },
+    data: {
+      companiesFound: { increment: companiesSaved },
+      websitesFound: { increment: websitesQueued },
+      gmailsFound: { increment: directGmailsSaved },
+    },
+  }).catch(() => {});
+
+  return {
+    pagesScanned,
+    totalPages: effectiveTotalPages,
+    companiesSaved,
+    websitesQueued,
+    directGmailsSaved,
+  };
 }

@@ -26,7 +26,8 @@ export async function GET(request: NextRequest) {
     const origin = (sp.get('origin') || 'ALL') as
       | 'ALL'
       | 'COMPANY_WEBSITE'
-      | 'TV247_DIRECT';
+      | 'TV247_DIRECT'
+      | 'MULTI_MACHINE_IMPORT';
     const q = sp.get('q') || '';
 
     const out = await generateGmailsExportBuffer(

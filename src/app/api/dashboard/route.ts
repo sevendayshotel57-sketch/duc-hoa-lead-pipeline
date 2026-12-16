@@ -33,7 +33,8 @@ export async function GET(request: NextRequest) {
     const gmailOrigin = (sp.get('gmailOrigin') || 'ALL') as
       | 'ALL'
       | 'COMPANY_WEBSITE'
-      | 'TV247_DIRECT';
+      | 'TV247_DIRECT'
+      | 'MULTI_MACHINE_IMPORT';
     const gmailQ = sp.get('gmailQ')?.trim() || '';
 
     const [

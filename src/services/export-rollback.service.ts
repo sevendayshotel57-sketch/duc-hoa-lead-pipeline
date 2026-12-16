@@ -14,7 +14,7 @@ export interface GmailExportFilter {
     | 'CATCH_ALL_OR_MX'
     | 'UNVERIFIED'
     | 'DEAD';
-  origin?: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT';
+  origin?: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT' | 'MULTI_MACHINE_IMPORT';
   q?: string;
 }
 
@@ -325,7 +325,9 @@ export async function previewBatchRollback(batchId: string) {
     throw new Error('Không tìm thấy đợt chạy yêu cầu.');
   }
   const [sitesToDelete, gmailsToDelete] = await Promise.all([
-    prisma.businessSite.count({ where: { batchId } }),
+    prisma.businessSite.count({
+      where: { batchId, gmails: { every: { batchId } } },
+    }),
     prisma.businessGmail.count({ where: { batchId } }),
   ]);
   return {
@@ -341,7 +343,10 @@ export async function executeBatchRollback(batchId: string) {
   const preview = await previewBatchRollback(batchId);
   await prisma.$transaction(async (tx) => {
     await tx.businessGmail.deleteMany({ where: { batchId } });
-    await tx.businessSite.deleteMany({ where: { batchId } });
+    // Only remove BusinessSite owned by this batch that has zero remaining emails from other batches
+    await tx.businessSite.deleteMany({
+      where: { batchId, gmails: { none: {} } },
+    });
     await tx.scrapeBatch.update({
       where: { id: batchId },
       data: { status: 'ROLLED_BACK', companiesFound: 0, websitesFound: 0, gmailsFound: 0 },

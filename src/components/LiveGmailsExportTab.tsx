@@ -1,14 +1,24 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { APP_FEATURES, UI_CONFIG } from '@/config/ui-config';
 import type {
   BusinessGmailData,
+  EmailOriginFilter,
   EmailProviderType,
   EmailStatusFilterMode,
+  ImportCommitResult,
+  ImportPreviewReport,
   ScrapeBatchData,
 } from '@/types/tv247';
-import { CopyIcon, DownloadIcon, ExternalLinkIcon, PlayIcon, RefreshIcon } from '@/components/Icons';
+import {
+  CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  EyeIcon,
+  PlayIcon,
+  RefreshIcon,
+} from '@/components/Icons';
 
 interface LiveGmailsExportTabProps {
   gmails: BusinessGmailData[];
@@ -17,7 +27,7 @@ interface LiveGmailsExportTabProps {
   regionFilter: string;
   categoryFilter: string;
   statusMode: EmailStatusFilterMode;
-  originFilter: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT';
+  originFilter: EmailOriginFilter;
   searchQuery: string;
   regionOptions: string[];
   categoryOptions: string[];
@@ -27,7 +37,7 @@ interface LiveGmailsExportTabProps {
   onChangeRegion: (v: string) => void;
   onChangeCategory: (v: string) => void;
   onChangeStatusMode: (v: EmailStatusFilterMode) => void;
-  onChangeOrigin: (v: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT') => void;
+  onChangeOrigin: (v: EmailOriginFilter) => void;
   onChangeSearch: (v: string) => void;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (type: 'success' | 'error', message: string) => void;
@@ -67,6 +77,19 @@ export function LiveGmailsExportTab({
   } | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
 
+  // Multi-machine Excel/CSV Import state
+  const [showImportPanel, setShowImportPanel] = useState(false);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [sourceMachineName, setSourceMachineName] = useState('');
+  const [markWebsitesCrawled, setMarkWebsitesCrawled] = useState(true);
+  const [isDragging, setIsDragging] = useState(false);
+  const [previewingImport, setPreviewingImport] = useState(false);
+  const [committingImport, setCommittingImport] = useState(false);
+  const [verifyingImported, setVerifyingImported] = useState(false);
+  const [previewReport, setPreviewReport] = useState<ImportPreviewReport | null>(null);
+  const [commitResult, setCommitResult] = useState<ImportCommitResult | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const handleCopyAll = async () => {
     const list = gmails.map((g) => g.email).join('\n');
     if (!list) return;
@@ -102,8 +125,9 @@ export function LiveGmailsExportTab({
     }
   };
 
-  const handleVerifyLoop = async (reverifyAll: boolean) => {
-    setVerifying(true);
+  const handleVerifyLoop = async (reverifyAll: boolean, targetBatchId?: string) => {
+    if (targetBatchId) setVerifyingImported(true);
+    else setVerifying(true);
     try {
       let rounds = 0;
       while (rounds < 30) {
@@ -112,7 +136,8 @@ export function LiveGmailsExportTab({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            emailType: emailTypeFilter,
+            batchId: targetBatchId || undefined,
+            emailType: targetBatchId ? 'ALL' : emailTypeFilter,
             reverifyAll: reverifyAll && rounds === 1,
             limit: APP_FEATURES.verifyBatchSize,
           }),
@@ -126,11 +151,98 @@ export function LiveGmailsExportTab({
         await onRefreshDashboard();
         if (!data.checkedCount || !data.remainingUnverified) break;
       }
+      if (targetBatchId) {
+        setCommitResult((prev) => (prev ? { ...prev, newUnverifiedCount: 0 } : null));
+      }
       onNotify('success', UI_CONFIG.messages.verifyDone);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
     } finally {
       setVerifying(false);
+      setVerifyingImported(false);
+    }
+  };
+
+  const handleAddFiles = (filesList: FileList | null) => {
+    if (!filesList || filesList.length === 0) return;
+    const accepted = Array.from(filesList).filter((f) =>
+      /\.(?:xlsx|xls|csv|tsv|txt)$/i.test(f.name)
+    );
+    if (accepted.length === 0) {
+      onNotify('error', UI_CONFIG.errors.noImportFilesSelected);
+      return;
+    }
+    setSelectedFiles(accepted);
+    setPreviewReport(null);
+    setCommitResult(null);
+  };
+
+  const buildImportFormData = () => {
+    const fd = new FormData();
+    for (const file of selectedFiles) {
+      fd.append('files', file);
+    }
+    fd.append('sourceMachineName', sourceMachineName.trim());
+    fd.append('markWebsitesCrawled', markWebsitesCrawled ? 'true' : 'false');
+    return fd;
+  };
+
+  const handlePreviewImport = async () => {
+    if (selectedFiles.length === 0) {
+      onNotify('error', UI_CONFIG.errors.noImportFilesSelected);
+      return;
+    }
+    setPreviewingImport(true);
+    setCommitResult(null);
+    try {
+      const res = await fetch('/api/import/preview', {
+        method: 'POST',
+        body: buildImportFormData(),
+      });
+      const data = (await res.json()) as ImportPreviewReport & { error?: string };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setPreviewReport(data);
+      onNotify('success', UI_CONFIG.messages.importPreviewDone);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setPreviewingImport(false);
+    }
+  };
+
+  const handleCommitImport = async () => {
+    if (selectedFiles.length === 0) {
+      onNotify('error', UI_CONFIG.errors.noImportFilesSelected);
+      return;
+    }
+    setCommittingImport(true);
+    try {
+      const res = await fetch('/api/import/commit', {
+        method: 'POST',
+        body: buildImportFormData(),
+      });
+      const data = (await res.json()) as ImportCommitResult & { error?: string };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setCommitResult(data);
+      setPreviewReport(null);
+      await onRefreshDashboard();
+      onNotify(
+        'success',
+        `${UI_CONFIG.messages.importCommitDone} (+${data.createdCount} mới, ${data.upgradedCount} nâng cấp/bù)`
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setCommittingImport(false);
+    }
+  };
+
+  const handleResetImportPanel = () => {
+    setSelectedFiles([]);
+    setPreviewReport(null);
+    setCommitResult(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
     }
   };
 
@@ -179,6 +291,18 @@ export function LiveGmailsExportTab({
           </h2>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowImportPanel((v) => !v)}
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                showImportPanel
+                  ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                  : 'border-[#0F172A] bg-white text-[#0F172A] hover:bg-slate-50'
+              }`}
+            >
+              <span>{UI_CONFIG.importMerge.toggleBtn}</span>
+            </button>
+
             <button
               type="button"
               disabled={backfilling || verifying}
@@ -240,6 +364,319 @@ export function LiveGmailsExportTab({
           </div>
         </div>
 
+        {/* Collapsible Multi-Machine Excel / CSV Smart Merge Panel */}
+        {showImportPanel && (
+          <div className="mt-4 space-y-4 rounded-xl border border-blue-200 bg-[#F8FAFC] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-[#0F172A]">
+                {UI_CONFIG.importMerge.panelTitle}
+              </h3>
+              {selectedFiles.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleResetImportPanel}
+                  className="text-xs font-semibold text-slate-600 hover:text-[#0F172A]"
+                >
+                  {UI_CONFIG.importMerge.clearFilesBtn}
+                </button>
+              )}
+            </div>
+
+            {/* Step 1: Multi-File Drag-Drop & Machine Name */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                handleAddFiles(e.dataTransfer.files);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              className={`cursor-pointer rounded-xl border-2 border-dashed p-5 text-center transition ${
+                isDragging
+                  ? 'border-[#1D4ED8] bg-blue-50'
+                  : 'border-slate-300 bg-white hover:border-[#1D4ED8]'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv,.tsv"
+                multiple
+                onChange={(e) => handleAddFiles(e.target.files)}
+                className="hidden"
+              />
+              <div className="text-xs font-semibold text-[#0F172A] sm:text-sm">
+                {UI_CONFIG.importMerge.dropzoneTitle}
+              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                {UI_CONFIG.importMerge.dropzoneHint}
+              </p>
+
+              {selectedFiles.length > 0 && (
+                <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                  <span className="text-xs font-semibold text-slate-700">
+                    {UI_CONFIG.importMerge.selectedFilesLabel}
+                  </span>
+                  {selectedFiles.map((f, idx) => (
+                    <span
+                      key={`${f.name}-${idx}`}
+                      className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-medium text-[#1D4ED8]"
+                    >
+                      {f.name} ({Math.max(1, Math.round(f.size / 1024))} KB)
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#0F172A]">
+                  {UI_CONFIG.importMerge.sourceMachineLabel}
+                </label>
+                <input
+                  type="text"
+                  value={sourceMachineName}
+                  onChange={(e) => setSourceMachineName(e.target.value)}
+                  placeholder={UI_CONFIG.importMerge.sourceMachinePlaceholder}
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+                />
+              </div>
+
+              <div className="flex items-end">
+                <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-medium text-[#0F172A]">
+                  <input
+                    type="checkbox"
+                    checked={markWebsitesCrawled}
+                    onChange={(e) => setMarkWebsitesCrawled(e.target.checked)}
+                    className="h-5 w-5 shrink-0 rounded border-slate-300"
+                  />
+                  <span>{UI_CONFIG.importMerge.markWebsitesLabel}</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={selectedFiles.length === 0 || previewingImport || committingImport}
+                onClick={() => void handlePreviewImport()}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <EyeIcon className="h-4 w-4" />
+                <span>
+                  {previewingImport
+                    ? UI_CONFIG.importMerge.previewingBtn
+                    : UI_CONFIG.importMerge.previewBtn}
+                </span>
+              </button>
+            </div>
+
+            {/* Step 2: Dry-run Preview Report */}
+            {previewReport && (
+              <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-white p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-bold text-[#0F172A]">
+                    {UI_CONFIG.importMerge.reportTitle}
+                  </h4>
+                  <span className="text-xs text-slate-500">
+                    {previewReport.filesCount} file | {previewReport.sheetsRead} sheet hợp lệ | Bỏ{' '}
+                    {previewReport.invalidRowsSkipped} dòng không hợp lệ | Trùng nội bộ:{' '}
+                    {previewReport.intraFileMerged}
+                  </span>
+                </div>
+
+                {/* 5 KPI Summary Cards */}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                    <div className="text-[11px] font-medium text-slate-600">
+                      {UI_CONFIG.importMerge.statRowsRead}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-[#0F172A]">
+                      {previewReport.totalRowsRead.toLocaleString('vi-VN')}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500">
+                      Duy nhất: {previewReport.uniqueEmailsInUpload}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3">
+                    <div className="text-[11px] font-medium text-emerald-900">
+                      {UI_CONFIG.importMerge.statNewEmails}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-emerald-700">
+                      +{previewReport.newTotal.toLocaleString('vi-VN')}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-emerald-800">
+                      {previewReport.newCorporate} Công ty | {previewReport.newGmail} Gmail
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-3">
+                    <div className="text-[11px] font-medium text-[#1D4ED8]">
+                      {UI_CONFIG.importMerge.statUpgrade}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-[#1D4ED8]">
+                      {previewReport.duplicateUpgradeCount.toLocaleString('vi-VN')}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                    <div className="text-[11px] font-medium text-slate-600">
+                      {UI_CONFIG.importMerge.statSkip}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-slate-700">
+                      {previewReport.duplicateSkipCount.toLocaleString('vi-VN')}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                    <div className="text-[11px] font-medium text-slate-600">
+                      {UI_CONFIG.importMerge.statWebsites}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-[#0F172A]">
+                      {previewReport.newWebsitesToMarkCrawled.toLocaleString('vi-VN')}
+                    </div>
+                  </div>
+                </div>
+
+                {previewReport.detectedColumns.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="font-semibold text-slate-600">
+                      {UI_CONFIG.importMerge.detectedColsLabel}
+                    </span>
+                    {previewReport.detectedColumns.map((col) => (
+                      <span
+                        key={col}
+                        className="rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[11px] text-slate-700"
+                      >
+                        {col}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {previewReport.sampleRows.length > 0 && (
+                  <div>
+                    <div className="mb-1.5 text-xs font-semibold text-[#0F172A]">
+                      {UI_CONFIG.importMerge.sampleTableTitle}
+                    </div>
+                    <div className="touch-scroll-x overflow-x-auto">
+                      <table className="w-full min-w-[740px] border-collapse text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
+                            <th className="px-2.5 py-2 font-semibold">Email</th>
+                            <th className="px-2.5 py-2 font-semibold">Loại</th>
+                            <th className="px-2.5 py-2 font-semibold">Doanh nghiệp</th>
+                            <th className="px-2.5 py-2 font-semibold">Khu vực</th>
+                            <th className="px-2.5 py-2 font-semibold">Trạng thái</th>
+                            <th className="px-2.5 py-2 font-semibold">Xử lý gộp</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E2E8F0]">
+                          {previewReport.sampleRows.map((row) => (
+                            <tr key={row.canonicalGmail}>
+                              <td className="px-2.5 py-2 font-semibold text-[#0F172A]">
+                                {row.email}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-700">
+                                {UI_CONFIG.statusLabels.emailType[row.emailType] || row.emailType}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-700">{row.companyName}</td>
+                              <td className="px-2.5 py-2 text-slate-600">{row.regionName}</td>
+                              <td className="px-2.5 py-2 text-slate-600">
+                                {UI_CONFIG.statusLabels.verifyStatus[row.verifyStatus] ||
+                                  row.verifyStatus}
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    row.mergeAction === 'NEW'
+                                      ? 'bg-emerald-50 text-emerald-800'
+                                      : row.mergeAction === 'UPGRADE'
+                                        ? 'bg-blue-50 text-[#1D4ED8]'
+                                        : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {UI_CONFIG.importMerge.actionBadges[row.mergeAction] ||
+                                    row.mergeAction}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={committingImport}
+                    onClick={() => void handleCommitImport()}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    <PlayIcon className="h-4 w-4" />
+                    <span>
+                      {committingImport
+                        ? UI_CONFIG.importMerge.committingBtn
+                        : UI_CONFIG.importMerge.commitBtn}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={committingImport}
+                    onClick={() => setPreviewReport(null)}
+                    className="min-h-[44px] rounded-xl border border-[#E2E8F0] bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    {UI_CONFIG.importMerge.cancelBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Step 3: Commit Summary & Verify Imported Suggestion */}
+            {commitResult && (
+              <div className="flex flex-col gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1 text-emerald-950">
+                  <div className="font-bold">
+                    Đã gộp xong lô [{commitResult.sourceMachineName}] từ {commitResult.filesCount}{' '}
+                    file!
+                  </div>
+                  <div>
+                    Thêm mới: <strong>+{commitResult.createdCount}</strong> (
+                    {commitResult.createdCorporate} Email công ty, {commitResult.createdGmail}{' '}
+                    Gmail) | Nâng cấp/Bù thông tin: <strong>{commitResult.upgradedCount}</strong> |{' '}
+                    Giữ nguyên trùng: {commitResult.skippedCount} | Đánh dấu Website đã quét:{' '}
+                    {commitResult.websitesMarkedCount}
+                  </div>
+                </div>
+
+                {commitResult.newUnverifiedCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={verifyingImported}
+                    onClick={() => void handleVerifyLoop(false, commitResult.batchId)}
+                    className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    <PlayIcon className="h-4 w-4" />
+                    <span>
+                      {verifyingImported
+                        ? UI_CONFIG.importMerge.verifyingImportedBtn
+                        : `${UI_CONFIG.importMerge.verifyImportedBtn} (${commitResult.newUnverifiedCount})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Filters (Email Type first) */}
         <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-6">
           <select
@@ -276,11 +713,7 @@ export function LiveGmailsExportTab({
 
           <select
             value={originFilter}
-            onChange={(e) =>
-              onChangeOrigin(
-                e.target.value as 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT'
-              )
-            }
+            onChange={(e) => onChangeOrigin(e.target.value as EmailOriginFilter)}
             className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
           >
             {UI_CONFIG.gmails.originOptions.map((opt) => (

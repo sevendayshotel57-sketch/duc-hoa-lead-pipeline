@@ -53,9 +53,9 @@ export default function HomePage() {
   const [gmailRegion, setGmailRegion] = useState('ALL');
   const [gmailCategory, setGmailCategory] = useState('ALL');
   const [gmailStatusMode, setGmailStatusMode] = useState<EmailStatusFilterMode>('ALL_USABLE');
-  const [gmailOrigin, setGmailOrigin] = useState<'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT'>(
-    'ALL'
-  );
+  const [gmailOrigin, setGmailOrigin] = useState<
+    'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT' | 'MULTI_MACHINE_IMPORT'
+  >('ALL');
   const [gmailQ, setGmailQ] = useState('');
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {

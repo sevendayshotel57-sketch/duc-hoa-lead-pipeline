@@ -2,14 +2,64 @@ export const APP_FEATURES = {
   defaultMaxPages: 5,
   minMaxPages: 1,
   maxMaxPages: 50,
-  websiteBatchSize: 15,
-  verifyBatchSize: 25,
+  websiteBatchSize: 25,
+  verifyBatchSize: 50,
   maxSubpages: 5,
-  directoryConcurrency: 5,
-  websiteConcurrency: 5,
-  verifyConcurrency: 2,
-  maxHtmlBytes: 400 * 1024,
+  directoryConcurrency: 6,
+  websiteConcurrency: 24,
+  verifyConcurrency: 15,
+  maxHtmlBytes: 220 * 1024,
 } as const;
+
+export type TurboSpeedProfileId = 'STANDARD' | 'TURBO' | 'MAX_THROUGHPUT';
+
+export interface TurboSpeedProfileConfig {
+  id: TurboSpeedProfileId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  websiteConcurrency: number;
+  pageConcurrency: number;
+  detailConcurrency: number;
+  corpVerifyConcurrency: number;
+  gmailVerifyConcurrency: number;
+}
+
+export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfileConfig> = {
+  STANDARD: {
+    id: 'STANDARD',
+    label: 'Mức 1: Tiêu chuẩn - Máy yếu (15 luồng Web, 3 luồng Trang)',
+    shortLabel: 'Máy yếu (15 luồng)',
+    description: 'Nhẹ CPU và băng thông, ổn định trên máy văn phòng cấu hình thấp.',
+    websiteConcurrency: 15,
+    pageConcurrency: 3,
+    detailConcurrency: 6,
+    corpVerifyConcurrency: 10,
+    gmailVerifyConcurrency: 2,
+  },
+  TURBO: {
+    id: 'TURBO',
+    label: 'Mức 2: Turbo Mặc định (32 luồng Web, 4 luồng Trang)',
+    shortLabel: 'Turbo (32 luồng)',
+    description: 'Gối đầu 3 làn cân bằng tối đa tốc độ thu thập và độ ổn định 24/7.',
+    websiteConcurrency: 32,
+    pageConcurrency: 4,
+    detailConcurrency: 10,
+    corpVerifyConcurrency: 15,
+    gmailVerifyConcurrency: 2,
+  },
+  MAX_THROUGHPUT: {
+    id: 'MAX_THROUGHPUT',
+    label: 'Mức 3: Tối đa công suất - Máy mạnh (50 luồng Web, 6 luồng Trang)',
+    shortLabel: 'Tối đa (50 luồng)',
+    description: 'Tốc độ cao nhất cho máy khỏe, mạng cáp quang ổn định.',
+    websiteConcurrency: 50,
+    pageConcurrency: 6,
+    detailConcurrency: 12,
+    corpVerifyConcurrency: 20,
+    gmailVerifyConcurrency: 2,
+  },
+};
 
 export const PRIORITY_REGION_CODES = [
   'ho-chi-minh',
@@ -97,6 +147,31 @@ export const UI_CONFIG = {
     logsTitle: 'Nhật ký thực thi trực tiếp',
     logsEmpty:
       'Chưa có nhật ký. Hãy chọn Khu vực và Danh mục (hoặc dán URL trangvang247.com) rồi bấm "Xem Thử 1 Trang Đầu" hoặc "Chạy Trọn Luồng Tự Động".',
+    turbo: {
+      panelTitle: 'Cấu Hình Động Cơ Turbo Streaming (Gối Đầu 3 Làn Thời Gian Thực)',
+      speedLabel: 'Chế độ tốc độ xử lý:',
+      earlyExitLabel: 'Cắt sớm trang con ngay khi trang chủ đã có Email (Tăng tốc gấp 4 lần)',
+      skipVerifyLabel:
+        'Chế độ Máy Vệ Tinh: Bỏ qua kiểm tra Sống/Chết khi cào (Để dành sang bước sau hoặc gửi về Máy Chính)',
+      gaugeTitle: 'Đồng Hồ Tốc Độ & Trạng Thái 3 Làn Turbo',
+      websitesPerMinLabel: 'Website / phút',
+      emailsPerMinLabel: 'Email / phút',
+      verifiedPerMinLabel: 'Xác thực / phút',
+      elapsedLabel: 'Thời gian chạy',
+      lane1Label: 'Làn 1 (TrangVang247 Producer)',
+      lane2Label: 'Làn 2 (Website Worker Pool)',
+      lane3Label: 'Làn 3 (Xác thực Sống 2 Làn)',
+      lane3BypassedText: 'Đang tắt kiểm tra (Chế độ Máy Vệ Tinh)',
+      stateLabels: {
+        IDLE: 'Sẵn sàng',
+        RUNNING: 'Đang chạy Turbo Streaming',
+        PAUSED: 'Đang tạm dừng',
+        STOPPING: 'Đang dừng và lưu bộ đệm SQLite...',
+        COMPLETED: 'Hoàn tất Turbo Streaming',
+        STOPPED: 'Đã dừng an toàn',
+        ERROR: 'Gặp lỗi khi chạy',
+      } as Record<string, string>,
+    },
   },
   companies: {
     title: 'Đối Chứng Doanh Nghiệp TrangVang247 -> Trạng Thái Cào Website',
@@ -144,6 +219,7 @@ export const UI_CONFIG = {
       { code: 'ALL', label: 'Tất cả nguồn' },
       { code: 'COMPANY_WEBSITE', label: 'Từ Website doanh nghiệp' },
       { code: 'TV247_DIRECT', label: 'Trực tiếp trên TrangVang247' },
+      { code: 'MULTI_MACHINE_IMPORT', label: 'Nhập gộp từ máy khác' },
     ],
     backfillBtn: 'Đồng bộ Email công ty từ dữ liệu cũ',
     backfillingBtn: 'Đang đồng bộ Email công ty...',
@@ -208,6 +284,7 @@ export const UI_CONFIG = {
     foundOrigin: {
       COMPANY_WEBSITE: 'Website công ty',
       TV247_DIRECT: 'TrangVang247 trực tiếp',
+      MULTI_MACHINE_IMPORT: 'Nhập gộp đa máy',
     } as Record<string, string>,
     batchStatus: {
       RUNNING: 'Đang chạy',
@@ -231,6 +308,38 @@ export const UI_CONFIG = {
     foundOnUrl: 'Trang nguồn tìm thấy',
     createdAt: 'Thời gian thu thập',
   },
+  importMerge: {
+    toggleBtn: 'Tổng Hợp File Excel / CSV Từ Máy Khác',
+    panelTitle: 'Nhập & Hợp Nhất Dữ Liệu Đa Máy (Smart Merge - Bảo Toàn 100% Dữ Liệu Cũ)',
+    dropzoneTitle: 'Kéo thả nhiều file .xlsx, .xls, .csv vào đây hoặc bấm để chọn file',
+    dropzoneHint: 'Hỗ trợ chọn cùng lúc nhiều file và tự động đọc tất cả các Sheet hợp lệ.',
+    selectedFilesLabel: 'Các file đã chọn:',
+    sourceMachineLabel: 'Tên máy nguồn / Ghi chú đợt gộp (tùy chọn):',
+    sourceMachinePlaceholder: 'Ví dụ: May-02-HCM (để trống sẽ lấy theo tên file đầu tiên)',
+    markWebsitesLabel:
+      'Tự động đánh dấu Website trong file là đã quét để máy này không cào trùng lại',
+    previewBtn: '1. Phân Tích & Đối Soát Trước Khi Gộp (Dry-run)',
+    previewingBtn: 'Đang đọc file & đối soát...',
+    reportTitle: 'Báo Cáo Đối Soát Dữ Liệu Trước Khi Gộp',
+    statRowsRead: 'Tổng dòng đọc được',
+    statNewEmails: 'Email MỚI sẽ thêm vào kho',
+    statUpgrade: 'Email TRÙNG được nâng cấp Sống / bù SĐT',
+    statSkip: 'Email TRÙNG giữ nguyên (Bỏ qua)',
+    statWebsites: 'Website mới đánh dấu đã quét',
+    detectedColsLabel: 'Các cột tự động nhận diện được:',
+    sampleTableTitle: 'Xem trước 8 dòng mẫu đầu tiên:',
+    commitBtn: '2. Xác Nhận Gộp Vào Cơ Sở Dữ Liệu Máy Chính',
+    committingBtn: 'Đang gộp theo lô 200 dòng...',
+    cancelBtn: 'Hủy Bỏ',
+    clearFilesBtn: 'Chọn lại file',
+    verifyImportedBtn: 'Kiểm tra Sống/Chết ngay cho các Email mới nhập chưa xác thực',
+    verifyingImportedBtn: 'Đang kiểm tra lô mới nhập...',
+    actionBadges: {
+      NEW: 'THÊM MỚI',
+      UPGRADE: 'NÂNG CẤP / BÙ DỮ LIỆU',
+      SKIP: 'GIỮ NGUYÊN',
+    } as Record<string, string>,
+  },
   messages: {
     taxonomySynced: 'Đã đồng bộ xong Khu vực và Danh mục mới nhất từ trangvang247.com.',
     previewLoaded: 'Đã tải xong dữ liệu xem thử trang đầu từ trangvang247.com.',
@@ -238,6 +347,8 @@ export const UI_CONFIG = {
     crawlPendingDone: 'Hoàn tất cào bổ sung các Website đang chờ.',
     verifyDone: 'Hoàn tất kiểm tra hộp thư Email qua DNS MX & ESMTP Port 25.',
     backfillDone: 'Đã đồng bộ xong Email tên miền công ty từ dữ liệu Website đã quét.',
+    importPreviewDone: 'Đã phân tích và đối soát xong các file từ máy khác (chưa ghi vào DB).',
+    importCommitDone: 'Đã gộp dữ liệu từ máy khác vào kho máy chính thành công.',
     stoppedRun: 'Đã gửi lệnh dừng khẩn cấp tiến trình.',
     chromeClosed: 'Đã đóng cửa sổ Chrome 9222 và xóa sạch thư mục tạm ngoài dự án.',
     copiedGmails: 'Đã sao chép danh sách Email đang lọc vào bộ nhớ tạm.',
@@ -247,6 +358,7 @@ export const UI_CONFIG = {
     missingInput:
       'Vui lòng chọn ít nhất 1 Khu vực / Danh mục hoặc dán tối thiểu 1 URL trangvang247.com.',
     noPendingWebsites: 'Không còn website nào ở trạng thái Chờ cào (PENDING).',
+    noImportFilesSelected: 'Vui lòng chọn ít nhất 1 file .xlsx, .xls hoặc .csv trước khi phân tích.',
     networkError: 'Không thể kết nối máy chủ. Vui lòng thử lại.',
     genericError: 'Đã xảy ra lỗi khi xử lý yêu cầu.',
     invalidUrl: 'URL không hợp lệ hoặc không thuộc trangvang247.com.',

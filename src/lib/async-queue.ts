@@ -1,5 +1,7 @@
+import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import zlib from 'node:zlib';
 
 const globalStopState = globalThis as unknown as {
@@ -356,4 +358,690 @@ export async function fetchJsonSmart<T>(
   } catch {
     return { ok: false, status: res.status, data: null, error: 'JSON không hợp lệ' };
   }
+}
+
+// =====================================================================
+// TURBO STREAMING: Continuous Rolling Pool, Per-Host Limiter & Fast-Fail Fetch
+// =====================================================================
+
+export interface DynamicWorkerQueueOptions {
+  concurrency: number;
+  signal?: AbortSignal;
+  isPaused?: () => boolean;
+  onError?: (err: unknown) => void;
+}
+
+export interface DynamicWorkerQueueStats {
+  pending: number;
+  active: number;
+  completed: number;
+  failed: number;
+  concurrency: number;
+  producerDone: boolean;
+}
+
+/**
+ * Dynamic rolling worker pool where producers keep pushing items while N
+ * workers pull the next task in 0ms without batch barriers.
+ */
+export class DynamicWorkerQueue<T> {
+  private readonly items: T[] = [];
+  private concurrency: number;
+  private readonly signal?: AbortSignal;
+  private readonly isPaused?: () => boolean;
+  private readonly onError?: (err: unknown) => void;
+  private readonly worker: (item: T) => Promise<void>;
+
+  private active = 0;
+  private completed = 0;
+  private failed = 0;
+  private producerDone = false;
+  private idleResolvers: Array<() => void> = [];
+  private waiterQueue: Array<() => void> = [];
+  private pumping = false;
+
+  constructor(worker: (item: T) => Promise<void>, options: DynamicWorkerQueueOptions) {
+    this.worker = worker;
+    this.concurrency = Math.max(1, options.concurrency);
+    this.signal = options.signal;
+    this.isPaused = options.isPaused;
+    this.onError = options.onError;
+
+    if (this.signal) {
+      this.signal.addEventListener('abort', () => {
+        this.wakeWaiters();
+        this.checkIdle();
+      });
+    }
+  }
+
+  setConcurrency(nextConcurrency: number): void {
+    this.concurrency = Math.max(1, Math.floor(nextConcurrency));
+    this.pump();
+  }
+
+  push(item: T): void {
+    if (this.signal?.aborted) return;
+    this.items.push(item);
+    this.pump();
+  }
+
+  pushMany(batch: T[]): void {
+    if (this.signal?.aborted || batch.length === 0) return;
+    for (const item of batch) {
+      this.items.push(item);
+    }
+    this.pump();
+  }
+
+  markProducerDone(): void {
+    this.producerDone = true;
+    this.wakeWaiters();
+    this.checkIdle();
+  }
+
+  getStats(): DynamicWorkerQueueStats {
+    return {
+      pending: this.items.length,
+      active: this.active,
+      completed: this.completed,
+      failed: this.failed,
+      concurrency: this.concurrency,
+      producerDone: this.producerDone,
+    };
+  }
+
+  async waitIdle(): Promise<void> {
+    if (this.isSettled()) return;
+    await new Promise<void>((resolve) => {
+      this.idleResolvers.push(resolve);
+    });
+  }
+
+  private isSettled(): boolean {
+    if (this.signal?.aborted) {
+      return this.active === 0;
+    }
+    return this.producerDone && this.items.length === 0 && this.active === 0;
+  }
+
+  private wakeWaiters(): void {
+    while (this.waiterQueue.length > 0) {
+      const fn = this.waiterQueue.shift();
+      if (fn) fn();
+    }
+  }
+
+  private checkIdle(): void {
+    if (!this.isSettled()) return;
+    const resolvers = this.idleResolvers.splice(0, this.idleResolvers.length);
+    for (const resolve of resolvers) resolve();
+  }
+
+  private async waitWhilePaused(): Promise<void> {
+    while (this.isPaused?.() && !this.signal?.aborted) {
+      await sleep(150);
+    }
+  }
+
+  private pump(): void {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      while (
+        this.active < this.concurrency &&
+        this.items.length > 0 &&
+        !this.signal?.aborted
+      ) {
+        const nextItem = this.items.shift();
+        if (nextItem === undefined) break;
+        this.active += 1;
+        void this.runSingle(nextItem);
+      }
+      this.wakeWaiters();
+      this.checkIdle();
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  private async runSingle(item: T): Promise<void> {
+    try {
+      await this.waitWhilePaused();
+      if (!this.signal?.aborted) {
+        await this.worker(item);
+        this.completed += 1;
+      }
+    } catch (err) {
+      this.failed += 1;
+      this.onError?.(err);
+    } finally {
+      this.active -= 1;
+      this.pump();
+      this.checkIdle();
+    }
+  }
+}
+
+export { DynamicWorkerQueue as ContinuousRollingPool };
+
+/**
+ * Lightweight per-hostname concurrency and delay limiter.
+ */
+export class PerHostLimiter {
+  private readonly hostQueues = new Map<string, AsyncQueue>();
+  private readonly maxPerHost: number;
+  private readonly minDelayMs: number;
+
+  constructor(maxPerHost = 2, minDelayMs = 80) {
+    this.maxPerHost = Math.max(1, maxPerHost);
+    this.minDelayMs = Math.max(0, minDelayMs);
+  }
+
+  async schedule<T>(urlOrHost: string, task: () => Promise<T>): Promise<T> {
+    let host = urlOrHost.toLowerCase();
+    try {
+      if (urlOrHost.includes('://')) {
+        host = new URL(urlOrHost).hostname.toLowerCase();
+      }
+    } catch {
+      // Keep raw host string
+    }
+
+    let q = this.hostQueues.get(host);
+    if (!q) {
+      q = new AsyncQueue({
+        concurrency: this.maxPerHost,
+        minDelayMs: this.minDelayMs,
+        maxDelayMs: this.minDelayMs,
+      });
+      this.hostQueues.set(host, q);
+    }
+    return q.schedule(task);
+  }
+}
+
+const keepAliveHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 120,
+  maxFreeSockets: 32,
+  timeout: 15000,
+});
+
+const keepAliveHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 120,
+  maxFreeSockets: 32,
+  timeout: 15000,
+});
+
+const keepAliveInsecureHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 120,
+  maxFreeSockets: 32,
+  timeout: 15000,
+  rejectUnauthorized: false,
+});
+
+const dnsAliveCache = new Map<string, boolean>();
+const dnsPendingCache = new Map<string, Promise<boolean>>();
+
+export function clearDnsAliveCache(): void {
+  dnsAliveCache.clear();
+  dnsPendingCache.clear();
+}
+
+async function checkHostDnsAlive(hostname: string, dnsTimeoutMs: number): Promise<boolean> {
+  const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!cleanHost) return false;
+  if (cleanHost === 'localhost' || net.isIP(cleanHost) !== 0) {
+    return true;
+  }
+
+  const cached = dnsAliveCache.get(cleanHost);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const inflight = dnsPendingCache.get(cleanHost);
+  if (inflight) {
+    return inflight;
+  }
+
+  const probe = new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      dnsAliveCache.set(cleanHost, ok);
+      dnsPendingCache.delete(cleanHost);
+      resolve(ok);
+    };
+
+    const timer = setTimeout(() => {
+      finish(false);
+    }, dnsTimeoutMs);
+
+    dns.promises
+      .lookup(cleanHost)
+      .then(() => finish(true))
+      .catch(() => finish(false));
+  });
+
+  dnsPendingCache.set(cleanHost, probe);
+  return probe;
+}
+
+function isAllowedHtmlContentType(contentType: string): boolean {
+  const ct = contentType.toLowerCase().split(';')[0]?.trim() || '';
+  if (!ct) return true;
+  return (
+    ct.includes('text/html') ||
+    ct.includes('application/xhtml+xml') ||
+    ct.includes('text/plain') ||
+    ct.includes('application/json') ||
+    ct.includes('text/xml') ||
+    ct.includes('application/xml')
+  );
+}
+
+export interface FastFetchHtmlOptions {
+  dnsTimeoutMs?: number;
+  headerTimeoutMs?: number;
+  bodyTimeoutMs?: number;
+  maxBytes?: number;
+  allowInsecureTls?: boolean;
+  maxRedirects?: number;
+  skipNonHtmlContentType?: boolean;
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+}
+
+export interface FastFetchResult extends SmartFetchResult {
+  bytesRead: number;
+  elapsedMs: number;
+  abortedEarly?: boolean;
+  skipReason?: string;
+}
+
+function singleFastHttpRequest(
+  rawUrl: string,
+  opts: {
+    headerTimeoutMs: number;
+    bodyTimeoutMs: number;
+    maxBytes: number;
+    allowInsecureTls: boolean;
+    skipNonHtmlContentType: boolean;
+    signal?: AbortSignal;
+    headers?: Record<string, string>;
+  }
+): Promise<FastFetchResult> {
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    if (opts.signal?.aborted) {
+      resolve({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: 0,
+        abortedEarly: true,
+        error: 'Đã hủy theo yêu cầu',
+      });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      resolve({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: 'URL không hợp lệ',
+      });
+      return;
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const agent = isHttps
+      ? opts.allowInsecureTls
+        ? keepAliveInsecureHttpsAgent
+        : keepAliveHttpsAgent
+      : keepAliveHttpAgent;
+
+    let settled = false;
+    let headerTimer: NodeJS.Timeout | undefined;
+    let bodyTimer: NodeJS.Timeout | undefined;
+    let reqRef: http.ClientRequest | undefined;
+
+    const cleanup = () => {
+      if (headerTimer) clearTimeout(headerTimer);
+      if (bodyTimer) clearTimeout(bodyTimer);
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finish = (result: FastFetchResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      reqRef?.destroy(new Error('ABORTED'));
+      finish({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        abortedEarly: true,
+        error: 'ABORTED',
+      });
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const req = transport.request(
+      parsed,
+      {
+        method: 'GET',
+        agent,
+        headers: {
+          ...DEFAULT_BROWSER_HEADERS,
+          Connection: 'keep-alive',
+          ...opts.headers,
+        },
+        ...(isHttps ? { rejectUnauthorized: !opts.allowInsecureTls } : {}),
+      },
+      (res) => {
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = undefined;
+        }
+
+        const status = res.statusCode ?? 0;
+        const contentType = String(res.headers['content-type'] ?? '');
+        const locRaw = res.headers.location;
+        const locationHeader = Array.isArray(locRaw) ? locRaw[0] : locRaw;
+
+        if (status >= 300 && status < 400 && locationHeader) {
+          res.resume();
+          finish({
+            ok: false,
+            status,
+            finalUrl: rawUrl,
+            contentType,
+            body: '',
+            locationHeader,
+            bytesRead: 0,
+            elapsedMs: Date.now() - startedAt,
+          });
+          return;
+        }
+
+        if (opts.skipNonHtmlContentType && !isAllowedHtmlContentType(contentType)) {
+          res.destroy();
+          req.destroy();
+          finish({
+            ok: false,
+            status,
+            finalUrl: rawUrl,
+            contentType,
+            body: '',
+            bytesRead: 0,
+            elapsedMs: Date.now() - startedAt,
+            abortedEarly: true,
+            skipReason: `NON_HTML:${contentType.split(';')[0]?.trim() || 'unknown'}`,
+            error: `Bỏ qua tệp không phải HTML (${contentType})`,
+          });
+          return;
+        }
+
+        const enc = String(res.headers['content-encoding'] ?? '').toLowerCase().trim();
+        const isCompressed = enc === 'gzip' || enc === 'x-gzip' || enc === 'deflate' || enc === 'br';
+        const rawChunks: Buffer[] = [];
+        const decodedChunks: Buffer[] = [];
+        let bytesRead = 0;
+        let truncated = false;
+
+        let decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
+        if (enc === 'gzip' || enc === 'x-gzip') {
+          decoder = zlib.createGunzip();
+        } else if (enc === 'deflate') {
+          decoder = zlib.createInflate();
+        } else if (enc === 'br') {
+          decoder = zlib.createBrotliDecompress();
+        }
+
+        if (decoder) {
+          decoder.on('data', (chunk: Buffer) => {
+            decodedChunks.push(chunk);
+          });
+          decoder.on('error', () => {
+            // Ignore partial stream decompression error when hitting 220KB limit
+          });
+        }
+
+        bodyTimer = setTimeout(() => {
+          truncated = true;
+          res.destroy();
+          assemble();
+        }, opts.bodyTimeoutMs);
+
+        const assemble = () => {
+          if (settled) return;
+          if (decoder) {
+            try {
+              decoder.end();
+            } catch {
+              // ignore
+            }
+          }
+          const finalBuf =
+            isCompressed && decodedChunks.length > 0
+              ? Buffer.concat(decodedChunks)
+              : isCompressed && !truncated
+                ? decompressBuffer(Buffer.concat(rawChunks), enc)
+                : Buffer.concat(rawChunks);
+
+          const charsetIso = /charset=iso-8859-1|latin1/i.test(contentType);
+          const text = finalBuf.toString(charsetIso ? 'latin1' : 'utf8');
+
+          finish({
+            ok: status >= 200 && status < 400,
+            status,
+            finalUrl: rawUrl,
+            contentType,
+            body: text,
+            bytesRead,
+            elapsedMs: Date.now() - startedAt,
+            abortedEarly: truncated,
+          });
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          if (settled || truncated) return;
+          const remaining = opts.maxBytes - bytesRead;
+          if (remaining <= 0) {
+            truncated = true;
+            res.destroy();
+            assemble();
+            return;
+          }
+          const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+          bytesRead += slice.length;
+          if (decoder) {
+            decoder.write(slice);
+          } else {
+            rawChunks.push(slice);
+          }
+          if (bytesRead >= opts.maxBytes) {
+            truncated = true;
+            res.destroy();
+            assemble();
+          }
+        });
+
+        res.on('end', assemble);
+        res.on('close', assemble);
+        res.on('error', (err) => {
+          if (rawChunks.length > 0 || decodedChunks.length > 0) {
+            assemble();
+            return;
+          }
+          finish({
+            ok: false,
+            status,
+            finalUrl: rawUrl,
+            contentType,
+            body: '',
+            bytesRead,
+            elapsedMs: Date.now() - startedAt,
+            error: err.message,
+          });
+        });
+      }
+    );
+
+    reqRef = req;
+
+    headerTimer = setTimeout(() => {
+      req.destroy(new Error(`Header timeout sau ${opts.headerTimeoutMs}ms`));
+    }, opts.headerTimeoutMs);
+
+    req.on('error', (err) => {
+      finish({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: err.message,
+      });
+    });
+
+    req.end();
+  });
+}
+
+/**
+ * 2-Tier Fast-Fail HTTP HTML downloader:
+ * Tier 1: Cached 1500ms DNS lookup check (saves 7-12s on expired domains).
+ * Tier 2: Keep-Alive socket + split header/body timeouts + 0-byte non-HTML abort + 220KB cap.
+ */
+export async function fastFetchHtml(
+  url: string,
+  options: FastFetchHtmlOptions = {}
+): Promise<FastFetchResult> {
+  const startedAt = Date.now();
+  const dnsTimeoutMs = options.dnsTimeoutMs ?? 1500;
+  const headerTimeoutMs = options.headerTimeoutMs ?? 3000;
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? 3500;
+  const maxBytes = options.maxBytes ?? 220 * 1024;
+  const allowInsecureTls = options.allowInsecureTls !== false;
+  const maxRedirects = options.maxRedirects ?? 4;
+  const skipNonHtmlContentType = options.skipNonHtmlContentType !== false;
+
+  let currentUrl = url;
+  let redirects = 0;
+
+  while (redirects <= maxRedirects) {
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        abortedEarly: true,
+        error: 'ABORTED',
+      };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: 'URL không hợp lệ',
+      };
+    }
+
+    const dnsOk = await checkHostDnsAlive(parsed.hostname, dnsTimeoutMs);
+    if (!dnsOk) {
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        abortedEarly: true,
+        skipReason: 'DNS_DEAD',
+        error: `Tên miền không phân giải được DNS trong ${dnsTimeoutMs}ms`,
+      };
+    }
+
+    const res = await singleFastHttpRequest(currentUrl, {
+      headerTimeoutMs,
+      bodyTimeoutMs,
+      maxBytes,
+      allowInsecureTls,
+      skipNonHtmlContentType,
+      signal: options.signal,
+      headers: options.headers,
+    });
+
+    if (res.status >= 300 && res.status < 400 && res.locationHeader) {
+      try {
+        currentUrl = new URL(res.locationHeader, currentUrl).toString();
+        redirects += 1;
+        continue;
+      } catch {
+        return res;
+      }
+    }
+
+    return res;
+  }
+
+  return {
+    ok: false,
+    status: 0,
+    finalUrl: currentUrl,
+    contentType: '',
+    body: '',
+    bytesRead: 0,
+    elapsedMs: Date.now() - startedAt,
+    error: 'Quá số lần chuyển hướng tối đa',
+  };
 }
