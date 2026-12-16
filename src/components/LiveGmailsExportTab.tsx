@@ -2,24 +2,31 @@
 
 import React, { useState } from 'react';
 import { APP_FEATURES, UI_CONFIG } from '@/config/ui-config';
-import type { BusinessGmailData, ScrapeBatchData } from '@/types/tv247';
-import { CopyIcon, DownloadIcon, ExternalLinkIcon, PlayIcon } from '@/components/Icons';
+import type {
+  BusinessGmailData,
+  EmailProviderType,
+  EmailStatusFilterMode,
+  ScrapeBatchData,
+} from '@/types/tv247';
+import { CopyIcon, DownloadIcon, ExternalLinkIcon, PlayIcon, RefreshIcon } from '@/components/Icons';
 
 interface LiveGmailsExportTabProps {
   gmails: BusinessGmailData[];
   batches: ScrapeBatchData[];
+  emailTypeFilter: 'ALL' | EmailProviderType;
   regionFilter: string;
   categoryFilter: string;
-  statusMode: 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD';
+  statusMode: EmailStatusFilterMode;
   originFilter: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT';
   searchQuery: string;
   regionOptions: string[];
   categoryOptions: string[];
   exportCsvHref: string;
   exportXlsxHref: string;
+  onChangeEmailType: (v: 'ALL' | EmailProviderType) => void;
   onChangeRegion: (v: string) => void;
   onChangeCategory: (v: string) => void;
-  onChangeStatusMode: (v: 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD') => void;
+  onChangeStatusMode: (v: EmailStatusFilterMode) => void;
   onChangeOrigin: (v: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT') => void;
   onChangeSearch: (v: string) => void;
   onRefreshDashboard: () => Promise<void>;
@@ -29,6 +36,7 @@ interface LiveGmailsExportTabProps {
 export function LiveGmailsExportTab({
   gmails,
   batches,
+  emailTypeFilter,
   regionFilter,
   categoryFilter,
   statusMode,
@@ -38,6 +46,7 @@ export function LiveGmailsExportTab({
   categoryOptions,
   exportCsvHref,
   exportXlsxHref,
+  onChangeEmailType,
   onChangeRegion,
   onChangeCategory,
   onChangeStatusMode,
@@ -47,6 +56,7 @@ export function LiveGmailsExportTab({
   onNotify,
 }: LiveGmailsExportTabProps) {
   const [verifying, setVerifying] = useState(false);
+  const [backfilling, setBackfilling] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [rollbackPreview, setRollbackPreview] = useState<{
     batchId: string;
@@ -70,6 +80,28 @@ export function LiveGmailsExportTab({
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
 
+  const handleBackfillWorkEmails = async () => {
+    setBackfilling(true);
+    try {
+      const res = await fetch('/api/scraper/backfill-work-emails', { method: 'POST' });
+      const data = (await res.json()) as {
+        createdCount?: number;
+        totalsByType?: { total: number; CORPORATE: number; GMAIL: number };
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      await onRefreshDashboard();
+      onNotify(
+        'success',
+        `${UI_CONFIG.messages.backfillDone} (+${data.createdCount ?? 0} mới | Tổng ${data.totalsByType?.total ?? 0})`
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setBackfilling(false);
+    }
+  };
+
   const handleVerifyLoop = async (reverifyAll: boolean) => {
     setVerifying(true);
     try {
@@ -80,6 +112,7 @@ export function LiveGmailsExportTab({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            emailType: emailTypeFilter,
             reverifyAll: reverifyAll && rounds === 1,
             limit: APP_FEATURES.verifyBatchSize,
           }),
@@ -140,12 +173,24 @@ export function LiveGmailsExportTab({
   return (
     <div className="space-y-4">
       <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <h2 className="text-base font-semibold text-[#0F172A]">
             {UI_CONFIG.gmails.title} ({gmails.length})
           </h2>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={backfilling || verifying}
+              onClick={() => void handleBackfillWorkEmails()}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-4 w-4 ${backfilling ? 'animate-spin' : ''}`} />
+              <span>
+                {backfilling ? UI_CONFIG.gmails.backfillingBtn : UI_CONFIG.gmails.backfillBtn}
+              </span>
+            </button>
+
             <button
               type="button"
               disabled={verifying}
@@ -195,23 +240,23 @@ export function LiveGmailsExportTab({
           </div>
         </div>
 
-        {/* Filters */}
-        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onChangeSearch(e.target.value)}
-            placeholder={UI_CONFIG.gmails.searchPlaceholder}
-            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-base text-[#0F172A] sm:text-sm"
-          />
+        {/* Filters (Email Type first) */}
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-6">
+          <select
+            value={emailTypeFilter}
+            onChange={(e) => onChangeEmailType(e.target.value as 'ALL' | EmailProviderType)}
+            className="min-h-[44px] rounded-lg border border-[#1D4ED8] bg-blue-50/40 px-3 py-2 text-base font-semibold text-[#0F172A] sm:text-sm"
+          >
+            {UI_CONFIG.gmails.emailTypeOptions.map((opt) => (
+              <option key={opt.code} value={opt.code}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
 
           <select
             value={statusMode}
-            onChange={(e) =>
-              onChangeStatusMode(
-                e.target.value as 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD'
-              )
-            }
+            onChange={(e) => onChangeStatusMode(e.target.value as EmailStatusFilterMode)}
             className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
           >
             {UI_CONFIG.gmails.statusOptions.map((opt) => (
@@ -220,6 +265,14 @@ export function LiveGmailsExportTab({
               </option>
             ))}
           </select>
+
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => onChangeSearch(e.target.value)}
+            placeholder={UI_CONFIG.gmails.searchPlaceholder}
+            className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+          />
 
           <select
             value={originFilter}
@@ -268,14 +321,14 @@ export function LiveGmailsExportTab({
           </select>
         </div>
 
-        {/* Gmail Table */}
+        {/* Unified Email Table */}
         <div className="touch-scroll-x mt-4 overflow-x-auto">
           {gmails.length === 0 ? (
             <p className="rounded-lg border border-dashed border-[#E2E8F0] p-6 text-center text-sm text-slate-500">
               {UI_CONFIG.gmails.empty}
             </p>
           ) : (
-            <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[860px] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
                   <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.gmail}</th>
@@ -290,15 +343,31 @@ export function LiveGmailsExportTab({
                   const verifyClass =
                     g.verifyStatus === 'LIVE'
                       ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                      : g.verifyStatus === 'DEAD'
-                        ? 'border-rose-200 bg-rose-50 text-rose-800'
-                        : 'border-slate-200 bg-slate-100 text-slate-700';
+                      : g.verifyStatus === 'CATCH_ALL'
+                        ? 'border-amber-200 bg-amber-50 text-amber-900'
+                        : g.verifyStatus === 'SYNTAX_MX_OK'
+                          ? 'border-blue-200 bg-blue-50 text-[#1D4ED8]'
+                          : g.verifyStatus === 'DEAD'
+                            ? 'border-rose-200 bg-rose-50 text-rose-800'
+                            : 'border-slate-200 bg-slate-100 text-slate-700';
+
+                  const typeBadgeClass =
+                    g.emailType === 'CORPORATE'
+                      ? 'border-blue-200 bg-[#1D4ED8] text-white'
+                      : g.emailType === 'GMAIL'
+                        ? 'border-emerald-200 bg-emerald-700 text-white'
+                        : 'border-slate-300 bg-slate-600 text-white';
 
                   return (
                     <tr key={g.id} className="align-top hover:bg-slate-50">
                       <td className="px-3 py-3">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-[#1D4ED8]">{g.email}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${typeBadgeClass}`}
+                          >
+                            {UI_CONFIG.statusLabels.emailType[g.emailType] || g.emailType}
+                          </span>
+                          <span className="font-semibold text-[#0F172A]">{g.email}</span>
                           <button
                             type="button"
                             onClick={() => void handleCopyOne(g.id, g.email)}
@@ -307,18 +376,26 @@ export function LiveGmailsExportTab({
                             {copiedId === g.id ? UI_CONFIG.gmails.copiedBtn : 'Copy'}
                           </button>
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">
+                        <div className="mt-1 text-[11px] text-slate-500">
+                          {g.emailDomain} |{' '}
                           {UI_CONFIG.statusLabels.foundOrigin[g.foundOrigin] || g.foundOrigin}
                         </div>
                       </td>
                       <td className="px-3 py-3">
-                        <span
-                          className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-semibold ${verifyClass}`}
-                        >
-                          {UI_CONFIG.statusLabels.verifyStatus[g.verifyStatus] || g.verifyStatus}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-semibold ${verifyClass}`}
+                          >
+                            {UI_CONFIG.statusLabels.verifyStatus[g.verifyStatus] || g.verifyStatus}
+                          </span>
+                          {g.isCatchAll && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                              Catch-All
+                            </span>
+                          )}
+                        </div>
                         {g.verifyNote && (
-                          <div className="mt-1 max-w-[210px] text-[11px] text-slate-500">
+                          <div className="mt-1 max-w-[220px] text-[11px] text-slate-500">
                             {g.verifyNote}
                           </div>
                         )}
@@ -365,7 +442,7 @@ export function LiveGmailsExportTab({
           <div className="mt-3 flex flex-col gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between">
             <div className="text-amber-950">
               Sẽ xóa <strong>{rollbackPreview.sitesToDelete}</strong> doanh nghiệp và{' '}
-              <strong>{rollbackPreview.gmailsToDelete}</strong> Gmail của đợt{' '}
+              <strong>{rollbackPreview.gmailsToDelete}</strong> Email của đợt{' '}
               <strong>
                 {rollbackPreview.regionLabel} x {rollbackPreview.categoryLabel}
               </strong>

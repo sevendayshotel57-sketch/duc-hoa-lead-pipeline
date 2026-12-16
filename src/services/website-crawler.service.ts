@@ -10,7 +10,12 @@ import {
   fetchHtmlViaTempChrome,
   highlightGmailsOnTempChrome,
 } from '@/lib/chrome-temp-9222';
-import { extractCleanDomain, extractEmailsFromHtml } from '@/lib/email-extractor';
+import {
+  extractCleanDomain,
+  extractEmailsFromHtml,
+  isDomainMatchOrSubdomain,
+  type EmailType,
+} from '@/lib/email-extractor';
 import { APP_FEATURES } from '@/config/ui-config';
 
 export interface WebsiteBatchResult {
@@ -96,12 +101,17 @@ export function pickPrioritySubpages(
     .map(([u]) => u);
 }
 
-async function isRepeatedCrossDomainAgencyGmail(
-  canonicalGmail: string,
+async function isRepeatedCrossDomainAgencyEmail(
+  canonicalKey: string,
+  emailType: EmailType,
+  emailDomain: string,
   currentCleanDomain: string | null
 ): Promise<boolean> {
+  if (emailType !== 'GMAIL' && isDomainMatchOrSubdomain(emailDomain, currentCleanDomain)) {
+    return false;
+  }
   const existingMatches = await prisma.businessGmail.findMany({
-    where: { canonicalGmail },
+    where: { canonicalGmail: canonicalKey },
     include: { business: { select: { cleanDomain: true } } },
   });
   const domains = new Set<string>();
@@ -109,7 +119,16 @@ async function isRepeatedCrossDomainAgencyGmail(
     if (row.business.cleanDomain) domains.add(row.business.cleanDomain);
   }
   if (currentCleanDomain) domains.add(currentCleanDomain);
-  return domains.size >= 3;
+  const threshold = emailType === 'GMAIL' ? 3 : 4;
+  return domains.size >= threshold;
+}
+
+export interface CrawledEmailEntry {
+  canonicalKey: string;
+  email: string;
+  emailType: EmailType;
+  emailDomain: string;
+  foundOnUrl: string;
 }
 
 export async function crawlSingleWebsiteUrlForTest(
@@ -121,6 +140,7 @@ export async function crawlSingleWebsiteUrlForTest(
   subpagesScanned: number;
   gmails: Array<{ canonicalGmail: string; email: string; foundOnUrl: string }>;
   workEmails: string[];
+  allEmails: CrawledEmailEntry[];
   errorNote?: string;
 }> {
   const cleanDomain = extractCleanDomain(websiteUrl) || '';
@@ -152,16 +172,21 @@ export async function crawlSingleWebsiteUrlForTest(
       subpagesScanned: 0,
       gmails: [],
       workEmails: [],
+      allEmails: [],
       errorNote: homeRes.error || `HTTP ${homeRes.status}`,
     };
   }
 
   const gmailByCanonical = new Map<string, { canonicalGmail: string; email: string; foundOnUrl: string }>();
+  const allEmailsByKey = new Map<string, CrawledEmailEntry>();
   const workSet = new Set<string>();
 
   const homeExtracted = extractEmailsFromHtml(homeRes.body, homeRes.finalUrl);
   for (const g of homeExtracted.gmails) {
     gmailByCanonical.set(g.canonicalGmail, { ...g, foundOnUrl: homeRes.finalUrl });
+  }
+  for (const item of homeExtracted.allEmails) {
+    allEmailsByKey.set(item.canonicalKey, { ...item, foundOnUrl: homeRes.finalUrl });
   }
   for (const w of homeExtracted.workEmails) workSet.add(w);
 
@@ -191,9 +216,15 @@ export async function crawlSingleWebsiteUrlForTest(
       if (!res.ok || !res.body) continue;
       subpagesScanned += 1;
       const ext = extractEmailsFromHtml(res.body, res.finalUrl || subUrl);
+      const exactUrl = res.finalUrl || subUrl;
       for (const g of ext.gmails) {
         if (!gmailByCanonical.has(g.canonicalGmail)) {
-          gmailByCanonical.set(g.canonicalGmail, { ...g, foundOnUrl: res.finalUrl || subUrl });
+          gmailByCanonical.set(g.canonicalGmail, { ...g, foundOnUrl: exactUrl });
+        }
+      }
+      for (const item of ext.allEmails) {
+        if (!allEmailsByKey.has(item.canonicalKey)) {
+          allEmailsByKey.set(item.canonicalKey, { ...item, foundOnUrl: exactUrl });
         }
       }
       for (const w of ext.workEmails) workSet.add(w);
@@ -212,6 +243,7 @@ export async function crawlSingleWebsiteUrlForTest(
     subpagesScanned,
     gmails: Array.from(gmailByCanonical.values()),
     workEmails: Array.from(workSet),
+    allEmails: Array.from(allEmailsByKey.values()),
   };
 }
 
@@ -292,34 +324,38 @@ export async function crawlPendingWebsitesBatch(params: {
         return;
       }
 
-      const validGmails: typeof result.gmails = [];
-      for (const gm of result.gmails) {
-        const isAgency = await isRepeatedCrossDomainAgencyGmail(
-          gm.canonicalGmail,
+      const validAllEmails: CrawledEmailEntry[] = [];
+      for (const em of result.allEmails) {
+        const isAgency = await isRepeatedCrossDomainAgencyEmail(
+          em.canonicalKey,
+          em.emailType,
+          em.emailDomain,
           site.cleanDomain
         );
         if (isAgency) {
           logs.push(
             formatTimeLog(
-              `[LỌC AGENCY] Bỏ qua ${gm.email} (xuất hiện trùng >=3 domain khác nhau)`
+              `[LỌC AGENCY] Bỏ qua ${em.email} (xuất hiện trùng trên nhiều website khác nhau)`
             )
           );
           continue;
         }
-        validGmails.push(gm);
+        validAllEmails.push(em);
       }
 
-      let siteNewGmails = 0;
-      for (const gm of validGmails) {
+      for (const em of validAllEmails) {
         const exists = await prisma.businessGmail.findUnique({
-          where: { canonicalGmail: gm.canonicalGmail },
+          where: { canonicalGmail: em.canonicalKey },
           select: { id: true },
         });
         if (!exists) {
           await prisma.businessGmail.create({
             data: {
-              canonicalGmail: gm.canonicalGmail,
-              email: gm.email,
+              canonicalGmail: em.canonicalKey,
+              email: em.email,
+              emailType: em.emailType,
+              emailDomain: em.emailDomain,
+              isCatchAll: false,
               businessId: site.id,
               batchId: site.batchId,
               companyName: site.companyName,
@@ -328,16 +364,17 @@ export async function crawlPendingWebsitesBatch(params: {
               phone: site.phone,
               address: site.address,
               websiteUrl: site.websiteUrl,
-              foundOnUrl: gm.foundOnUrl,
+              foundOnUrl: em.foundOnUrl,
               foundOrigin: 'COMPANY_WEBSITE',
               verifyStatus: 'UNVERIFIED',
             },
           });
-          siteNewGmails += 1;
           newGmailsSaved += 1;
         }
       }
 
+      const validGmails = validAllEmails.filter((e) => e.emailType === 'GMAIL');
+      const validCorpOrOther = validAllEmails.filter((e) => e.emailType !== 'GMAIL');
       const workNote =
         result.workEmails.length > 0 ? result.workEmails.slice(0, 8).join(', ') : null;
 
@@ -347,15 +384,15 @@ export async function crawlPendingWebsitesBatch(params: {
         hasGmailCount += 1;
         logs.push(
           formatTimeLog(
-            `[+GMAIL] ${site.companyName} (${site.cleanDomain}, ${result.subpagesScanned} trang con): bắt ${validGmails.map((g) => g.email).join(', ')}`
+            `[+EMAIL] ${site.companyName} (${site.cleanDomain}, ${result.subpagesScanned} trang con): bắt ${validAllEmails.map((g) => g.email).join(', ')}`
           )
         );
-      } else if (result.workEmails.length > 0) {
+      } else if (validCorpOrOther.length > 0 || result.workEmails.length > 0) {
         finalStatus = 'DONE_WORK_EMAIL_ONLY';
         workEmailOnlyCount += 1;
         logs.push(
           formatTimeLog(
-            `[EMAIL TÊN MIỀN] ${site.companyName} (${site.cleanDomain}): chỉ có ${workNote}`
+            `[+EMAIL CÔNG TY] ${site.companyName} (${site.cleanDomain}): ${workNote || validCorpOrOther.map((e) => e.email).join(', ')}`
           )
         );
       } else {

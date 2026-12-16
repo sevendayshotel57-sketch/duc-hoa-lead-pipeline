@@ -9,11 +9,18 @@ export async function GET(request: NextRequest) {
   try {
     const sp = request.nextUrl.searchParams;
     const format = sp.get('format') === 'xlsx' ? 'xlsx' : 'csv';
+    const emailType = (sp.get('emailType') || 'ALL') as
+      | 'ALL'
+      | 'CORPORATE'
+      | 'GMAIL'
+      | 'OTHER_PROVIDER';
     const regionName = sp.get('regionName') || 'ALL';
     const categoryName = sp.get('categoryName') || 'ALL';
-    const statusMode = (sp.get('statusMode') || 'ALL_VALID') as
-      | 'LIVE'
+    const statusMode = (sp.get('statusMode') || 'ALL_USABLE') as
+      | 'ALL_USABLE'
       | 'ALL_VALID'
+      | 'LIVE'
+      | 'CATCH_ALL_OR_MX'
       | 'UNVERIFIED'
       | 'DEAD';
     const origin = (sp.get('origin') || 'ALL') as
@@ -23,7 +30,7 @@ export async function GET(request: NextRequest) {
     const q = sp.get('q') || '';
 
     const out = await generateGmailsExportBuffer(
-      { regionName, categoryName, statusMode, origin, q },
+      { emailType, regionName, categoryName, statusMode, origin, q },
       format
     );
 

@@ -189,8 +189,8 @@ export function CompaniesWebsiteTab({
                           site.webCrawlStatus}
                       </span>
                       <div className="mt-1 text-[11px] text-slate-600">
-                        {site.httpStatus !== null ? `HTTP ${site.httpStatus}` : '-'}{' '}
-                        | {UI_CONFIG.companies.subpagesLabel} {site.subpagesScanned}
+                        {site.httpStatus !== null ? `HTTP ${site.httpStatus}` : '-'} |{' '}
+                        {UI_CONFIG.companies.subpagesLabel} {site.subpagesScanned}
                       </div>
                       {site.errorNote && (
                         <div className="mt-0.5 max-w-[200px] text-[11px] text-rose-700">
@@ -200,15 +200,34 @@ export function CompaniesWebsiteTab({
                     </td>
                     <td className="px-3 py-3">
                       {site.gmails.length > 0 && (
-                        <div className="space-y-0.5">
+                        <div className="space-y-1">
                           {site.gmails.map((g) => (
-                            <div key={g.id} className="font-semibold text-emerald-700">
-                              {g.email}
+                            <div key={g.id} className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  g.emailType === 'CORPORATE'
+                                    ? 'bg-blue-50 text-[#1D4ED8]'
+                                    : g.emailType === 'GMAIL'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {UI_CONFIG.statusLabels.emailType[g.emailType] || g.emailType}
+                              </span>
+                              <span
+                                className={`font-semibold ${
+                                  g.emailType === 'CORPORATE'
+                                    ? 'text-[#1D4ED8]'
+                                    : 'text-emerald-700'
+                                }`}
+                              >
+                                {g.email}
+                              </span>
                             </div>
                           ))}
                         </div>
                       )}
-                      {site.workEmailsNote && (
+                      {site.workEmailsNote && site.gmails.length === 0 && (
                         <div className="mt-1 text-[11px] text-slate-600">
                           <span className="font-medium">{UI_CONFIG.companies.workEmailsLabel}</span>{' '}
                           {site.workEmailsNote}

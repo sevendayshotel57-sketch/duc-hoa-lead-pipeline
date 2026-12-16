@@ -108,10 +108,17 @@ export function FunnelHeader({
               <div className="mt-1 text-2xl font-bold text-[#0F172A]">
                 {funnel.totalGmailsCount.toLocaleString('vi-VN')}
               </div>
-              <div className="mt-1 text-xs text-slate-600">
-                {UI_CONFIG.funnel.step3SubWebsite} {funnel.fromWebsiteGmailsCount} |{' '}
-                {UI_CONFIG.funnel.step3SubDirect} {funnel.fromTv247GmailsCount} |{' '}
-                {UI_CONFIG.funnel.step3SubWorkOnly} {funnel.workEmailOnlyCount}
+              <div className="mt-1 text-xs text-slate-700">
+                <span className="font-semibold text-[#1D4ED8]">
+                  {funnel.corporateEmailsCount.toLocaleString('vi-VN')} {UI_CONFIG.funnel.step3SubCorp}
+                </span>{' '}
+                |{' '}
+                <span className="font-semibold text-emerald-700">
+                  {funnel.gmailOnlyCount.toLocaleString('vi-VN')} {UI_CONFIG.funnel.step3SubGmail}
+                </span>
+                {funnel.otherProviderEmailsCount > 0 && (
+                  <span> | {UI_CONFIG.funnel.step3SubOther} {funnel.otherProviderEmailsCount}</span>
+                )}
               </div>
             </div>
 
@@ -120,11 +127,13 @@ export function FunnelHeader({
                 {UI_CONFIG.funnel.step4Title}
               </div>
               <div className="mt-1 text-2xl font-bold text-emerald-700">
-                {funnel.liveGmailsCount.toLocaleString('vi-VN')}
+                {funnel.usableEmailsCount.toLocaleString('vi-VN')}
               </div>
               <div className="mt-1 text-xs text-slate-600">
-                {UI_CONFIG.funnel.step4SubDeadPrefix} {funnel.deadGmailsCount} | Chưa kiểm:{' '}
-                {funnel.unverifiedGmailsCount}
+                {UI_CONFIG.funnel.step4SubLivePrefix} {funnel.liveGmailsCount} |{' '}
+                {UI_CONFIG.funnel.step4SubMxPrefix}{' '}
+                {funnel.catchAllEmailsCount + funnel.syntaxMxOkCount} |{' '}
+                {UI_CONFIG.funnel.step4SubDeadPrefix} {funnel.deadGmailsCount}
               </div>
             </div>
           </div>

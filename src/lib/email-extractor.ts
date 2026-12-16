@@ -38,6 +38,8 @@ const AGENCY_OR_JUNK_PREFIXES = [
   'noreply',
   'no-reply',
   'donotreply',
+  'postmaster',
+  'mailer-daemon',
   'example',
   'trangvang247',
   'haravan',
@@ -54,6 +56,7 @@ const IGNORED_WORK_EMAIL_DOMAINS = [
   'trangvang247.com',
   'example.com',
   'domain.com',
+  'yourdomain.com',
   'email.com',
   'test.com',
   'sentry.io',
@@ -62,7 +65,55 @@ const IGNORED_WORK_EMAIL_DOMAINS = [
   'cloudflare.com',
   'googletagmanager.com',
   'wixpress.com',
+  'wordpress.org',
 ];
+
+export type EmailType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
+
+const OTHER_PROVIDER_EXACT = new Set([
+  'icloud.com',
+  'me.com',
+  'mac.com',
+  'live.com',
+  'msn.com',
+  'ymail.com',
+  'rocketmail.com',
+  'protonmail.com',
+  'proton.me',
+  'zoho.com',
+  'aol.com',
+  'gmx.com',
+]);
+
+export function detectEmailProviderType(domain: string): EmailType {
+  const d = domain.toLowerCase().trim();
+  if (d === 'gmail.com' || d === 'googlemail.com') {
+    return 'GMAIL';
+  }
+  if (
+    OTHER_PROVIDER_EXACT.has(d) ||
+    /^(?:yahoo|outlook|hotmail)\.[a-z]{2,}(?:\.[a-z]{2,})?$/.test(d)
+  ) {
+    return 'OTHER_PROVIDER';
+  }
+  return 'CORPORATE';
+}
+
+export interface NormalizedEmailRecord {
+  valid: boolean;
+  email: string;
+  canonicalKey: string;
+  emailType: EmailType;
+  emailDomain: string;
+  reason?: string;
+}
+
+export function isDomainMatchOrSubdomain(emailDomain: string, siteDomain?: string | null): boolean {
+  if (!siteDomain) return false;
+  const eDom = emailDomain.toLowerCase().replace(/^www\./, '');
+  const sDom = siteDomain.toLowerCase().replace(/^www\./, '');
+  return eDom === sDom || eDom.endsWith(`.${sDom}`) || sDom.endsWith(`.${eDom}`);
+}
 
 export function stripDecorativeEmoji(input: string): string {
   return input
@@ -250,18 +301,120 @@ function cleanGluedPrefixFromEmail(candidateEmail: string): string {
 }
 
 export function isAgencyOrJunkEmail(email: string): boolean {
-  const lower = email.toLowerCase();
+  const lower = email.toLowerCase().trim();
   const [local, domain] = lower.split('@');
   if (!local || !domain) return true;
-  if (/\.(?:png|jpe?g|gif|webp|svg|css|js|ico)$/i.test(lower)) return true;
-  if (domain === 'trangvang247.com') return true;
-  if (AGENCY_OR_JUNK_PREFIXES.some((p) => local.includes(p))) return true;
+  if (/\.(?:png|jpe?g|gif|webp|svg|css|js|ico|woff2?|ttf|eot)$/i.test(lower)) return true;
+  if (/^\d+x\./i.test(domain) || /@\d+x\./i.test(lower)) return true;
+  if (
+    IGNORED_WORK_EMAIL_DOMAINS.some((ig) => domain === ig || domain.endsWith(`.${ig}`))
+  ) {
+    return true;
+  }
+  if (AGENCY_OR_JUNK_PREFIXES.some((p) => local === p || local.includes(p))) return true;
   return false;
+}
+
+export function classifyAndNormalizeAnyEmail(rawEmail: string): NormalizedEmailRecord {
+  const step1 = rawEmail
+    .trim()
+    .toLowerCase()
+    .replace(/^mailto:/i, '')
+    .split(/[?#]/)[0]
+    .replace(/[.,;:)>]+$/, '')
+    .trim();
+
+  const cleaned = cleanGluedPrefixFromEmail(step1);
+  const atIdx = cleaned.indexOf('@');
+  if (atIdx <= 0) {
+    return {
+      valid: false,
+      email: cleaned,
+      canonicalKey: cleaned,
+      emailType: 'CORPORATE',
+      emailDomain: '',
+      reason: 'Thiếu @ hoặc local-part',
+    };
+  }
+
+  const localPart = cleaned.slice(0, atIdx);
+  const rawDomain = cleaned.slice(atIdx + 1);
+  if (!rawDomain || isAgencyOrJunkEmail(cleaned)) {
+    return {
+      valid: false,
+      email: cleaned,
+      canonicalKey: cleaned,
+      emailType: 'CORPORATE',
+      emailDomain: rawDomain || '',
+      reason: 'Email rác/hệ thống hoặc sai tên miền',
+    };
+  }
+
+  const providerType = detectEmailProviderType(rawDomain);
+  if (providerType === 'GMAIL') {
+    const pol = validateGoogleAccountPolicy(cleaned);
+    return {
+      valid: pol.valid,
+      email: pol.displayEmail,
+      canonicalKey: pol.canonicalGmail,
+      emailType: 'GMAIL',
+      emailDomain: 'gmail.com',
+      reason: pol.reason,
+    };
+  }
+
+  // RFC-5322 validation for CORPORATE and OTHER_PROVIDER
+  if (
+    localPart.length < 1 ||
+    localPart.length > 64 ||
+    localPart.startsWith('.') ||
+    localPart.endsWith('.') ||
+    localPart.includes('..') ||
+    !/^[a-z0-9._+-]+$/.test(localPart)
+  ) {
+    return {
+      valid: false,
+      email: cleaned,
+      canonicalKey: cleaned,
+      emailType: providerType,
+      emailDomain: rawDomain,
+      reason: 'Phần trước @ không hợp lệ theo chuẩn RFC-5322',
+    };
+  }
+
+  if (
+    rawDomain.length > 253 ||
+    !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}$/.test(rawDomain)
+  ) {
+    return {
+      valid: false,
+      email: cleaned,
+      canonicalKey: cleaned,
+      emailType: providerType,
+      emailDomain: rawDomain,
+      reason: 'Tên miền email không hợp lệ',
+    };
+  }
+
+  const canonical = `${localPart}@${rawDomain}`;
+  return {
+    valid: true,
+    email: canonical,
+    canonicalKey: canonical,
+    emailType: providerType,
+    emailDomain: rawDomain,
+  };
 }
 
 export interface ExtractedPageEmails {
   gmails: Array<{ canonicalGmail: string; email: string }>;
   workEmails: string[];
+  allEmails: Array<{
+    canonicalKey: string;
+    email: string;
+    emailType: EmailType;
+    emailDomain: string;
+  }>;
   allRawCount: number;
 }
 
@@ -269,7 +422,7 @@ export function extractEmailsFromHtml(html: string, _pageUrl?: string): Extracte
   const candidates = new Set<string>();
 
   if (!html) {
-    return { gmails: [], workEmails: [], allRawCount: 0 };
+    return { gmails: [], workEmails: [], allEmails: [], allRawCount: 0 };
   }
 
   try {
@@ -336,27 +489,30 @@ export function extractEmailsFromHtml(html: string, _pageUrl?: string): Extracte
 
   const gmailMap = new Map<string, string>();
   const workEmailSet = new Set<string>();
+  const allEmailsMap = new Map<
+    string,
+    { canonicalKey: string; email: string; emailType: EmailType; emailDomain: string }
+  >();
 
   for (const rawCand of candidates) {
-    const unglued = cleanGluedPrefixFromEmail(rawCand)
-      .replace(/[.,;:)>]+$/, '')
-      .trim()
-      .toLowerCase();
+    const norm = classifyAndNormalizeAnyEmail(rawCand);
+    if (!norm.valid) continue;
 
-    if (!unglued.includes('@') || isAgencyOrJunkEmail(unglued)) continue;
+    if (!allEmailsMap.has(norm.canonicalKey)) {
+      allEmailsMap.set(norm.canonicalKey, {
+        canonicalKey: norm.canonicalKey,
+        email: norm.email,
+        emailType: norm.emailType,
+        emailDomain: norm.emailDomain,
+      });
+    }
 
-    const [, domain] = unglued.split('@');
-    if (domain === 'gmail.com' || domain === 'googlemail.com') {
-      const policy = validateGoogleAccountPolicy(unglued);
-      if (policy.valid && !gmailMap.has(policy.canonicalGmail)) {
-        gmailMap.set(policy.canonicalGmail, policy.displayEmail);
+    if (norm.emailType === 'GMAIL') {
+      if (!gmailMap.has(norm.canonicalKey)) {
+        gmailMap.set(norm.canonicalKey, norm.email);
       }
-    } else if (
-      domain &&
-      domain.includes('.') &&
-      !IGNORED_WORK_EMAIL_DOMAINS.some((ig) => domain === ig || domain.endsWith(`.${ig}`))
-    ) {
-      workEmailSet.add(unglued);
+    } else {
+      workEmailSet.add(norm.email);
     }
   }
 
@@ -366,6 +522,7 @@ export function extractEmailsFromHtml(html: string, _pageUrl?: string): Extracte
       email,
     })),
     workEmails: Array.from(workEmailSet),
+    allEmails: Array.from(allEmailsMap.values()),
     allRawCount: candidates.size,
   };
 }

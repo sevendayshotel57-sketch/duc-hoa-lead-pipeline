@@ -5,6 +5,7 @@ import path from 'node:path';
 import { prisma } from '../src/lib/prisma';
 import { fetchHtmlSmart } from '../src/lib/async-queue';
 import {
+  classifyAndNormalizeAnyEmail,
   decodeCloudflareEmail,
   extractEmailsFromHtml,
   normalizeBusinessWebsiteUrl,
@@ -122,6 +123,47 @@ async function main() {
     smtpRcptCheckFn: async () => ({ code: 550, response: '550-5.1.1 does not exist' }),
   });
   assert.equal(r511.verifyStatus, 'DEAD');
+
+  // Multi-domain classifier & verifier tests
+  assert.equal(classifyAndNormalizeAnyEmail('info@baobiankhang.com.vn').emailType, 'CORPORATE');
+  assert.equal(classifyAndNormalizeAnyEmail('sales_hr@yahoo.com.vn').emailType, 'OTHER_PROVIDER');
+  assert.equal(classifyAndNormalizeAnyEmail('logo@2x.png').valid, false);
+
+  const corpCtx = createVerifyContext();
+  const rCorpLive = await verifyGmailLiveStatus('contact@abccorp.vn', corpCtx, {
+    resolveMxFn: async () => [{ exchange: 'mail.abccorp.vn', priority: 10 }],
+    probePort25Fn: async () => ({ open: true }),
+    smtpRcptCheckFn: async (_mx, em) =>
+      em.startsWith('check-probe-')
+        ? { code: 550, response: '550 5.1.1 user unknown' }
+        : { code: 250, response: '250 OK' },
+  });
+  assert.equal(rCorpLive.verifyStatus, 'LIVE');
+  assert.equal(rCorpLive.isCatchAll, false);
+
+  const rCatchAll = await verifyGmailLiveStatus('sales@catchalldomain.vn', corpCtx, {
+    resolveMxFn: async () => [{ exchange: 'mail.catchalldomain.vn', priority: 10 }],
+    probePort25Fn: async () => ({ open: true }),
+    smtpRcptCheckFn: async () => ({ code: 250, response: '250 Accepted' }),
+  });
+  assert.equal(rCatchAll.verifyStatus, 'CATCH_ALL');
+  assert.equal(rCatchAll.isCatchAll, true);
+
+  const rM365 = await verifyGmailLiveStatus('ceo@tapdoanlon.com.vn', corpCtx, {
+    resolveMxFn: async () => [{ exchange: 'tapdoanlon-com-vn.mail.protection.outlook.com', priority: 0 }],
+    probePort25Fn: async () => ({ open: true }),
+    smtpRcptCheckFn: async () => ({
+      code: 550,
+      response: '550 5.7.1 Service unavailable, Client host blocked using Spamhaus',
+    }),
+  });
+  assert.equal(rM365.verifyStatus, 'SYNTAX_MX_OK');
+
+  const rNoDns = await verifyGmailLiveStatus('info@no-mx-domain-xyz123.vn', corpCtx, {
+    resolveMxFn: async () => [],
+    resolve4Fn: async () => [],
+  });
+  assert.equal(rNoDns.verifyStatus, 'DEAD');
 
   const xlsxBuf = buildSimpleXlsxBuffer(['Email', 'Cong ty'], [['abc@gmail.com', 'Nam Phong']]);
   assert.equal(xlsxBuf.subarray(0, 4).toString('binary'), 'PK\x03\x04');

@@ -2,11 +2,12 @@ import dns from 'node:dns';
 import net from 'node:net';
 import { prisma } from '@/lib/prisma';
 import { formatTimeLog, isGlobalStopRequested } from '@/lib/async-queue';
-import { validateGoogleAccountPolicy } from '@/lib/email-extractor';
+import { classifyAndNormalizeAnyEmail, type EmailType } from '@/lib/email-extractor';
 import { APP_FEATURES } from '@/config/ui-config';
 
 export type VerifyStatusCode =
   | 'LIVE'
+  | 'CATCH_ALL'
   | 'DEAD'
   | 'SYNTAX_MX_OK'
   | 'TEMP_DEFERRED'
@@ -15,29 +16,33 @@ export type VerifyStatusCode =
 export interface VerifyGmailOutcome {
   email: string;
   canonicalGmail: string;
+  emailType: EmailType;
+  emailDomain: string;
+  isCatchAll: boolean;
   verifyStatus: VerifyStatusCode;
   verifyNote: string;
 }
 
-export interface VerifyContext {
+export interface MxDomainCacheEntry {
   mxHosts: string[];
-  mxHost: string | null;
-  mxChecked: boolean;
-  smtpPort25Open: boolean | null;
-  smtpProbeReason?: string;
+  hasDnsHost: boolean;
+  errorNote?: string;
+}
+
+export interface VerifyContext {
+  mxCache: Map<string, MxDomainCacheEntry>;
+  catchAllCache: Map<string, boolean>;
+  port25Cache: Map<string, { open: boolean; reason?: string }>;
 }
 
 export interface VerifierDeps {
   resolveMxFn?: (domain: string) => Promise<Array<{ exchange: string; priority: number }>>;
+  resolve4Fn?: (domain: string) => Promise<string[]>;
   probePort25Fn?: (mxHost: string) => Promise<{ open: boolean; reason?: string }>;
   smtpRcptCheckFn?: (mxHost: string, email: string) => Promise<{ code: number; response: string }>;
   sleepFn?: (ms: number) => Promise<void>;
 }
 
-/**
- * RFC-5321 stateful multi-line SMTP response reader.
- * Waits until the terminal line matching `^\d{3} ` (space after 3-digit code).
- */
 export class SmtpLineReader {
   private buffer = '';
   private linesBuffer: string[] = [];
@@ -83,7 +88,7 @@ export class SmtpLineReader {
     }
   }
 
-  readResponse(timeoutMs = 8000): Promise<{ code: number; response: string }> {
+  readResponse(timeoutMs = 7500): Promise<{ code: number; response: string }> {
     for (let i = 0; i < this.linesBuffer.length; i += 1) {
       if (/^\d{3}\s/.test(this.linesBuffer[i])) {
         const block = this.linesBuffer.slice(0, i + 1).join('\n');
@@ -107,31 +112,72 @@ export class SmtpLineReader {
 
 export function createVerifyContext(): VerifyContext {
   return {
-    mxHosts: [],
-    mxHost: null,
-    mxChecked: false,
-    smtpPort25Open: null,
+    mxCache: new Map<string, MxDomainCacheEntry>(),
+    catchAllCache: new Map<string, boolean>(),
+    port25Cache: new Map<string, { open: boolean; reason?: string }>(),
   };
 }
 
-export async function resolveGoogleMxHosts(
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timeout ${ms}ms`)), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+export async function resolveDomainMxHosts(
+  domain: string,
   ctx: VerifyContext,
   deps?: VerifierDeps
-): Promise<string[]> {
-  if (ctx.mxChecked) return ctx.mxHosts;
-  ctx.mxChecked = true;
+): Promise<MxDomainCacheEntry> {
+  const key = domain.toLowerCase().trim();
+  const cached = ctx.mxCache.get(key);
+  if (cached) return cached;
+
   try {
     const resolver = deps?.resolveMxFn ?? ((d: string) => dns.promises.resolveMx(d));
-    const records = await resolver('gmail.com');
-    const sorted = [...records].sort((a, b) => a.priority - b.priority).map((r) => r.exchange);
-    ctx.mxHosts = sorted.length > 0 ? sorted : ['gmail-smtp-in.l.google.com'];
-    ctx.mxHost = ctx.mxHosts[0];
-    return ctx.mxHosts;
+    const records = await withTimeout(resolver(key), 5000, 'DNS MX');
+    const sorted = [...records]
+      .filter((r) => Boolean(r.exchange))
+      .sort((a, b) => a.priority - b.priority)
+      .map((r) => r.exchange.replace(/\.$/, '').toLowerCase());
+
+    if (sorted.length > 0) {
+      const entry: MxDomainCacheEntry = { mxHosts: sorted, hasDnsHost: true };
+      ctx.mxCache.set(key, entry);
+      return entry;
+    }
   } catch {
-    ctx.mxHosts = [];
-    ctx.mxHost = null;
-    return [];
+    // Fall through to DNS A fallback check
   }
+
+  try {
+    const resolve4 = deps?.resolve4Fn ?? ((d: string) => dns.promises.resolve4(d));
+    const ips = await withTimeout(resolve4(key), 4000, 'DNS A');
+    if (ips.length > 0) {
+      const entry: MxDomainCacheEntry = { mxHosts: [key], hasDnsHost: true };
+      ctx.mxCache.set(key, entry);
+      return entry;
+    }
+  } catch {
+    // Neither MX nor A exists
+  }
+
+  const deadEntry: MxDomainCacheEntry = {
+    mxHosts: [],
+    hasDnsHost: false,
+    errorNote: 'Tên miền công ty không tồn tại hoặc chưa cấu hình máy chủ mail MX',
+  };
+  ctx.mxCache.set(key, deadEntry);
+  return deadEntry;
 }
 
 export async function probeSmtpPort25(
@@ -147,7 +193,7 @@ export async function probeSmtpPort25(
       socket.destroy();
       resolve({ open, reason });
     };
-    socket.setTimeout(timeoutMs, () => done(false, 'Cổng 25 không phản hồi (ISP chặn hoặc timeout)'));
+    socket.setTimeout(timeoutMs, () => done(false, 'Cổng 25 bị chặn hoặc không phản hồi'));
     socket.on('connect', () => done(true));
     socket.on('error', (err) => done(false, err.message));
   });
@@ -156,7 +202,7 @@ export async function probeSmtpPort25(
 export async function smtpRcptToCheck(
   mxHost: string,
   email: string,
-  timeoutMs = 8000
+  timeoutMs = 7500
 ): Promise<{ code: number; response: string }> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: mxHost, port: 25 });
@@ -191,13 +237,13 @@ export async function smtpRcptToCheck(
           finish(undefined, banner);
           return;
         }
-        socket.write('EHLO check.tv247pipeline.local\r\n');
+        socket.write('EHLO verify.hotel7days.com\r\n');
         const ehlo = await reader.readResponse(timeoutMs);
         if (ehlo.code !== 250) {
           finish(undefined, ehlo);
           return;
         }
-        socket.write('MAIL FROM:<verify@tv247pipeline.local>\r\n');
+        socket.write('MAIL FROM:<verify@hotel7days.com>\r\n');
         const mailFrom = await reader.readResponse(timeoutMs);
         if (mailFrom.code !== 250) {
           finish(undefined, mailFrom);
@@ -207,60 +253,23 @@ export async function smtpRcptToCheck(
         const rcpt = await reader.readResponse(timeoutMs);
         finish(undefined, rcpt);
       } catch (err) {
-        finish(err instanceof Error ? err : new Error('Lỗi SMTP'));
+        finish(err instanceof Error ? err : new Error('Lỗi phiên SMTP'));
       }
     });
   });
 }
 
-function classifySmtpResponse(
-  email: string,
-  canonicalGmail: string,
-  code: number,
-  response: string
-): VerifyGmailOutcome | null {
-  if (code === 250 || code === 251) {
-    return {
-      email,
-      canonicalGmail,
-      verifyStatus: 'LIVE',
-      verifyNote: 'Hộp thư SỐNG 100% (Google MX xác nhận 250 2.1.5 OK)',
-    };
-  }
+function isGatewayOrIpBlockedResponse(mxHost: string, response: string): boolean {
+  const combined = `${mxHost} ${response}`;
+  return /5\.7\.1|spamhaus|blocked|client host|access denied|policy|blacklist|rbl|not allowed|relay|protection\.outlook\.com|mimecast|proofpoint|barracuda/i.test(
+    combined
+  );
+}
 
-  if (code === 452 || code === 552) {
-    if (/4\.2\.2|5\.2\.2|over quota|mailbox full/i.test(response)) {
-      return {
-        email,
-        canonicalGmail,
-        verifyStatus: 'TEMP_DEFERRED',
-        verifyNote: `Hộp thư đầy dung lượng (${code} Over Quota)`,
-      };
-    }
-  }
-
-  if (code >= 550 && code <= 554) {
-    if (/5\.7\.1|blocked|spamhaus|policy|access denied|not allowed from your ip/i.test(response)) {
-      return {
-        email,
-        canonicalGmail,
-        verifyStatus: 'SYNTAX_MX_OK',
-        verifyNote: `Chuẩn Google & MX sống (IP mạng bị Google hạn chế cổng 25: ${code})`,
-      };
-    }
-    return {
-      email,
-      canonicalGmail,
-      verifyStatus: 'DEAD',
-      verifyNote: /5\.1\.1|5\.1\.2|5\.1\.3|does not exist|no such user|user unknown/i.test(
-        response
-      )
-        ? `Hộp thư CHẾT / Không tồn tại (Google MX trả ${code} 5.1.1)`
-        : `Hộp thư bị từ chối (${code})`,
-    };
-  }
-
-  return null;
+function isExplicitUserUnknownResponse(response: string): boolean {
+  return /5\.1\.1|5\.1\.2|5\.1\.3|does not exist|no such user|user unknown|recipient rejected|invalid mailbox|unknown user|no mailbox/i.test(
+    response
+  );
 }
 
 export async function verifyGmailLiveStatus(
@@ -268,94 +277,223 @@ export async function verifyGmailLiveStatus(
   ctx: VerifyContext = createVerifyContext(),
   deps?: VerifierDeps
 ): Promise<VerifyGmailOutcome> {
-  const policy = validateGoogleAccountPolicy(rawEmail);
-  if (!policy.valid) {
+  const norm = classifyAndNormalizeAnyEmail(rawEmail);
+  if (!norm.valid) {
     return {
-      email: policy.displayEmail,
-      canonicalGmail: policy.canonicalGmail,
+      email: norm.email,
+      canonicalGmail: norm.canonicalKey,
+      emailType: norm.emailType,
+      emailDomain: norm.emailDomain,
+      isCatchAll: false,
       verifyStatus: 'DEAD',
-      verifyNote: policy.reason || 'Không đạt chuẩn tài khoản Google',
+      verifyNote: norm.reason || 'Địa chỉ email không hợp lệ theo chuẩn RFC',
     };
   }
 
-  const email = policy.displayEmail;
-  const canonicalGmail = policy.canonicalGmail;
+  const email = norm.email;
+  const canonicalGmail = norm.canonicalKey;
+  const emailType = norm.emailType;
+  const emailDomain = norm.emailDomain;
 
-  const mxHosts = await resolveGoogleMxHosts(ctx, deps);
-  if (mxHosts.length === 0 || !ctx.mxHost) {
+  const mxInfo = await resolveDomainMxHosts(emailDomain, ctx, deps);
+  if (!mxInfo.hasDnsHost || mxInfo.mxHosts.length === 0) {
     return {
       email,
       canonicalGmail,
-      verifyStatus: 'SYNTAX_MX_OK',
-      verifyNote: 'Đạt chuẩn Google (DNS MX tạm không truy vấn được)',
+      emailType,
+      emailDomain,
+      isCatchAll: false,
+      verifyStatus: 'DEAD',
+      verifyNote:
+        mxInfo.errorNote ||
+        'Tên miền công ty không tồn tại hoặc chưa cấu hình máy chủ mail MX',
     };
   }
 
-  if (ctx.smtpPort25Open === null) {
+  const primaryMx = mxInfo.mxHosts[0];
+  let portProbe = ctx.port25Cache.get(primaryMx);
+  if (!portProbe) {
     const probeFn = deps?.probePort25Fn ?? probeSmtpPort25;
-    const probe = await probeFn(ctx.mxHost);
-    ctx.smtpPort25Open = probe.open;
-    ctx.smtpProbeReason = probe.reason;
+    portProbe = await probeFn(primaryMx);
+    ctx.port25Cache.set(primaryMx, portProbe);
   }
 
-  if (!ctx.smtpPort25Open) {
+  if (!portProbe.open) {
     return {
       email,
       canonicalGmail,
+      emailType,
+      emailDomain,
+      isCatchAll: false,
       verifyStatus: 'SYNTAX_MX_OK',
-      verifyNote: `Chuẩn Google & MX sống (Cổng 25 bị chặn: ${ctx.smtpProbeReason || 'ISP block'})`,
+      verifyNote: `Tên miền có máy chủ MX (${primaryMx}) hoạt động (Cổng 25 bị ISP/tường lửa chặn)`,
     };
   }
 
   const sleepFn = deps?.sleepFn ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const checkFn = deps?.smtpRcptCheckFn ?? smtpRcptToCheck;
 
-  try {
-    let rcpt = await checkFn(ctx.mxHost, email);
-    const direct = classifySmtpResponse(email, canonicalGmail, rcpt.code, rcpt.response);
-    if (direct) return direct;
+  const evaluateOutcome = async (
+    usedMxHost: string,
+    code: number,
+    response: string
+  ): Promise<VerifyGmailOutcome | null> => {
+    if (code === 250 || code === 251) {
+      let isCatchAll = false;
+      if (emailType === 'CORPORATE') {
+        if (ctx.catchAllCache.has(emailDomain)) {
+          isCatchAll = ctx.catchAllCache.get(emailDomain)!;
+        } else {
+          try {
+            const probeRes = await checkFn(usedMxHost, `check-probe-9x8k2v@${emailDomain}`);
+            isCatchAll = probeRes.code === 250 || probeRes.code === 251;
+          } catch {
+            isCatchAll = false;
+          }
+          ctx.catchAllCache.set(emailDomain, isCatchAll);
+        }
+      }
 
-    if (rcpt.code === 421 || (rcpt.code >= 450 && rcpt.code <= 452)) {
-      await sleepFn(2000);
-      const retryHost =
-        ctx.mxHost === 'alt1.gmail-smtp-in.l.google.com'
-          ? 'alt2.gmail-smtp-in.l.google.com'
-          : 'alt1.gmail-smtp-in.l.google.com';
-      rcpt = await checkFn(retryHost, email);
-      const retryRes = classifySmtpResponse(email, canonicalGmail, rcpt.code, rcpt.response);
-      if (retryRes) return retryRes;
+      if (isCatchAll) {
+        return {
+          email,
+          canonicalGmail,
+          emailType,
+          emailDomain,
+          isCatchAll: true,
+          verifyStatus: 'CATCH_ALL',
+          verifyNote:
+            'Máy chủ mail doanh nghiệp hoạt động (Chế độ Catch-All nhận mọi thư gửi tới tên miền)',
+        };
+      }
 
       return {
         email,
         canonicalGmail,
+        emailType,
+        emailDomain,
+        isCatchAll: false,
+        verifyStatus: 'LIVE',
+        verifyNote:
+          emailType === 'CORPORATE'
+            ? 'Hộp thư doanh nghiệp SỐNG 100% (Máy chủ MX xác nhận 250 OK)'
+            : 'Hộp thư SỐNG 100% (Máy chủ MX xác nhận 250 OK)',
+      };
+    }
+
+    if (code === 452 || code === 552) {
+      if (/4\.2\.2|5\.2\.2|over quota|mailbox full/i.test(response)) {
+        return {
+          email,
+          canonicalGmail,
+          emailType,
+          emailDomain,
+          isCatchAll: false,
+          verifyStatus: 'TEMP_DEFERRED',
+          verifyNote: `Hộp thư đầy dung lượng (${code} Over Quota)`,
+        };
+      }
+    }
+
+    if (code >= 550 && code <= 554) {
+      if (isGatewayOrIpBlockedResponse(usedMxHost, response)) {
+        return {
+          email,
+          canonicalGmail,
+          emailType,
+          emailDomain,
+          isCatchAll: false,
+          verifyStatus: 'SYNTAX_MX_OK',
+          verifyNote:
+            'Tên miền doanh nghiệp có máy chủ MX hoạt động (Chặn ping trực tiếp từ IP dân cư)',
+        };
+      }
+      if (isExplicitUserUnknownResponse(response) || emailType === 'GMAIL') {
+        return {
+          email,
+          canonicalGmail,
+          emailType,
+          emailDomain,
+          isCatchAll: false,
+          verifyStatus: 'DEAD',
+          verifyNote: `Hộp thư không tồn tại trên máy chủ ${
+            emailType === 'CORPORATE' ? 'doanh nghiệp' : 'mail'
+          } (${code})`,
+        };
+      }
+      return {
+        email,
+        canonicalGmail,
+        emailType,
+        emailDomain,
+        isCatchAll: false,
+        verifyStatus: 'SYNTAX_MX_OK',
+        verifyNote: `Tên miền có máy chủ MX hoạt động (Máy chủ từ chối kiểm tra trực tiếp: ${code})`,
+      };
+    }
+
+    return null;
+  };
+
+  try {
+    let usedHost = primaryMx;
+    let rcpt = await checkFn(usedHost, email);
+    const direct = await evaluateOutcome(usedHost, rcpt.code, rcpt.response);
+    if (direct) return direct;
+
+    if (rcpt.code === 421 || (rcpt.code >= 450 && rcpt.code <= 452)) {
+      await sleepFn(2000);
+      usedHost =
+        mxInfo.mxHosts[1] ||
+        (emailType === 'GMAIL' ? 'alt1.gmail-smtp-in.l.google.com' : primaryMx);
+      rcpt = await checkFn(usedHost, email);
+      const retryOut = await evaluateOutcome(usedHost, rcpt.code, rcpt.response);
+      if (retryOut) return retryOut;
+
+      return {
+        email,
+        canonicalGmail,
+        emailType,
+        emailDomain,
+        isCatchAll: false,
         verifyStatus: 'TEMP_DEFERRED',
-        verifyNote: `Google MX tạm hoãn (${rcpt.code}) sau khi thử lại alt1`,
+        verifyNote: `Máy chủ MX tạm hoãn kiểm tra (${rcpt.code}) sau 2 lần thử`,
       };
     }
 
     return {
       email,
       canonicalGmail,
+      emailType,
+      emailDomain,
+      isCatchAll: false,
       verifyStatus: 'SYNTAX_MX_OK',
-      verifyNote: `Chuẩn Google & MX sống (Google MX trả mã ${rcpt.code})`,
+      verifyNote: `Tên miền có máy chủ MX hoạt động (Mã phản hồi SMTP ${rcpt.code})`,
     };
   } catch (err) {
     return {
       email,
       canonicalGmail,
+      emailType,
+      emailDomain,
+      isCatchAll: false,
       verifyStatus: 'SYNTAX_MX_OK',
-      verifyNote: `Chuẩn Google & MX sống (Lỗi phiên SMTP: ${err instanceof Error ? err.message.slice(0, 80) : 'timeout'})`,
+      verifyNote: `Tên miền doanh nghiệp có máy chủ MX hoạt động (Chặn ping trực tiếp hoặc timeout: ${
+        err instanceof Error ? err.message.slice(0, 60) : 'SMTP timeout'
+      })`,
     };
   }
 }
 
 export async function verifyPendingGmailsBatch(params: {
   batchId?: string;
+  emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
   reverifyAll?: boolean;
   limit?: number;
 }): Promise<{
   checkedCount: number;
   liveCount: number;
+  catchAllCount: number;
   deadCount: number;
   syntaxMxCount: number;
   deferredCount: number;
@@ -366,6 +504,7 @@ export async function verifyPendingGmailsBatch(params: {
   const targets = await prisma.businessGmail.findMany({
     where: {
       ...(params.batchId ? { batchId: params.batchId } : {}),
+      ...(params.emailType && params.emailType !== 'ALL' ? { emailType: params.emailType } : {}),
       ...(params.reverifyAll
         ? {}
         : { verifyStatus: { in: ['UNVERIFIED', 'TEMP_DEFERRED'] } }),
@@ -378,17 +517,19 @@ export async function verifyPendingGmailsBatch(params: {
     return {
       checkedCount: 0,
       liveCount: 0,
+      catchAllCount: 0,
       deadCount: 0,
       syntaxMxCount: 0,
       deferredCount: 0,
       remainingUnverified: 0,
-      logs: [formatTimeLog('Tất cả Gmail trong kho đã được kiểm tra.')],
+      logs: [formatTimeLog('Tất cả Email trong bộ lọc đã được kiểm tra.')],
     };
   }
 
   const ctx = createVerifyContext();
   const logs: string[] = [];
   let liveCount = 0;
+  let catchAllCount = 0;
   let deadCount = 0;
   let syntaxMxCount = 0;
   let deferredCount = 0;
@@ -400,6 +541,9 @@ export async function verifyPendingGmailsBatch(params: {
     await prisma.businessGmail.update({
       where: { id: row.id },
       data: {
+        emailType: outcome.emailType,
+        emailDomain: outcome.emailDomain || row.emailDomain,
+        isCatchAll: outcome.isCatchAll,
         verifyStatus: outcome.verifyStatus,
         verifyNote: outcome.verifyNote,
         verifiedAt: new Date(),
@@ -407,6 +551,7 @@ export async function verifyPendingGmailsBatch(params: {
     });
 
     if (outcome.verifyStatus === 'LIVE') liveCount += 1;
+    else if (outcome.verifyStatus === 'CATCH_ALL') catchAllCount += 1;
     else if (outcome.verifyStatus === 'DEAD') deadCount += 1;
     else if (outcome.verifyStatus === 'SYNTAX_MX_OK') syntaxMxCount += 1;
     else if (outcome.verifyStatus === 'TEMP_DEFERRED') deferredCount += 1;
@@ -415,19 +560,21 @@ export async function verifyPendingGmailsBatch(params: {
   const remainingUnverified = await prisma.businessGmail.count({
     where: {
       ...(params.batchId ? { batchId: params.batchId } : {}),
+      ...(params.emailType && params.emailType !== 'ALL' ? { emailType: params.emailType } : {}),
       verifyStatus: { in: ['UNVERIFIED', 'TEMP_DEFERRED'] },
     },
   });
 
   logs.push(
     formatTimeLog(
-      `Xác thực ${targets.length} Gmail: ${liveCount} SỐNG (250 OK), ${deadCount} CHẾT (550), ${syntaxMxCount} Chuẩn MX, ${deferredCount} hoãn 4xx. Còn lại: ${remainingUnverified}.`
+      `Xác thực ${targets.length} Email đa tên miền: ${liveCount} SỐNG (250 OK), ${catchAllCount} Catch-All, ${syntaxMxCount} MX sống, ${deadCount} CHẾT, ${deferredCount} hoãn. Còn lại: ${remainingUnverified}.`
     )
   );
 
   return {
     checkedCount: targets.length,
     liveCount,
+    catchAllCount,
     deadCount,
     syntaxMxCount,
     deferredCount,

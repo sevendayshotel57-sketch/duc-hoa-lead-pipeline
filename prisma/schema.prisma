@@ -71,6 +71,9 @@ model BusinessGmail {
   id             String    @id @default(uuid())
   canonicalGmail String    @unique
   email          String
+  emailType      String    @default("GMAIL")
+  emailDomain    String    @default("gmail.com")
+  isCatchAll     Boolean   @default(false)
   businessId     String
   batchId        String
   companyName    String
@@ -93,4 +96,6 @@ model BusinessGmail {
   @@index([verifyStatus])
   @@index([regionName])
   @@index([categoryName])
+  @@index([emailType])
+  @@index([emailDomain])
 }

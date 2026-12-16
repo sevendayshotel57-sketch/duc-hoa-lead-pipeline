@@ -16,11 +16,18 @@ export async function GET(request: NextRequest) {
     const siteStatus = sp.get('siteStatus') || 'ALL';
     const siteQ = sp.get('siteQ')?.trim() || '';
 
+    const gmailEmailType = (sp.get('gmailEmailType') || 'ALL') as
+      | 'ALL'
+      | 'CORPORATE'
+      | 'GMAIL'
+      | 'OTHER_PROVIDER';
     const gmailRegion = sp.get('gmailRegion') || 'ALL';
     const gmailCategory = sp.get('gmailCategory') || 'ALL';
-    const gmailStatusMode = (sp.get('gmailStatusMode') || 'ALL_VALID') as
-      | 'LIVE'
+    const gmailStatusMode = (sp.get('gmailStatusMode') || 'ALL_USABLE') as
+      | 'ALL_USABLE'
       | 'ALL_VALID'
+      | 'LIVE'
+      | 'CATCH_ALL_OR_MX'
       | 'UNVERIFIED'
       | 'DEAD';
     const gmailOrigin = (sp.get('gmailOrigin') || 'ALL') as
@@ -36,7 +43,12 @@ export async function GET(request: NextRequest) {
       workEmailOnlyCount,
       webDeadCount,
       totalGmailsCount,
+      corporateEmailsCount,
+      gmailOnlyCount,
+      otherProviderEmailsCount,
       liveGmailsCount,
+      catchAllEmailsCount,
+      syntaxMxOkCount,
       deadGmailsCount,
       fromWebsiteGmailsCount,
       fromTv247GmailsCount,
@@ -57,7 +69,18 @@ export async function GET(request: NextRequest) {
       prisma.businessSite.count({ where: { webCrawlStatus: 'DONE_WORK_EMAIL_ONLY' } }),
       prisma.businessSite.count({ where: { webCrawlStatus: 'WEB_DEAD' } }),
       prisma.businessGmail.count({ where: { verifyStatus: { not: 'DEAD' } } }),
+      prisma.businessGmail.count({
+        where: { emailType: 'CORPORATE', verifyStatus: { not: 'DEAD' } },
+      }),
+      prisma.businessGmail.count({
+        where: { emailType: 'GMAIL', verifyStatus: { not: 'DEAD' } },
+      }),
+      prisma.businessGmail.count({
+        where: { emailType: 'OTHER_PROVIDER', verifyStatus: { not: 'DEAD' } },
+      }),
       prisma.businessGmail.count({ where: { verifyStatus: 'LIVE' } }),
+      prisma.businessGmail.count({ where: { verifyStatus: 'CATCH_ALL' } }),
+      prisma.businessGmail.count({ where: { verifyStatus: 'SYNTAX_MX_OK' } }),
       prisma.businessGmail.count({ where: { verifyStatus: 'DEAD' } }),
       prisma.businessGmail.count({
         where: { foundOrigin: 'COMPANY_WEBSITE', verifyStatus: { not: 'DEAD' } },
@@ -117,7 +140,14 @@ export async function GET(request: NextRequest) {
         where: siteAnd.length > 0 ? { AND: siteAnd } : {},
         include: {
           gmails: {
-            select: { id: true, email: true, verifyStatus: true, foundOnUrl: true },
+            select: {
+              id: true,
+              email: true,
+              emailType: true,
+              emailDomain: true,
+              verifyStatus: true,
+              foundOnUrl: true,
+            },
           },
         },
         orderBy: [{ createdAt: 'desc' }],
@@ -125,6 +155,7 @@ export async function GET(request: NextRequest) {
       }),
       prisma.businessGmail.findMany({
         where: buildGmailWhereClause({
+          emailType: gmailEmailType,
           regionName: gmailRegion,
           categoryName: gmailCategory,
           statusMode: gmailStatusMode,
@@ -132,9 +163,11 @@ export async function GET(request: NextRequest) {
           q: gmailQ,
         }),
         orderBy: [{ verifyStatus: 'asc' }, { createdAt: 'desc' }],
-        take: 400,
+        take: 500,
       }),
     ]);
+
+    const usableEmailsCount = liveGmailsCount + catchAllEmailsCount + syntaxMxOkCount;
 
     return NextResponse.json({
       funnel: {
@@ -144,7 +177,13 @@ export async function GET(request: NextRequest) {
         workEmailOnlyCount,
         webDeadCount,
         totalGmailsCount,
+        corporateEmailsCount,
+        gmailOnlyCount,
+        otherProviderEmailsCount,
         liveGmailsCount,
+        catchAllEmailsCount,
+        syntaxMxOkCount,
+        usableEmailsCount,
         deadGmailsCount,
         fromWebsiteGmailsCount,
         fromTv247GmailsCount,

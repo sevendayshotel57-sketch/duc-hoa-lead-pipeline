@@ -2,7 +2,12 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { UI_CONFIG } from '@/config/ui-config';
-import type { DashboardPayload, TaxonomyItemData } from '@/types/tv247';
+import type {
+  DashboardPayload,
+  EmailProviderType,
+  EmailStatusFilterMode,
+  TaxonomyItemData,
+} from '@/types/tv247';
 import { FunnelHeader } from '@/components/FunnelHeader';
 import { DirectoryHarvestTab } from '@/components/DirectoryHarvestTab';
 import { CompaniesWebsiteTab } from '@/components/CompaniesWebsiteTab';
@@ -17,7 +22,13 @@ const EMPTY_FUNNEL = {
   workEmailOnlyCount: 0,
   webDeadCount: 0,
   totalGmailsCount: 0,
+  corporateEmailsCount: 0,
+  gmailOnlyCount: 0,
+  otherProviderEmailsCount: 0,
   liveGmailsCount: 0,
+  catchAllEmailsCount: 0,
+  syntaxMxOkCount: 0,
+  usableEmailsCount: 0,
   deadGmailsCount: 0,
   fromWebsiteGmailsCount: 0,
   fromTv247GmailsCount: 0,
@@ -38,11 +49,10 @@ export default function HomePage() {
   const [siteStatus, setSiteStatus] = useState('ALL');
   const [siteQ, setSiteQ] = useState('');
 
+  const [gmailEmailType, setGmailEmailType] = useState<'ALL' | EmailProviderType>('ALL');
   const [gmailRegion, setGmailRegion] = useState('ALL');
   const [gmailCategory, setGmailCategory] = useState('ALL');
-  const [gmailStatusMode, setGmailStatusMode] = useState<
-    'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD'
-  >('ALL_VALID');
+  const [gmailStatusMode, setGmailStatusMode] = useState<EmailStatusFilterMode>('ALL_USABLE');
   const [gmailOrigin, setGmailOrigin] = useState<'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT'>(
     'ALL'
   );
@@ -87,6 +97,7 @@ export default function HomePage() {
         siteCategory,
         siteStatus,
         siteQ,
+        gmailEmailType,
         gmailRegion,
         gmailCategory,
         gmailStatusMode,
@@ -106,6 +117,7 @@ export default function HomePage() {
     siteCategory,
     siteStatus,
     siteQ,
+    gmailEmailType,
     gmailRegion,
     gmailCategory,
     gmailStatusMode,
@@ -123,6 +135,7 @@ export default function HomePage() {
 
   const exportQuerySuffix = useMemo(() => {
     const qs = new URLSearchParams({
+      emailType: gmailEmailType,
       regionName: gmailRegion,
       categoryName: gmailCategory,
       statusMode: gmailStatusMode,
@@ -130,7 +143,7 @@ export default function HomePage() {
       q: gmailQ,
     });
     return qs.toString();
-  }, [gmailRegion, gmailCategory, gmailStatusMode, gmailOrigin, gmailQ]);
+  }, [gmailEmailType, gmailRegion, gmailCategory, gmailStatusMode, gmailOrigin, gmailQ]);
 
   const exportCsvHref = `/api/export?format=csv&${exportQuerySuffix}`;
   const exportXlsxHref = `/api/export?format=xlsx&${exportQuerySuffix}`;
@@ -225,6 +238,7 @@ export default function HomePage() {
           <LiveGmailsExportTab
             gmails={dashboard?.gmails ?? []}
             batches={dashboard?.batches ?? []}
+            emailTypeFilter={gmailEmailType}
             regionFilter={gmailRegion}
             categoryFilter={gmailCategory}
             statusMode={gmailStatusMode}
@@ -234,6 +248,7 @@ export default function HomePage() {
             categoryOptions={dashboard?.filterOptions.gmailCategories ?? []}
             exportCsvHref={exportCsvHref}
             exportXlsxHref={exportXlsxHref}
+            onChangeEmailType={setGmailEmailType}
             onChangeRegion={setGmailRegion}
             onChangeCategory={setGmailCategory}
             onChangeStatusMode={setGmailStatusMode}

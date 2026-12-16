@@ -4,9 +4,16 @@ import { prisma } from '@/lib/prisma';
 import { UI_CONFIG } from '@/config/ui-config';
 
 export interface GmailExportFilter {
+  emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
   regionName?: string;
   categoryName?: string;
-  statusMode?: 'LIVE' | 'ALL_VALID' | 'UNVERIFIED' | 'DEAD';
+  statusMode?:
+    | 'ALL_USABLE'
+    | 'ALL_VALID'
+    | 'LIVE'
+    | 'CATCH_ALL_OR_MX'
+    | 'UNVERIFIED'
+    | 'DEAD';
   origin?: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT';
   q?: string;
 }
@@ -14,6 +21,9 @@ export interface GmailExportFilter {
 export function buildGmailWhereClause(filter: GmailExportFilter): Prisma.BusinessGmailWhereInput {
   const andConditions: Prisma.BusinessGmailWhereInput[] = [];
 
+  if (filter.emailType && filter.emailType !== 'ALL') {
+    andConditions.push({ emailType: filter.emailType });
+  }
   if (filter.regionName && filter.regionName !== 'ALL') {
     andConditions.push({ regionName: filter.regionName });
   }
@@ -24,14 +34,17 @@ export function buildGmailWhereClause(filter: GmailExportFilter): Prisma.Busines
     andConditions.push({ foundOrigin: filter.origin });
   }
 
-  const mode = filter.statusMode || 'ALL_VALID';
+  const mode = filter.statusMode || 'ALL_USABLE';
   if (mode === 'LIVE') {
     andConditions.push({ verifyStatus: 'LIVE' });
+  } else if (mode === 'CATCH_ALL_OR_MX') {
+    andConditions.push({ verifyStatus: { in: ['CATCH_ALL', 'SYNTAX_MX_OK'] } });
   } else if (mode === 'DEAD') {
     andConditions.push({ verifyStatus: 'DEAD' });
   } else if (mode === 'UNVERIFIED') {
     andConditions.push({ verifyStatus: { in: ['UNVERIFIED', 'TEMP_DEFERRED'] } });
   } else {
+    // ALL_USABLE or ALL_VALID: exclude confirmed DEAD
     andConditions.push({ verifyStatus: { not: 'DEAD' } });
   }
 
@@ -40,6 +53,7 @@ export function buildGmailWhereClause(filter: GmailExportFilter): Prisma.Busines
     andConditions.push({
       OR: [
         { email: { contains: q } },
+        { emailDomain: { contains: q } },
         { companyName: { contains: q } },
         { regionName: { contains: q } },
         { categoryName: { contains: q } },
@@ -248,6 +262,8 @@ export async function generateGmailsExportBuffer(
   const cols = UI_CONFIG.exportColumns;
   const headers = [
     cols.email,
+    cols.emailType,
+    cols.emailDomain,
     cols.verifyStatus,
     cols.verifyNote,
     cols.companyName,
@@ -257,12 +273,13 @@ export async function generateGmailsExportBuffer(
     cols.address,
     cols.websiteUrl,
     cols.foundOnUrl,
-    cols.foundOrigin,
-    cols.verifiedAt,
+    cols.createdAt,
   ];
 
   const dataRows = rows.map((r) => [
     r.email,
+    UI_CONFIG.statusLabels.emailTypeExport[r.emailType] || r.emailType,
+    r.emailDomain,
     UI_CONFIG.statusLabels.verifyStatus[r.verifyStatus] || r.verifyStatus,
     r.verifyNote || '',
     r.companyName,
@@ -272,15 +289,18 @@ export async function generateGmailsExportBuffer(
     r.address || '',
     r.websiteUrl || '',
     r.foundOnUrl,
-    UI_CONFIG.statusLabels.foundOrigin[r.foundOrigin] || r.foundOrigin,
-    r.verifiedAt ? r.verifiedAt.toISOString() : '',
+    r.createdAt.toISOString(),
   ]);
 
   const dateTag = new Date().toISOString().slice(0, 10);
+  const typeTag =
+    filter.emailType && filter.emailType !== 'ALL'
+      ? `-${filter.emailType.toLowerCase()}`
+      : '';
   if (format === 'xlsx') {
     return {
       buffer: buildSimpleXlsxBuffer(headers, dataRows),
-      filename: `trangvang247-gmails-${dateTag}.xlsx`,
+      filename: `trangvang247-emails${typeTag}-${dateTag}.xlsx`,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       totalRows: rows.length,
     };
@@ -293,7 +313,7 @@ export async function generateGmailsExportBuffer(
 
   return {
     buffer: Buffer.from('\uFEFF' + csvLines.join('\r\n'), 'utf8'),
-    filename: `trangvang247-gmails-${dateTag}.csv`,
+    filename: `trangvang247-emails${typeTag}-${dateTag}.csv`,
     contentType: 'text/csv; charset=utf-8',
     totalRows: rows.length,
   };

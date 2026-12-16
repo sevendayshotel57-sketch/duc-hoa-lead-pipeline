@@ -12,6 +12,7 @@ import {
   highlightGmailsOnTempChrome,
 } from '@/lib/chrome-temp-9222';
 import {
+  classifyAndNormalizeAnyEmail,
   extractEmailsFromHtml,
   normalizeBusinessWebsiteUrl,
   stripDecorativeEmoji,
@@ -830,16 +831,27 @@ async function persistResolvedBusinesses(
       websitesReady += 1;
     }
 
-    for (const gm of biz.directoryGmails) {
+    const allContactTokens: Array<{ raw: string; origin: 'TV247_DIRECT' }> = [
+      ...biz.directoryGmails.map((g) => ({ raw: g.email, origin: 'TV247_DIRECT' as const })),
+      ...biz.directoryWorkEmails.map((w) => ({ raw: w, origin: 'TV247_DIRECT' as const })),
+    ];
+
+    for (const item of allContactTokens) {
+      const norm = classifyAndNormalizeAnyEmail(item.raw);
+      if (!norm.valid) continue;
+
       const existingGm = await prisma.businessGmail.findUnique({
-        where: { canonicalGmail: gm.canonicalGmail },
+        where: { canonicalGmail: norm.canonicalKey },
         select: { id: true },
       });
       if (!existingGm) {
         await prisma.businessGmail.create({
           data: {
-            canonicalGmail: gm.canonicalGmail,
-            email: gm.email,
+            canonicalGmail: norm.canonicalKey,
+            email: norm.email,
+            emailType: norm.emailType,
+            emailDomain: norm.emailDomain,
+            isCatchAll: false,
             businessId: record.id,
             batchId,
             companyName: biz.companyName,

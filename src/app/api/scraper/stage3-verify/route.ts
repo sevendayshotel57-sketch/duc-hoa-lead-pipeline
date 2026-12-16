@@ -9,12 +9,14 @@ export async function POST(request: NextRequest) {
   try {
     const body = (await request.json().catch(() => ({}))) as {
       batchId?: string;
+      emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
       reverifyAll?: boolean;
       limit?: number;
     };
 
     const result = await verifyPendingGmailsBatch({
       batchId: body.batchId || undefined,
+      emailType: body.emailType || 'ALL',
       reverifyAll: Boolean(body.reverifyAll),
       limit: body.limit ?? APP_FEATURES.verifyBatchSize,
     });

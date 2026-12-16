@@ -1,3 +1,13 @@
+export type EmailProviderType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
+
+export type EmailStatusFilterMode =
+  | 'ALL_USABLE'
+  | 'ALL_VALID'
+  | 'LIVE'
+  | 'CATCH_ALL_OR_MX'
+  | 'UNVERIFIED'
+  | 'DEAD';
+
 export interface TaxonomyItemData {
   id: string;
   type: 'REGION' | 'CATEGORY';
@@ -13,7 +23,13 @@ export interface FunnelStatsData {
   workEmailOnlyCount: number;
   webDeadCount: number;
   totalGmailsCount: number;
+  corporateEmailsCount: number;
+  gmailOnlyCount: number;
+  otherProviderEmailsCount: number;
   liveGmailsCount: number;
+  catchAllEmailsCount: number;
+  syntaxMxOkCount: number;
+  usableEmailsCount: number;
   deadGmailsCount: number;
   fromWebsiteGmailsCount: number;
   fromTv247GmailsCount: number;
@@ -24,6 +40,8 @@ export interface FunnelStatsData {
 export interface BusinessSiteGmailItem {
   id: string;
   email: string;
+  emailType: EmailProviderType;
+  emailDomain: string;
   verifyStatus: string;
   foundOnUrl: string;
 }
@@ -56,6 +74,9 @@ export interface BusinessGmailData {
   id: string;
   canonicalGmail: string;
   email: string;
+  emailType: EmailProviderType;
+  emailDomain: string;
+  isCatchAll: boolean;
   businessId: string;
   batchId: string;
   companyName: string;
