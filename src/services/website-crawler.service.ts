@@ -1,10 +1,11 @@
 import * as cheerio from 'cheerio';
 import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
 import {
-  checkHostnameDnsWithTimeout,
+  clearDnsAliveCache,
   fastFetchHtml,
   formatTimeLog,
   isGlobalStopRequested,
+  resolveReachableWebsiteUrl,
   runConcurrent,
 } from '@/lib/async-queue';
 import {
@@ -17,7 +18,10 @@ import {
   isDomainMatchOrSubdomain,
   type EmailType,
 } from '@/lib/email-extractor';
-import { evaluateEntityEmailCoherence } from '@/lib/entity-email-guard';
+import {
+  evaluateEntityEmailCoherence,
+  isHijackedOrParkedWebsite,
+} from '@/lib/entity-email-guard';
 import { APP_FEATURES } from '@/config/ui-config';
 
 export interface WebsiteBatchResult {
@@ -121,27 +125,40 @@ export interface CrawlSiteResult {
   errorNote?: string;
 }
 
+const GENERIC_EMAIL_LOCALS = new Set([
+  'info',
+  'contact',
+  'admin',
+  'support',
+  'cskh',
+  'lienhe',
+  'hello',
+  'office',
+  'mail',
+  'email',
+]);
+
 /**
- * Crawls a single company website using fast-fail 2-tier HTTP and Early-Exit:
- * stops as soon as homepage yields an email, or races top 2 subpages and aborts
- * the sibling subpage immediately once either returns an email.
+ * Crawls a single company website using async c-ares DNS (+ www. rescue), parked/hijacked guard,
+ * and Smart Contact-First Crawl: still inspects /lien-he if homepage lacks @gmail.com or only has
+ * a single generic info@ address.
  */
 export async function crawlSiteWithEarlyExit(
   websiteUrl: string,
   options: {
     earlyExitOnEmail?: boolean;
+    contactFirstCrawl?: boolean;
     maxSubpages?: number;
     useChrome9222?: boolean;
     signal?: AbortSignal;
   } = {}
 ): Promise<CrawlSiteResult> {
   const earlyExitOnEmail = options.earlyExitOnEmail !== false;
+  const contactFirstCrawl = options.contactFirstCrawl !== false;
   const cleanDomain = extractCleanDomain(websiteUrl) || '';
 
-  let parsedHost = '';
-  try {
-    parsedHost = new URL(websiteUrl).hostname;
-  } catch {
+  const resolved = await resolveReachableWebsiteUrl(websiteUrl, 2000);
+  if (!resolved.ok) {
     return {
       ok: false,
       httpStatus: 0,
@@ -149,29 +166,19 @@ export async function crawlSiteWithEarlyExit(
       gmails: [],
       workEmails: [],
       allEmails: [],
-      errorNote: 'DNS_NOT_RESOLVED',
+      errorNote: resolved.errorCode === 'DNS_TIMEOUT' ? 'DNS_TIMEOUT' : 'DNS_NOT_RESOLVED',
     };
   }
 
-  const dnsCheck = await checkHostnameDnsWithTimeout(parsedHost, 2000);
-  if (!dnsCheck.ok) {
-    return {
-      ok: false,
-      httpStatus: 0,
-      subpagesScanned: 0,
-      gmails: [],
-      workEmails: [],
-      allEmails: [],
-      errorNote: 'DNS_NOT_RESOLVED',
-    };
-  }
+  const effectiveUrl = resolved.resolvedUrl;
+  const effectiveCleanDomain = extractCleanDomain(effectiveUrl) || cleanDomain;
 
   let homeRes = options.useChrome9222
-    ? await fetchHtmlViaTempChrome(websiteUrl, {
+    ? await fetchHtmlViaTempChrome(effectiveUrl, {
         timeoutMs: 8000,
-        actionLabel: `Mở trang chủ: ${cleanDomain}`,
+        actionLabel: `Mở trang chủ: ${effectiveCleanDomain}`,
       })
-    : await fastFetchHtml(websiteUrl, {
+    : await fastFetchHtml(effectiveUrl, {
         dnsTimeoutMs: 1500,
         headerTimeoutMs: 3000,
         bodyTimeoutMs: 3500,
@@ -186,11 +193,11 @@ export async function crawlSiteWithEarlyExit(
     !options.signal?.aborted &&
     (!homeRes.ok || !homeRes.body) &&
     homeRes.status === 0 &&
-    /^https:\/\//i.test(websiteUrl) &&
+    /^https:\/\//i.test(effectiveUrl) &&
     (!('skipReason' in homeRes) || homeRes.skipReason !== 'DNS_DEAD');
 
   if (canTryHttpFallback) {
-    const httpFallbackUrl = websiteUrl.replace(/^https:\/\//i, 'http://');
+    const httpFallbackUrl = effectiveUrl.replace(/^https:\/\//i, 'http://');
     homeRes = await fastFetchHtml(httpFallbackUrl, {
       dnsTimeoutMs: 1200,
       headerTimeoutMs: 2800,
@@ -215,6 +222,19 @@ export async function crawlSiteWithEarlyExit(
     };
   }
 
+  const parkedCheck = isHijackedOrParkedWebsite(homeRes.body, effectiveCleanDomain);
+  if (parkedCheck.isBad) {
+    return {
+      ok: false,
+      httpStatus: homeRes.status || 200,
+      subpagesScanned: 0,
+      gmails: [],
+      workEmails: [],
+      allEmails: [],
+      errorNote: parkedCheck.reason || 'PARKED_OR_HIJACKED_DOMAIN',
+    };
+  }
+
   const gmailByCanonical = new Map<string, { canonicalGmail: string; email: string; foundOnUrl: string }>();
   const allEmailsByKey = new Map<string, CrawledEmailEntry>();
   const workSet = new Set<string>();
@@ -235,9 +255,22 @@ export async function crawlSiteWithEarlyExit(
     return ext.allEmails.length;
   };
 
-  const homeEmailCount = collectExtracted(homeRes.body, homeRes.finalUrl);
+  const homeEmailCount = collectExtracted(homeRes.body, homeRes.finalUrl || effectiveUrl);
 
-  if (earlyExitOnEmail && homeEmailCount > 0) {
+  const hasHomeGmail = gmailByCanonical.size > 0;
+  const specificHomeCount = Array.from(allEmailsByKey.values()).filter(
+    (e) => !GENERIC_EMAIL_LOCALS.has(e.email.split('@')[0]?.toLowerCase() || '')
+  ).length;
+
+  const shouldStopAtHome = earlyExitOnEmail
+    ? contactFirstCrawl
+      ? (hasHomeGmail && allEmailsByKey.size >= 2) ||
+        (hasHomeGmail && specificHomeCount >= 1) ||
+        specificHomeCount >= 2
+      : homeEmailCount > 0
+    : false;
+
+  if (shouldStopAtHome) {
     if (options.useChrome9222 && gmailByCanonical.size > 0) {
       await highlightGmailsOnTempChrome(Array.from(gmailByCanonical.values()).map((x) => x.email));
     }
@@ -255,7 +288,12 @@ export async function crawlSiteWithEarlyExit(
     ? Math.min(2, options.maxSubpages ?? 2)
     : options.maxSubpages ?? APP_FEATURES.maxSubpages;
 
-  const subpages = pickPrioritySubpages(homeRes.body, homeRes.finalUrl, cleanDomain, targetSubpageLimit);
+  const subpages = pickPrioritySubpages(
+    homeRes.body,
+    homeRes.finalUrl || effectiveUrl,
+    effectiveCleanDomain,
+    targetSubpageLimit
+  );
   let subpagesScanned = 0;
 
   if (subpages.length > 0 && !options.signal?.aborted) {
@@ -279,8 +317,12 @@ export async function crawlSiteWithEarlyExit(
           if (!res.ok || !res.body) return;
           subpagesScanned += 1;
           const foundCount = collectExtracted(res.body, res.finalUrl || subUrl);
-          if (earlyExitOnEmail && foundCount > 0) {
-            subController.abort();
+          if (earlyExitOnEmail) {
+            if (!contactFirstCrawl && foundCount > 0) {
+              subController.abort();
+            } else if (contactFirstCrawl && gmailByCanonical.size > 0) {
+              subController.abort();
+            }
           }
         })
       );
@@ -305,7 +347,12 @@ export async function crawlSiteWithEarlyExit(
 
 export async function crawlSingleWebsiteUrlForTest(
   websiteUrl: string,
-  options: { useChrome9222?: boolean; maxSubpages?: number; earlyExitOnEmail?: boolean } = {}
+  options: {
+    useChrome9222?: boolean;
+    maxSubpages?: number;
+    earlyExitOnEmail?: boolean;
+    contactFirstCrawl?: boolean;
+  } = {}
 ): Promise<CrawlSiteResult> {
   return crawlSiteWithEarlyExit(websiteUrl, options);
 }
@@ -741,5 +788,41 @@ export async function crawlPendingWebsitesBatch(params: {
     newGmailsSaved: writer.totalNewGmailsSaved,
     pendingRemaining,
     logs,
+  };
+}
+
+/**
+ * Resets WEB_DEAD websites (excluding parked/hijacked domains) back to PENDING
+ * and clears the in-memory DNS cache so users can recover false-dead websites.
+ */
+export async function retryDeadDnsWebsites(): Promise<{
+  resetCount: number;
+  pendingTotal: number;
+}> {
+  await ensureSqliteWalMode();
+  clearDnsAliveCache();
+
+  const updated = await prisma.businessSite.updateMany({
+    where: {
+      webCrawlStatus: 'WEB_DEAD',
+      websiteUrl: { not: null },
+      OR: [{ errorNote: null }, { errorNote: { not: 'PARKED_OR_HIJACKED_DOMAIN' } }],
+    },
+    data: {
+      webCrawlStatus: 'PENDING',
+      errorNote: null,
+    },
+  });
+
+  const pendingTotal = await prisma.businessSite.count({
+    where: {
+      webCrawlStatus: 'PENDING',
+      websiteUrl: { not: null },
+    },
+  });
+
+  return {
+    resetCount: updated.count,
+    pendingTotal,
   };
 }

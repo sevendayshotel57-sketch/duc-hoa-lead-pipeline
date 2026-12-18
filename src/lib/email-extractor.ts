@@ -251,6 +251,106 @@ export function normalizeBusinessWebsiteUrl(rawUrl: string | null | undefined): 
   }
 }
 
+const ORDERED_EMAIL_TLDS = [
+  'yahoo.com.vn',
+  'googlemail.com',
+  'gmail.com',
+  'outlook.com',
+  'hotmail.com',
+  'yahoo.com',
+  'health.vn',
+  'info.vn',
+  'com.vn',
+  'net.vn',
+  'org.vn',
+  'edu.vn',
+  'gov.vn',
+  'biz.vn',
+  'pro.vn',
+  'ac.vn',
+  'asia',
+  'info',
+  'com',
+  'net',
+  'org',
+  'biz',
+  'vn',
+  'co',
+] as const;
+
+const GLUED_TRAILING_LABEL_KEYWORDS = [
+  'dienthoai',
+  'allrights',
+  'copyright',
+  'masothue',
+  'facebook',
+  'hotline',
+  'website',
+  'address',
+  'contact',
+  'fanpage',
+  'diachi',
+  'lienhe',
+  'mobile',
+  'phone',
+  'email',
+  'dien',
+  'lien',
+  'mail',
+  'zalo',
+  'ngay',
+  'web',
+  'dia',
+  'add',
+  'sdt',
+  'tel',
+  'fax',
+  'mst',
+  'gio',
+  'dt',
+  'fb',
+] as const;
+
+/**
+ * Strips Vietnamese UI label words accidentally glued right after an email's TLD
+ * (e.g. `kinhdoanh@baobiankhang.com.vnhotline` -> `kinhdoanh@baobiankhang.com.vn`).
+ */
+export function cleanGluedTrailingText(candidateEmail: string): string {
+  const lower = candidateEmail.toLowerCase().trim();
+  const atIdx = lower.indexOf('@');
+  if (atIdx <= 0) return lower;
+  const local = lower.slice(0, atIdx);
+  const domain = lower.slice(atIdx + 1);
+
+  for (const tld of ORDERED_EMAIL_TLDS) {
+    const suffix = `.${tld}`;
+    let searchFrom = 0;
+    while (searchFrom < domain.length) {
+      const idx = domain.indexOf(suffix, searchFrom);
+      if (idx <= 0) break;
+      const afterIdx = idx + suffix.length;
+      const rest = domain.slice(afterIdx);
+      if (!rest) break;
+      if (!rest.includes('.')) {
+        const matchedKw = GLUED_TRAILING_LABEL_KEYWORDS.find((kw) => rest.startsWith(kw));
+        if (matchedKw) {
+          const tail = rest.slice(matchedKw.length);
+          const tailIsDigitsOrExtraLabel =
+            tail.length === 0 ||
+            /^\d+$/.test(tail) ||
+            GLUED_TRAILING_LABEL_KEYWORDS.some((kw2) => tail.startsWith(kw2));
+          if (tailIsDigitsOrExtraLabel) {
+            return `${local}@${domain.slice(0, afterIdx)}`;
+          }
+        }
+      }
+      searchFrom = idx + 1;
+    }
+  }
+
+  return `${local}@${domain}`;
+}
+
 function cleanGluedPrefixFromEmail(candidateEmail: string): string {
   const lower = candidateEmail.toLowerCase().trim();
   const atIdx = lower.indexOf('@');
@@ -296,7 +396,7 @@ export function classifyAndNormalizeAnyEmail(rawEmail: string): NormalizedEmailR
     .replace(/[.,;:)>]+$/, '')
     .trim();
 
-  const cleaned = cleanGluedPrefixFromEmail(step1);
+  const cleaned = cleanGluedTrailingText(cleanGluedPrefixFromEmail(step1));
   const atIdx = cleaned.indexOf('@');
   if (atIdx <= 0) {
     return {
@@ -418,22 +518,63 @@ export function extractEmailsFromHtml(html: string, _pageUrl?: string): Extracte
       }
     });
 
-    // 2. Decode explicit mailto: links
+    // 2. Decode explicit mailto: links (supports %40, HTML entities, and multi-email delimiters)
     $('a[href^="mailto:"], a[href^="MAILTO:"]').each((_i, el) => {
       const rawHref = ($(el).attr('href') || '')
         .replace(/^mailto:/i, '')
         .split('?')[0]
         .replace(/%40/gi, '@')
+        .replace(/&#64;|&#x40;|&commat;/gi, '@')
+        .replace(/&#46;/gi, '.')
         .trim();
-      if (rawHref.includes('@')) {
-        candidates.add(rawHref);
+      for (const token of rawHref.split(/[;,|/\s]+/)) {
+        const t = token.trim();
+        if (t.includes('@')) {
+          candidates.add(t);
+        }
+      }
+    });
+
+    // 2b. Extract emails from structured JSON-LD blocks before stripping <script>
+    $('script[type="application/ld+json"]').each((_i, el) => {
+      const rawJson = ($(el).html() || $(el).text() || '').trim();
+      if (!rawJson) return;
+      const decodedJson = rawJson
+        .replace(/\\u0040/gi, '@')
+        .replace(/\\x40/gi, '@')
+        .replace(/\\u002e/gi, '.');
+      try {
+        const parsedObj = JSON.parse(decodedJson) as unknown;
+        const stack: unknown[] = [parsedObj];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          if (typeof cur === 'string') {
+            if (cur.includes('@')) {
+              for (const part of cur.split(/[;,|/\s]+/)) {
+                if (part.includes('@')) candidates.add(part);
+              }
+            }
+          } else if (Array.isArray(cur)) {
+            for (const item of cur) stack.push(item);
+          } else if (cur && typeof cur === 'object') {
+            for (const val of Object.values(cur as Record<string, unknown>)) {
+              stack.push(val);
+            }
+          }
+        }
+      } catch {
+        for (const m of decodedJson.matchAll(
+          /[a-zA-Z0-9][a-zA-Z0-9._+-]{1,62}@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g
+        )) {
+          candidates.add(m[0]);
+        }
       }
     });
   } catch {
     // Fallback cleanly to regex pass if HTML is severely malformed
   }
 
-  // 3. Direct cfemail regex fallback for scripts/inline fragments
+  // 3. Direct cfemail regex fallback for scripts/inline fragments & escaped JSON strings
   for (const m of html.matchAll(/data-cfemail=["']([0-9a-fA-F]+)["']/g)) {
     const decoded = decodeCloudflareEmail(m[1]);
     if (decoded) candidates.add(decoded);
@@ -442,16 +583,42 @@ export function extractEmailsFromHtml(html: string, _pageUrl?: string): Extracte
     const decoded = decodeCloudflareEmail(m[1]);
     if (decoded) candidates.add(decoded);
   }
+  for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+    const body = m[1] || '';
+    if (!body.includes('@') && !/\\u0040|\\x40/i.test(body)) continue;
+    const decodedScript = body
+      .replace(/\\u0040/gi, '@')
+      .replace(/\\x40/gi, '@')
+      .replace(/\\u002e/gi, '.');
+    for (const em of decodedScript.matchAll(
+      /["']email["']\s*:\s*["']([^"'\r\n]+@[^"'\r\n]+)["']/gi
+    )) {
+      for (const tok of em[1].split(/[;,|/\s]+/)) {
+        if (tok.includes('@')) candidates.add(tok);
+      }
+    }
+    for (const em of decodedScript.matchAll(
+      /[a-zA-Z0-9][a-zA-Z0-9._+-]{1,62}(?:\\u0040|\\x40)[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/gi
+    )) {
+      candidates.add(em[0].replace(/\\u0040|\\x40/gi, '@'));
+    }
+  }
 
-  // 4. Plain-text pass: MUST replace tags & &nbsp; with space ' ' so adjacent table cells never glue phones onto emails
+  // 4. Plain-text pass: decode escapes, split joined emails, and isolate adjacent cells
   const plainText = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;|&#160;/gi, ' ')
-    .replace(/&#64;|&#x40;|&commat;|%40/gi, '@')
-    .replace(/([a-z0-9._+-])\s*(?:\[at\]|\(at\))\s*([a-z0-9.-]+\.[a-z]{2,})/gi, '$1@$2')
+    .replace(/\\u0040|\\x40|&#64;|&#x40;|&commat;|%40/gi, '@')
+    .replace(/\\u002e|&#46;/gi, '.')
+    .replace(
+      /([a-z0-9._+-])\s*(?:\[at\]|\(at\)|\[a\s*c[oò]ng\]|\(a\s*c[oò]ng\))\s*([a-z0-9.-]+\.[a-z]{2,})/gi,
+      '$1@$2'
+    )
+    .replace(/[|;,]+/g, ' ')
+    .replace(/([a-zA-Z0-9])\/([a-zA-Z0-9._+-]+@)/g, '$1 $2')
     .replace(/\s+/g, ' ');
 
   const emailRegex = /[a-zA-Z0-9][a-zA-Z0-9._+-]{1,62}@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g;

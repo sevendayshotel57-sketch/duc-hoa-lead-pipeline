@@ -22,6 +22,7 @@ export async function POST(request: NextRequest) {
       tv247PaceMode?: Tv247PaceMode;
       useChrome9222?: boolean;
       earlyExitOnEmail?: boolean;
+      contactFirstCrawl?: boolean;
       skipVerification?: boolean;
       deepFetchTvvnDetail?: boolean;
       cddnScanSitemap?: boolean;
@@ -54,6 +55,7 @@ export async function POST(request: NextRequest) {
       tv247PaceMode: body.tv247PaceMode,
       useChrome9222: body.useChrome9222 === true,
       earlyExitOnEmail: body.earlyExitOnEmail,
+      contactFirstCrawl: body.contactFirstCrawl,
       skipVerification: body.skipVerification,
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,
       cddnScanSitemap: body.cddnScanSitemap,

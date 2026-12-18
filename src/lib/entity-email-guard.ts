@@ -281,6 +281,86 @@ export function stripVietnameseAccentsLower(input: string): string {
   return toAsciiSlug(input);
 }
 
+const PARKED_OR_HIJACKED_PHRASES = [
+  'domain is for sale',
+  'buy this domain',
+  'this domain may be for sale',
+  'sedoparking',
+  'afternic',
+  'hugedomains',
+  'parked free',
+  'domain parking',
+  'inquire about this domain',
+] as const;
+
+const HIJACKED_GAMBLING_PATTERNS: RegExp[] = [
+  /\bnha cai\b/,
+  /\bca cuoc\b/,
+  /\btai xiu\b/,
+  /\bno hu\b/,
+  /\bxoc dia\b/,
+  /\bban ca doi thuong\b/,
+  /\bcasino truc tuyen\b/,
+  /\bsoi cau lo de\b/,
+  /\bkubet\b/,
+  /\bjun88\b/,
+  /\bhi88\b/,
+  /\bnew88\b/,
+  /\bbet88\b/,
+  /\b789bet\b/,
+];
+
+/**
+ * Detects expired business domains hijacked for gambling/casino spam or domain parking
+ * by inspecting <title>, <meta name="description">, and the first 1,500 chars of visible text.
+ */
+export function isHijackedOrParkedWebsite(
+  html: string,
+  _cleanDomain?: string | null
+): { isBad: boolean; reason?: string } {
+  if (!html) return { isBad: false };
+
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const titleText = titleMatch?.[1] || '';
+
+  const metaDescMatch =
+    html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([\s\S]*?)["']/i) ||
+    html.match(/<meta[^>]+content=["']([\s\S]*?)["'][^>]+name=["']description["']/i);
+  const metaDesc = metaDescMatch?.[1] || '';
+
+  const visibleHead = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1500);
+
+  const combinedRaw = `${titleText} ${metaDesc} ${visibleHead}`;
+  if (/\bdan\.com\b/i.test(combinedRaw)) {
+    return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+  }
+
+  const normalized = toAsciiSlug(combinedRaw);
+  if (!normalized) return { isBad: false };
+
+  for (const phrase of PARKED_OR_HIJACKED_PHRASES) {
+    if (normalized.includes(phrase)) {
+      return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+    }
+  }
+
+  for (const pat of HIJACKED_GAMBLING_PATTERNS) {
+    if (pat.test(normalized)) {
+      return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+    }
+  }
+
+  return { isBad: false };
+}
+
 const JOB_HEADLINE_START_PREFIXES = [
   'tuyen ',
   'can tuyen ',

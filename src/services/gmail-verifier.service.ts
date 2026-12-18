@@ -38,11 +38,13 @@ export interface VerifyContext {
   mxCache: Map<string, MxDomainCacheEntry>;
   catchAllCache: Map<string, boolean>;
   port25Cache: Map<string, { open: boolean; reason?: string }>;
+  spfCache: Map<string, boolean>;
 }
 
 export interface VerifierDeps {
   resolveMxFn?: (domain: string) => Promise<Array<{ exchange: string; priority: number }>>;
   resolve4Fn?: (domain: string) => Promise<string[]>;
+  resolveTxtFn?: (domain: string) => Promise<string[][]>;
   probePort25Fn?: (mxHost: string) => Promise<{ open: boolean; reason?: string }>;
   smtpRcptCheckFn?: (mxHost: string, email: string) => Promise<{ code: number; response: string }>;
   sleepFn?: (ms: number) => Promise<void>;
@@ -120,7 +122,39 @@ export function createVerifyContext(): VerifyContext {
     mxCache: new Map<string, MxDomainCacheEntry>(),
     catchAllCache: new Map<string, boolean>(),
     port25Cache: new Map<string, { open: boolean; reason?: string }>(),
+    spfCache: new Map<string, boolean>(),
   };
+}
+
+export function detectMailProviderFromMx(mxHosts: string[]): string {
+  const joined = mxHosts.join(' ').toLowerCase();
+  if (!joined) return 'Hosting doanh nghiệp';
+  if (/\.google\.com\b|\.googlemail\.com\b/.test(joined)) return 'Google Workspace';
+  if (/\.mail\.protection\.outlook\.com\b|\.outlook\.com\b/.test(joined)) return 'Microsoft 365';
+  if (/\.zoho\.com\b|\.zoho\.vn\b|\.zoho\.eu\b/.test(joined)) return 'Zoho Mail';
+  if (/\.yandex\.net\b|\.yandex\.ru\b/.test(joined)) return 'Yandex Mail';
+  return 'Hosting doanh nghiệp';
+}
+
+export async function checkDomainHasValidSpf(
+  domain: string,
+  ctx: VerifyContext,
+  deps?: VerifierDeps
+): Promise<boolean> {
+  const key = domain.toLowerCase().trim();
+  const cached = ctx.spfCache.get(key);
+  if (cached !== undefined) return cached;
+
+  try {
+    const txtResolver = deps?.resolveTxtFn ?? ((d: string) => dns.promises.resolveTxt(d));
+    const records = await withTimeout(txtResolver(key), 4000, 'DNS TXT');
+    const hasSpf = records.some((parts) => /\bv=spf1\b/i.test(parts.join('')));
+    ctx.spfCache.set(key, hasSpf);
+    return hasSpf;
+  } catch {
+    ctx.spfCache.set(key, false);
+    return false;
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -324,6 +358,19 @@ export async function verifyGmailLiveStatus(
   }
 
   if (!portProbe.open) {
+    if (emailType === 'CORPORATE') {
+      const provider = detectMailProviderFromMx(mxInfo.mxHosts);
+      const hasSpf = await checkDomainHasValidSpf(emailDomain, ctx, deps);
+      return {
+        email,
+        canonicalGmail,
+        emailType,
+        emailDomain,
+        isCatchAll: false,
+        verifyStatus: 'SYNTAX_MX_OK',
+        verifyNote: `Tên miền dùng ${provider} có MX${hasSpf ? ' + SPF' : ''} hoạt động (Cổng 25 bị ISP/tường lửa chặn)`,
+      };
+    }
     return {
       email,
       canonicalGmail,
@@ -402,6 +449,12 @@ export async function verifyGmailLiveStatus(
 
     if (code >= 550 && code <= 554) {
       if (isGatewayOrIpBlockedResponse(usedMxHost, response)) {
+        const corpSuffix =
+          emailType === 'CORPORATE'
+            ? `Tên miền dùng ${detectMailProviderFromMx(mxInfo.mxHosts)} có MX${
+                (await checkDomainHasValidSpf(emailDomain, ctx, deps)) ? ' + SPF' : ''
+              } hoạt động (Chặn ping trực tiếp từ IP dân cư)`
+            : 'Tên miền doanh nghiệp có máy chủ MX hoạt động (Chặn ping trực tiếp từ IP dân cư)';
         return {
           email,
           canonicalGmail,
@@ -409,8 +462,7 @@ export async function verifyGmailLiveStatus(
           emailDomain,
           isCatchAll: false,
           verifyStatus: 'SYNTAX_MX_OK',
-          verifyNote:
-            'Tên miền doanh nghiệp có máy chủ MX hoạt động (Chặn ping trực tiếp từ IP dân cư)',
+          verifyNote: corpSuffix,
         };
       }
       if (isExplicitUserUnknownResponse(response) || emailType === 'GMAIL') {
@@ -447,7 +499,7 @@ export async function verifyGmailLiveStatus(
     if (direct) return direct;
 
     if (rcpt.code === 421 || (rcpt.code >= 450 && rcpt.code <= 452)) {
-      await sleepFn(2000);
+      await sleepFn(2500);
       usedHost =
         mxInfo.mxHosts[1] ||
         (emailType === 'GMAIL' ? 'alt1.gmail-smtp-in.l.google.com' : primaryMx);
@@ -462,9 +514,21 @@ export async function verifyGmailLiveStatus(
         emailDomain,
         isCatchAll: false,
         verifyStatus: 'TEMP_DEFERRED',
-        verifyNote: `Máy chủ MX tạm hoãn kiểm tra (${rcpt.code}) sau 2 lần thử`,
+        verifyNote:
+          emailType === 'CORPORATE'
+            ? `Tên miền dùng ${detectMailProviderFromMx(mxInfo.mxHosts)} có MX${
+                (await checkDomainHasValidSpf(emailDomain, ctx, deps)) ? ' + SPF' : ''
+              } hoạt động (Máy chủ tạm hoãn ${rcpt.code} sau 2 lần thử)`
+            : `Máy chủ MX tạm hoãn kiểm tra (${rcpt.code}) sau 2 lần thử`,
       };
     }
+
+    const fallbackNote =
+      emailType === 'CORPORATE'
+        ? `Tên miền dùng ${detectMailProviderFromMx(mxInfo.mxHosts)} có MX${
+            (await checkDomainHasValidSpf(emailDomain, ctx, deps)) ? ' + SPF' : ''
+          } hoạt động (Mã phản hồi SMTP ${rcpt.code})`
+        : `Tên miền có máy chủ MX hoạt động (Mã phản hồi SMTP ${rcpt.code})`;
 
     return {
       email,
@@ -473,9 +537,16 @@ export async function verifyGmailLiveStatus(
       emailDomain,
       isCatchAll: false,
       verifyStatus: 'SYNTAX_MX_OK',
-      verifyNote: `Tên miền có máy chủ MX hoạt động (Mã phản hồi SMTP ${rcpt.code})`,
+      verifyNote: fallbackNote,
     };
   } catch (err) {
+    const errReason = err instanceof Error ? err.message.slice(0, 60) : 'SMTP timeout';
+    const note =
+      emailType === 'CORPORATE'
+        ? `Tên miền dùng ${detectMailProviderFromMx(mxInfo.mxHosts)} có MX${
+            (await checkDomainHasValidSpf(emailDomain, ctx, deps)) ? ' + SPF' : ''
+          } hoạt động (Chặn ping trực tiếp hoặc timeout: ${errReason})`
+        : `Tên miền doanh nghiệp có máy chủ MX hoạt động (Chặn ping trực tiếp hoặc timeout: ${errReason})`;
     return {
       email,
       canonicalGmail,
@@ -483,9 +554,7 @@ export async function verifyGmailLiveStatus(
       emailDomain,
       isCatchAll: false,
       verifyStatus: 'SYNTAX_MX_OK',
-      verifyNote: `Tên miền doanh nghiệp có máy chủ MX hoạt động (Chặn ping trực tiếp hoặc timeout: ${
-        err instanceof Error ? err.message.slice(0, 60) : 'SMTP timeout'
-      })`,
+      verifyNote: note,
     };
   }
 }

@@ -12,6 +12,7 @@ import {
   fetchDirectoryHtmlResilient,
   fetchHtmlSmart,
   fetchTv247Resilient,
+  resolveReachableWebsiteUrl,
   sleep,
   tv247OriginGate,
   tvvnOriginGate,
@@ -25,6 +26,7 @@ import {
 } from '../src/services/turbo-engine.service';
 import {
   classifyAndNormalizeAnyEmail,
+  cleanGluedTrailingText,
   decodeCloudflareEmail,
   extractEmailsFromHtml,
   normalizeBusinessWebsiteUrl,
@@ -43,6 +45,7 @@ import {
 } from '../src/services/website-crawler.service';
 import {
   createVerifyContext,
+  detectMailProviderFromMx,
   SmtpLineReader,
   verifyGmailLiveStatus,
 } from '../src/services/gmail-verifier.service';
@@ -52,6 +55,7 @@ import {
 } from '../src/services/export-rollback.service';
 import {
   evaluateEntityEmailCoherence,
+  isHijackedOrParkedWebsite,
   sanitizeOfficialCompanyWebsite,
 } from '../src/lib/entity-email-guard';
 import {
@@ -463,6 +467,18 @@ async function main() {
       );
       return;
     }
+    if (req.url === '/home-generic-email') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<html><body><a href="/lien-he-gmail">Lien he</a><p>Email: info@contactfirst99.vn</p></body></html>'
+      );
+      return;
+    }
+    if (req.url === '/lien-he-gmail') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body><p>Giam doc: giamdoc.contactfirst99@gmail.com</p></body></html>');
+      return;
+    }
     if (req.url === '/lien-he') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<html><body><p>Lien he qua email info@earlyexit99.vn</p></body></html>');
@@ -490,10 +506,25 @@ async function main() {
 
     const earlyHome = await crawlSiteWithEarlyExit(`${base}/home-with-email`, {
       earlyExitOnEmail: true,
+      contactFirstCrawl: false,
     });
     assert.equal(earlyHome.ok, true);
     assert.equal(earlyHome.subpagesScanned, 0, 'Early-Exit phai dung ngay tai trang chu khi co Email');
     assert.ok(earlyHome.allEmails.some((e) => e.email === 'cto@earlyexit99.vn'));
+
+    const contactFirstFound = await crawlSiteWithEarlyExit(`${base}/home-generic-email`, {
+      earlyExitOnEmail: true,
+      contactFirstCrawl: true,
+    });
+    assert.equal(contactFirstFound.ok, true);
+    assert.ok(
+      contactFirstFound.subpagesScanned >= 1,
+      'Contact-First phai mo trang /lien-he khi trang chu chi co info@'
+    );
+    assert.ok(
+      contactFirstFound.allEmails.some((e) => e.email === 'giamdoc.contactfirst99@gmail.com'),
+      'Contact-First phai bat duoc @gmail.com tu trang /lien-he'
+    );
 
     const subpageFound = await crawlSiteWithEarlyExit(`${base}/home-no-email`, {
       earlyExitOnEmail: true,
@@ -1235,6 +1266,123 @@ async function main() {
 
   const chromeSt = await getTempChromeStatus();
   assert.equal(chromeSt.isOpen, false, 'Chrome 9222 must remain closed when useChrome9222 is false');
+
+  // 10b. Deep Recall & High Precision checks (Glued-TLD, JSON-LD/\u0040, Parked/Hijacked Guard, www. Fallback, MX+SPF)
+  assert.equal(
+    cleanGluedTrailingText('kinhdoanh@baobiankhang.com.vnhotline'),
+    'kinhdoanh@baobiankhang.com.vn'
+  );
+  assert.equal(
+    cleanGluedTrailingText('lethuy88@gmail.comlienhe'),
+    'lethuy88@gmail.com'
+  );
+  assert.equal(cleanGluedTrailingText('sales@baobi.vnsdt'), 'sales@baobi.vn');
+  assert.equal(
+    classifyAndNormalizeAnyEmail('kinhdoanh@baobiankhang.com.vnhotline').email,
+    'kinhdoanh@baobiankhang.com.vn'
+  );
+  assert.equal(
+    classifyAndNormalizeAnyEmail('lethuy88@gmail.comlienhe').email,
+    'lethuy88@gmail.com'
+  );
+
+  const deepHtmlExt = extractEmailsFromHtml(
+    `<html><head>
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","email":"schema.org99@gmail.com"}</script>
+      <script>window.__DATA__ = {"email":"ketoan\\u0040congtyabc.vn"};</script>
+    </head><body>
+      <p>Lien he: kd@abc.vn/hr.abc99@gmail.com</p>
+    </body></html>`
+  );
+  assert.ok(
+    deepHtmlExt.allEmails.some((e) => e.email === 'schema.org99@gmail.com'),
+    'Phai trich xuat duoc email trong JSON-LD'
+  );
+  assert.ok(
+    deepHtmlExt.allEmails.some((e) => e.email === 'ketoan@congtyabc.vn'),
+    'Phai giai ma duoc email \\u0040 trong script'
+  );
+  assert.ok(
+    deepHtmlExt.allEmails.some((e) => e.email === 'kd@abc.vn') &&
+      deepHtmlExt.allEmails.some((e) => e.email === 'hr.abc99@gmail.com'),
+    'Phai tach duoc da email noi bang dau /'
+  );
+
+  assert.equal(
+    isHijackedOrParkedWebsite(
+      '<html><head><title>This domain is for sale - SedoParking</title></head><body>Buy this domain</body></html>'
+    ).isBad,
+    true,
+    'Phai chan ten mien do ban (Parked)'
+  );
+  assert.equal(
+    isHijackedOrParkedWebsite(
+      '<html><head><title>Nhà cái cá cược tài xỉu nổ hũ Kubet</title></head><body>Xóc đĩa casino trực tuyến</body></html>'
+    ).isBad,
+    true,
+    'Phai chan ten mien het han bi chiem lam web ca cuoc'
+  );
+  assert.equal(
+    isHijackedOrParkedWebsite(
+      '<html><head><title>Công ty TNHH Cơ Khí Bao Bì Đức Hòa</title></head><body>Chuyên sản xuất bao bì nhựa công nghiệp tại Long An. Liên hệ: sales@baobiduchoa.vn</body></html>'
+    ).isBad,
+    false,
+    'Khong duoc chan nham website doanh nghiep san xuat binh thuong'
+  );
+
+  const notFoundErr = Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
+  const mockDnsNoWww = {
+    resolve4Fn: async (h: string) => {
+      if (h === 'baobiankhang.com.vn') return ['103.1.2.3'];
+      throw notFoundErr;
+    },
+    lookupFn: async (h: string) => {
+      if (h === 'baobiankhang.com.vn') return { address: '103.1.2.3', family: 4 };
+      throw notFoundErr;
+    },
+    retryDelayMs: 1,
+  };
+  const rescuedStripWww = await resolveReachableWebsiteUrl(
+    'http://www.baobiankhang.com.vn/lien-he',
+    500,
+    mockDnsNoWww
+  );
+  assert.equal(rescuedStripWww.ok, true);
+  assert.equal(rescuedStripWww.switchedWww, true);
+  assert.equal(rescuedStripWww.resolvedUrl, 'http://baobiankhang.com.vn/lien-he');
+
+  const mockDnsWithWww = {
+    resolve4Fn: async (h: string) => {
+      if (h === 'www.cokhithinhphat.vn') return ['103.4.5.6'];
+      throw notFoundErr;
+    },
+    lookupFn: async (h: string) => {
+      if (h === 'www.cokhithinhphat.vn') return { address: '103.4.5.6', family: 4 };
+      throw notFoundErr;
+    },
+    retryDelayMs: 1,
+  };
+  const rescuedAddWww = await resolveReachableWebsiteUrl(
+    'https://cokhithinhphat.vn/',
+    500,
+    mockDnsWithWww
+  );
+  assert.equal(rescuedAddWww.ok, true);
+  assert.equal(rescuedAddWww.switchedWww, true);
+  assert.equal(rescuedAddWww.resolvedUrl, 'https://www.cokhithinhphat.vn/');
+
+  assert.equal(
+    detectMailProviderFromMx(['aspmx.l.google.com', 'alt1.aspmx.l.google.com']),
+    'Google Workspace'
+  );
+  const mxSpfRes = await verifyGmailLiveStatus('ketoan@anhkhang-demo.vn', createVerifyContext(), {
+    resolveMxFn: async () => [{ exchange: 'aspmx.l.google.com', priority: 1 }],
+    resolveTxtFn: async () => [['v=spf1 include:_spf.google.com ~all']],
+    probePort25Fn: async () => ({ open: false, reason: 'Blocked' }),
+  });
+  assert.equal(mxSpfRes.verifyStatus, 'SYNTAX_MX_OK');
+  assert.ok(mxSpfRes.verifyNote.includes('Google Workspace'));
+  assert.ok(mxSpfRes.verifyNote.includes('MX + SPF'));
 
   const [group10SitesCount, group10EmailsCount] = await Promise.all([
     prisma.businessSite.count(),

@@ -280,6 +280,40 @@ export function parseCddnProfileHtml(
   fallbackCategory = 'Doanh nghiệp VBC'
 ): ParsedCddnProfile {
   const $ = cheerio.load(html);
+
+  const pageHasLockUi =
+    $('.locked').length > 0 ||
+    $('.op-lock').text().includes('Đăng nhập') ||
+    /Đăng nhập để xem đầy đủ thông tin liên hệ/i.test($('body').text());
+
+  const hydrationEmails: string[] = [];
+  if (!pageHasLockUi) {
+    const nextDataText = ($('script#__NEXT_DATA__').html() || '').trim();
+    const rscChunks = $('script')
+      .map((_, el) => $(el).html() || '')
+      .get()
+      .filter((txt) => txt.includes('__next_f') || txt.includes('"email"'))
+      .join('\n');
+    const combinedScripts = `${nextDataText}\n${rscChunks}`
+      .replace(/\\u0040/gi, '@')
+      .replace(/\\x40/gi, '@')
+      .replace(/\\u002e/gi, '.');
+
+    for (const m of combinedScripts.matchAll(
+      /"email"\s*:\s*"([^"\r\n\u2022*]+@[^"\r\n\u2022*]+)"/gi
+    )) {
+      const cand = m[1].trim();
+      const lower = cand.toLowerCase();
+      if (
+        cand &&
+        lower !== 'cddoanhnghiepvietnam@gmail.com' &&
+        !lower.endsWith('@congdongdoanhnghiep.vn')
+      ) {
+        hydrationEmails.push(cand);
+      }
+    }
+  }
+
   $('footer, .site-footer, header, nav, script, style, noscript').remove();
 
   const companyName = cleanCddnText($('h1').first().text()) || profileUrl.split('/').pop() || 'Doanh nghiệp';
@@ -292,7 +326,7 @@ export function parseCddnProfileHtml(
   let hasEmailSection = false;
   let isEmailLocked = false;
   let maskedEmailDomain: string | null = null;
-  const rawProfileEmails: string[] = [];
+  const rawProfileEmails: string[] = [...hydrationEmails];
 
   $('.pf-contact li').each((_, li) => {
     const label = cleanCddnText($(li).find('small').first().text()).toLowerCase();
@@ -1363,6 +1397,7 @@ export async function streamHarvestCddnForTurbo(params: {
     }
   } else {
     // Mode B: List pages (/doanh-nghiep-tai, /nganh-nghe, /ma-so-thue?kv=...) with ?trang=N pagination
+    let prevPageSignature = '';
     for (let page = 1; page <= maxPages; page += 1) {
       if (params.signal?.aborted || isGlobalStopRequested() || sessionExpiredMidRun) break;
       while (params.isPaused?.() && !params.signal?.aborted) {
@@ -1408,6 +1443,12 @@ export async function streamHarvestCddnForTurbo(params: {
       }
 
       if (targetProfiles.length === 0) break;
+      const curSignature = [...targetProfiles].sort().join('|');
+      if (prevPageSignature && curSignature === prevPageSignature) {
+        break;
+      }
+      prevPageSignature = curSignature;
+
       const pageDelta = await processProfileBatch(
         targetProfiles,
         entry.regionLabel,

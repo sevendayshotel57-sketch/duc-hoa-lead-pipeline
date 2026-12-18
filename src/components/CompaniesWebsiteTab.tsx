@@ -1,12 +1,13 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import { UI_CONFIG } from '@/config/ui-config';
 import type { BusinessSiteData } from '@/types/tv247';
 import { ExternalLinkIcon } from '@/components/Icons';
 
 interface CompaniesWebsiteTabProps {
   sites: BusinessSiteData[];
+  webDeadCount?: number;
   sourceFilter: string;
   regionFilter: string;
   categoryFilter: string;
@@ -19,6 +20,8 @@ interface CompaniesWebsiteTabProps {
   onChangeCategory: (v: string) => void;
   onChangeStatus: (v: string) => void;
   onChangeSearch: (v: string) => void;
+  onRefreshDashboard?: () => Promise<void>;
+  onNotify?: (type: 'success' | 'error', message: string) => void;
 }
 
 const SITE_STATUS_KEYS = [
@@ -33,6 +36,7 @@ const SITE_STATUS_KEYS = [
 
 export function CompaniesWebsiteTab({
   sites,
+  webDeadCount = 0,
   sourceFilter,
   regionFilter,
   categoryFilter,
@@ -45,13 +49,46 @@ export function CompaniesWebsiteTab({
   onChangeCategory,
   onChangeStatus,
   onChangeSearch,
+  onRefreshDashboard,
+  onNotify,
 }: CompaniesWebsiteTabProps) {
+  const [retryingDeadDns, setRetryingDeadDns] = useState(false);
+
+  const handleRetryDeadDns = async () => {
+    setRetryingDeadDns(true);
+    try {
+      const res = await fetch('/api/scraper/retry-dead-dns', { method: 'POST' });
+      const data = (await res.json()) as { message?: string; error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || UI_CONFIG.errors.genericError);
+      }
+      if (data.message) {
+        onNotify?.('success', data.message);
+      }
+      await onRefreshDashboard?.();
+    } catch (err) {
+      onNotify?.('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setRetryingDeadDns(false);
+    }
+  };
+
   return (
     <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h2 className="text-base font-semibold text-[#0F172A]">
           {UI_CONFIG.companies.title} ({sites.length})
         </h2>
+        <button
+          type="button"
+          disabled={retryingDeadDns || webDeadCount === 0}
+          onClick={() => void handleRetryDeadDns()}
+          className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+        >
+          {retryingDeadDns
+            ? UI_CONFIG.companies.retryingDeadDnsBtn
+            : `${UI_CONFIG.companies.retryDeadDnsBtn} (${webDeadCount})`}
+        </button>
       </div>
 
       {/* Filters */}

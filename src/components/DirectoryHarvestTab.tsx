@@ -80,6 +80,8 @@ export function DirectoryHarvestTab({
   const [speedProfile, setSpeedProfile] = useState<TurboSpeedProfileId>('TURBO');
   const [tv247PaceMode, setTv247PaceMode] = useState<Tv247PaceModeId>('SINGLE_MACHINE');
   const [earlyExitOnEmail, setEarlyExitOnEmail] = useState(true);
+  const [contactFirstCrawl, setContactFirstCrawl] = useState(true);
+  const [retryingDeadDns, setRetryingDeadDns] = useState(false);
   const [skipVerification, setSkipVerification] = useState(false);
   const [turboStatus, setTurboStatus] = useState<TurboEngineStatus | null>(null);
   const [turboActiveMode, setTurboActiveMode] = useState(false);
@@ -339,6 +341,33 @@ export function DirectoryHarvestTab({
     }
   };
 
+  const handleRetryDeadDns = async () => {
+    setRetryingDeadDns(true);
+    try {
+      const res = await fetch('/api/scraper/retry-dead-dns', {
+        method: 'POST',
+      });
+      const data = (await res.json()) as {
+        resetCount?: number;
+        pendingTotal?: number;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || UI_CONFIG.errors.genericError);
+      }
+      if (data.message) {
+        addLogs([`[PHỤC HỒI DNS] ${data.message}`]);
+        onNotify('success', data.message);
+      }
+      await onRefreshDashboard();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setRetryingDeadDns(false);
+    }
+  };
+
   const getDirectUrlList = (): string[] =>
     directUrlsText
       .split(/\r?\n/)
@@ -484,6 +513,7 @@ export function DirectoryHarvestTab({
           tv247PaceMode,
           useChrome9222,
           earlyExitOnEmail,
+          contactFirstCrawl,
           skipVerification,
           deepFetchTvvnDetail,
           cddnScanSitemap,
@@ -539,6 +569,7 @@ export function DirectoryHarvestTab({
           speedProfile,
           useChrome9222,
           earlyExitOnEmail,
+          contactFirstCrawl,
           skipVerification,
         }),
       });
@@ -1149,7 +1180,7 @@ export function DirectoryHarvestTab({
             </div>
           </div>
 
-          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
             <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
               <input
                 type="checkbox"
@@ -1159,6 +1190,17 @@ export function DirectoryHarvestTab({
                 className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
               />
               <span>{UI_CONFIG.harvest.turbo.earlyExitLabel}</span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
+              <input
+                type="checkbox"
+                checked={contactFirstCrawl}
+                disabled={running}
+                onChange={(e) => setContactFirstCrawl(e.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
+              />
+              <span>{UI_CONFIG.harvest.turbo.contactFirstLabel}</span>
             </label>
 
             <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
@@ -1241,6 +1283,19 @@ export function DirectoryHarvestTab({
             <PlayIcon className="h-4 w-4 shrink-0" />
             <span>
               {UI_CONFIG.harvest.crawlPendingBtn} ({pendingWebsitesCount})
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={running || retryingDeadDns}
+            onClick={() => void handleRetryDeadDns()}
+            className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+          >
+            <span>
+              {retryingDeadDns
+                ? UI_CONFIG.harvest.retryingDeadDnsBtn
+                : UI_CONFIG.harvest.retryDeadDnsBtn}
             </span>
           </button>
 

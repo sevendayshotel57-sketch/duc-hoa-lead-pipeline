@@ -206,6 +206,8 @@ export const UI_CONFIG = {
     runFullBtn:
       'Chạy Trọn Luồng Tự Động: Quét Danh Bạ Đã Chọn -> Vào Website Lấy Email -> Kiểm Tra Sống',
     crawlPendingBtn: 'Chỉ Cào Tiếp Các Website Đang Chờ (PENDING)',
+    retryDeadDnsBtn: 'Quét Phục Hồi Website Lỗi DNS / Timeout Cũ',
+    retryingDeadDnsBtn: 'Đang nạp lại Website lỗi DNS...',
     pauseBtn: 'Tạm dừng',
     resumeBtn: 'Tiếp tục',
     stopBtn: 'Dừng hẳn',
@@ -226,6 +228,8 @@ export const UI_CONFIG = {
       speedLabel: 'Tốc độ Làn 2 (Website doanh nghiệp):',
       paceLabel: 'Nhịp quét Làn 1 (TrangVang247 chống HTTP 502):',
       earlyExitLabel: 'Cắt sớm trang con ngay khi trang chủ đã có Email (Tăng tốc gấp 4 lần)',
+      contactFirstLabel:
+        'Cào thông minh ưu tiên trang Liên hệ (vẫn mở /lien-he nếu Trang chủ chưa có @gmail.com hoặc chỉ có info@)',
       skipVerifyLabel:
         'Chế độ Máy Vệ Tinh: Bỏ qua kiểm tra Sống/Chết khi cào (Để dành sang bước sau hoặc gửi về Máy Chính)',
       gaugeTitle: 'Đồng Hồ Tốc Độ & Trạng Thái 3 Làn Turbo',
@@ -265,6 +269,8 @@ export const UI_CONFIG = {
   },
   companies: {
     title: 'Đối Chứng Doanh Nghiệp Đa Nguồn -> Trạng Thái Cào Website',
+    retryDeadDnsBtn: 'Phục Hồi Website Lỗi DNS / Timeout',
+    retryingDeadDnsBtn: 'Đang phục hồi...',
     searchPlaceholder: 'Tìm tên công ty, domain, email tên miền, số điện thoại...',
     filterSource: 'Nguồn danh bạ',
     sourceOptions: [

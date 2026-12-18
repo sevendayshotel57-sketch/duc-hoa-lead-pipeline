@@ -916,7 +916,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
     if (deepFetchDetail) {
       const needDetail = parsed.items.filter(
-        (c) => c.directGmails.length + c.directWorkEmails.length === 0 || !c.websiteUrl
+        (c) => c.directGmails.length === 0 || !c.websiteUrl
       );
       if (needDetail.length > 0 && !params.signal?.aborted) {
         await runConcurrent(

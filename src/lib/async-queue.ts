@@ -4,6 +4,10 @@ import https from 'node:https';
 import net from 'node:net';
 import zlib from 'node:zlib';
 
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = '16';
+}
+
 const globalStopState = globalThis as unknown as {
   __tv247StopRequested?: boolean;
 };
@@ -613,13 +617,33 @@ const keepAliveInsecureHttpsAgent = new https.Agent({
   rejectUnauthorized: false,
 });
 
-const dnsAliveCache = new Map<string, boolean>();
-const dnsErrorCache = new Map<string, string>();
-const dnsPendingCache = new Map<string, Promise<{ ok: boolean; errorCode?: string }>>();
+const fastDnsResolver = new dns.promises.Resolver();
+try {
+  fastDnsResolver.setServers(['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4']);
+} catch {
+  // Keep default OS resolvers if custom assignment fails
+}
+
+const DNS_ALIVE_TTL_MS = 30 * 60 * 1000;
+const DNS_DEAD_TTL_MS = 20 * 60 * 1000;
+const DEFINITE_DNS_DEAD_CODES = new Set([
+  'ENOTFOUND',
+  'ENODATA',
+  'NXDOMAIN',
+  'NOTFOUND',
+  'EAI_NONAME',
+]);
+
+const aliveDomainCache = new Map<string, number>();
+const deadDomainCache = new Map<string, { expiresAt: number; errorCode: string }>();
+const dnsPendingCache = new Map<
+  string,
+  Promise<{ ok: boolean; errorCode?: string; confirmedDead?: boolean }>
+>();
 
 export function clearDnsAliveCache(): void {
-  dnsAliveCache.clear();
-  dnsErrorCache.clear();
+  aliveDomainCache.clear();
+  deadDomainCache.clear();
   dnsPendingCache.clear();
 }
 
@@ -637,61 +661,216 @@ export function isProtectedDirectoryHost(hostname: string): boolean {
   );
 }
 
+export interface DnsCheckDeps {
+  resolve4Fn?: (hostname: string) => Promise<string[]>;
+  lookupFn?: (hostname: string) => Promise<unknown>;
+  retryDelayMs?: number;
+}
+
 export async function checkHostnameDnsWithTimeout(
   hostname: string,
-  timeoutMs = 2000
-): Promise<{ ok: boolean; errorCode?: string }> {
+  timeoutMs = 2000,
+  deps?: DnsCheckDeps
+): Promise<{ ok: boolean; errorCode?: string; confirmedDead?: boolean }> {
   const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!cleanHost) return { ok: false, errorCode: 'INVALID_HOST' };
+  if (!cleanHost) return { ok: false, errorCode: 'INVALID_HOST', confirmedDead: true };
   if (cleanHost === 'localhost' || net.isIP(cleanHost) !== 0) {
     return { ok: true };
   }
 
   const protectedDir = isProtectedDirectoryHost(cleanHost);
-  if (!protectedDir) {
-    const cached = dnsAliveCache.get(cleanHost);
-    if (cached !== undefined) {
-      return {
-        ok: cached,
-        errorCode: cached ? undefined : dnsErrorCache.get(cleanHost) || 'DNS_NOT_RESOLVED',
-      };
+  const useCache = !deps && !protectedDir;
+  const now = Date.now();
+
+  if (useCache) {
+    const aliveUntil = aliveDomainCache.get(cleanHost);
+    if (aliveUntil && aliveUntil > now) {
+      return { ok: true };
+    }
+    const deadEntry = deadDomainCache.get(cleanHost);
+    if (deadEntry && deadEntry.expiresAt > now) {
+      return { ok: false, errorCode: deadEntry.errorCode, confirmedDead: true };
+    }
+
+    const inflight = dnsPendingCache.get(cleanHost);
+    if (inflight) {
+      return inflight;
     }
   }
 
-  const inflight = dnsPendingCache.get(cleanHost);
-  if (inflight) {
-    return inflight;
+  const resolve4Fn = deps?.resolve4Fn ?? ((h: string) => fastDnsResolver.resolve4(h));
+  const lookupFn = deps?.lookupFn ?? ((h: string) => dns.promises.lookup(h));
+  const retryDelayMs = deps?.retryDelayMs ?? 600;
+
+  const probeResolve4 = async (h: string, ms: number): Promise<{ ok: boolean; code: string }> => {
+    try {
+      const ips = await withHardTimeout(resolve4Fn(h), Math.max(50, ms));
+      if (Array.isArray(ips) && ips.length > 0) {
+        return { ok: true, code: 'OK' };
+      }
+      return { ok: false, code: 'ENODATA' };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      const msg = e?.message || '';
+      if (msg.startsWith('HARD_TIMEOUT_')) {
+        return { ok: false, code: 'DNS_TIMEOUT' };
+      }
+      return { ok: false, code: (e?.code || 'DNS_ERR').toUpperCase() };
+    }
+  };
+
+  const probeLookup = async (h: string, ms: number): Promise<{ ok: boolean; code: string }> => {
+    try {
+      await withHardTimeout(lookupFn(h), Math.max(50, ms));
+      return { ok: true, code: 'OK' };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      const msg = e?.message || '';
+      if (msg.startsWith('HARD_TIMEOUT_')) {
+        return { ok: false, code: 'DNS_TIMEOUT' };
+      }
+      return { ok: false, code: (e?.code || 'ENOTFOUND').toUpperCase() };
+    }
+  };
+
+  const runProbe = async (): Promise<{
+    ok: boolean;
+    errorCode?: string;
+    confirmedDead?: boolean;
+  }> => {
+    const r1 = await probeResolve4(cleanHost, timeoutMs);
+    if (r1.ok) {
+      if (useCache) aliveDomainCache.set(cleanHost, Date.now() + DNS_ALIVE_TTL_MS);
+      return { ok: true };
+    }
+
+    if (DEFINITE_DNS_DEAD_CODES.has(r1.code)) {
+      const lk = await probeLookup(cleanHost, Math.min(1200, timeoutMs));
+      if (lk.ok) {
+        if (useCache) aliveDomainCache.set(cleanHost, Date.now() + DNS_ALIVE_TTL_MS);
+        return { ok: true };
+      }
+      if (DEFINITE_DNS_DEAD_CODES.has(lk.code)) {
+        if (useCache) {
+          deadDomainCache.set(cleanHost, {
+            expiresAt: Date.now() + DNS_DEAD_TTL_MS,
+            errorCode: lk.code,
+          });
+        }
+        return { ok: false, errorCode: lk.code, confirmedDead: true };
+      }
+      return { ok: false, errorCode: lk.code || r1.code, confirmedDead: false };
+    }
+
+    // Transient DNS error / ETIMEOUT / UDP blocked -> do NOT negative-cache; wait & retry once + OS lookup fallback
+    if (retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
+    const r2 = await probeResolve4(cleanHost, timeoutMs);
+    if (r2.ok) {
+      if (useCache) aliveDomainCache.set(cleanHost, Date.now() + DNS_ALIVE_TTL_MS);
+      return { ok: true };
+    }
+
+    const lk2 = await probeLookup(cleanHost, Math.min(1200, timeoutMs));
+    if (lk2.ok) {
+      if (useCache) aliveDomainCache.set(cleanHost, Date.now() + DNS_ALIVE_TTL_MS);
+      return { ok: true };
+    }
+
+    if (DEFINITE_DNS_DEAD_CODES.has(r2.code) && DEFINITE_DNS_DEAD_CODES.has(lk2.code)) {
+      if (useCache) {
+        deadDomainCache.set(cleanHost, {
+          expiresAt: Date.now() + DNS_DEAD_TTL_MS,
+          errorCode: lk2.code,
+        });
+      }
+      return { ok: false, errorCode: lk2.code, confirmedDead: true };
+    }
+
+    return {
+      ok: false,
+      errorCode: r2.code === 'DNS_TIMEOUT' || lk2.code === 'DNS_TIMEOUT' ? 'DNS_TIMEOUT' : r2.code || lk2.code,
+      confirmedDead: false,
+    };
+  };
+
+  if (!useCache) {
+    return runProbe();
   }
 
-  const probe = new Promise<{ ok: boolean; errorCode?: string }>((resolve) => {
-    let settled = false;
-    let timer: NodeJS.Timeout | undefined;
-    const finish = (res: { ok: boolean; errorCode?: string }) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (!protectedDir) {
-        dnsAliveCache.set(cleanHost, res.ok);
-        if (!res.ok && res.errorCode) dnsErrorCache.set(cleanHost, res.errorCode);
-      }
-      dnsPendingCache.delete(cleanHost);
-      resolve(res);
-    };
-
-    timer = setTimeout(() => {
-      finish({ ok: false, errorCode: 'DNS_TIMEOUT' });
-    }, Math.max(50, timeoutMs));
-
-    dns.promises
-      .lookup(cleanHost)
-      .then(() => finish({ ok: true }))
-      .catch((err: NodeJS.ErrnoException) =>
-        finish({ ok: false, errorCode: err?.code || 'DNS_NOT_RESOLVED' })
-      );
+  const probePromise = runProbe().finally(() => {
+    dnsPendingCache.delete(cleanHost);
   });
+  dnsPendingCache.set(cleanHost, probePromise);
+  return probePromise;
+}
 
-  dnsPendingCache.set(cleanHost, probe);
-  return probe;
+export async function resolveReachableWebsiteUrl(
+  rawUrl: string,
+  timeoutMs = 2000,
+  deps?: DnsCheckDeps
+): Promise<{
+  ok: boolean;
+  resolvedUrl: string;
+  hostname: string;
+  switchedWww: boolean;
+  errorCode?: string;
+  confirmedDead?: boolean;
+}> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return {
+      ok: false,
+      resolvedUrl: rawUrl,
+      hostname: '',
+      switchedWww: false,
+      errorCode: 'INVALID_URL',
+      confirmedDead: true,
+    };
+  }
+
+  const first = await checkHostnameDnsWithTimeout(u.hostname, timeoutMs, deps);
+  if (first.ok) {
+    return {
+      ok: true,
+      resolvedUrl: rawUrl,
+      hostname: u.hostname,
+      switchedWww: false,
+    };
+  }
+
+  const canTryWwwSwap =
+    first.confirmedDead ||
+    (first.errorCode !== undefined && DEFINITE_DNS_DEAD_CODES.has(first.errorCode));
+
+  if (canTryWwwSwap) {
+    const lowerHost = u.hostname.toLowerCase();
+    const altHost = lowerHost.startsWith('www.') ? u.hostname.slice(4) : `www.${u.hostname}`;
+    if (altHost && altHost.includes('.')) {
+      const alt = await checkHostnameDnsWithTimeout(altHost, timeoutMs, deps);
+      if (alt.ok) {
+        u.hostname = altHost;
+        return {
+          ok: true,
+          resolvedUrl: u.toString(),
+          hostname: altHost,
+          switchedWww: true,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    resolvedUrl: rawUrl,
+    hostname: u.hostname,
+    switchedWww: false,
+    errorCode: first.errorCode,
+    confirmedDead: first.confirmedDead,
+  };
 }
 
 async function checkHostDnsAlive(hostname: string, dnsTimeoutMs: number): Promise<boolean> {

@@ -42,6 +42,7 @@ export interface TurboStartInput {
   tv247PaceMode?: Tv247PaceMode;
   useChrome9222?: boolean;
   earlyExitOnEmail?: boolean;
+  contactFirstCrawl?: boolean;
   skipVerification?: boolean;
   deepFetchTvvnDetail?: boolean;
   cddnScanSitemap?: boolean;
@@ -552,6 +553,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   cddnAuthOriginGate.setMode(tv247PaceMode);
   const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
   const earlyExitOnEmail = input.earlyExitOnEmail !== false;
+  const contactFirstCrawl = input.contactFirstCrawl !== false;
   const skipVerification = Boolean(input.skipVerification);
   const useChrome9222 = input.useChrome9222 === true;
   const maxPages = Math.max(1, Math.min(200, input.maxPages ?? 5));
@@ -659,6 +661,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
 
       const result = await crawlSiteWithEarlyExit(site.websiteUrl, {
         earlyExitOnEmail,
+        contactFirstCrawl,
         useChrome9222,
         signal: controller.signal,
       });

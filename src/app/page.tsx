@@ -259,6 +259,7 @@ export default function HomePage() {
         {activeTab === 'companies' && (
           <CompaniesWebsiteTab
             sites={dashboard?.sites ?? []}
+            webDeadCount={funnel.webDeadCount}
             sourceFilter={siteSource}
             regionFilter={siteRegion}
             categoryFilter={siteCategory}
@@ -271,6 +272,8 @@ export default function HomePage() {
             onChangeCategory={setSiteCategory}
             onChangeStatus={setSiteStatus}
             onChangeSearch={setSiteQ}
+            onRefreshDashboard={loadDashboard}
+            onNotify={showNotice}
           />
         )}
 
