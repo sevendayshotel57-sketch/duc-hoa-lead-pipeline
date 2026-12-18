@@ -78,10 +78,32 @@ const DIRECTORY_DOMAINS = [
   'trangvang247.com',
   'trangvangvietnam.com',
   'yellowpages.vn',
+  'yellowpages.com.vn',
+  'niengiamtrangvang.com',
+  'nhungtrangvang.com',
   'trangvang.asia',
   'nganlink.com',
   'khucongnghiep.com.vn',
   'dulieukhucongnghiep.vn',
+  'congdongdoanhnghiep.vn',
+  'cms.congdongdoanhnghiep.vn',
+  'solutions.congdongdoanhnghiep.vn',
+  'wiki.congdongdoanhnghiep.vn',
+];
+
+const BLOCKED_DIRECTORY_EXACT_EMAILS = new Set([
+  'contact@trangvangvietnam.com',
+  'cddoanhnghiepvietnam@gmail.com',
+]);
+
+const BLOCKED_DIRECTORY_EMAIL_DOMAINS = [
+  'trangvang247.com',
+  'trangvangvietnam.com',
+  'yellowpages.vn',
+  'yellowpages.com.vn',
+  'niengiamtrangvang.com',
+  'nhungtrangvang.com',
+  'congdongdoanhnghiep.vn',
 ];
 
 const JOB_PORTAL_DOMAINS = [
@@ -164,8 +186,6 @@ const THIRD_PARTY_CONTENT_DOMAINS: string[] = Array.from(
     ...LEGAL_TAX_REGISTRY_DOMAINS,
     ...PRESS_NEWS_MAGAZINE_DOMAINS,
     ...JOB_PORTAL_DOMAINS,
-    'trangvangvietnam.com',
-    'yellowpages.vn',
     'trangvang.asia',
     'wikipedia.org',
   ])
@@ -720,6 +740,20 @@ export function evaluateEntityEmailCoherence(params: {
   const normalizedCompany = toAsciiSlug(params.companyName || '');
   const companyCompact = normalizedCompany.replace(/\s+/g, '');
 
+  // Priority 0: Blocked system/hotline emails belonging to B2B directories themselves
+  if (
+    BLOCKED_DIRECTORY_EXACT_EMAILS.has(emailLower) ||
+    matchesDomainList(emailDomain, BLOCKED_DIRECTORY_EMAIL_DOMAINS)
+  ) {
+    return {
+      valid: false,
+      severity: 'HARD_MISMATCH',
+      auditBucket: 'CONFIRMED_JUNK',
+      ruleCode: 'DIRECTORY_SYSTEM_EMAIL',
+      reason: 'Email tổng đài / quản trị hệ thống của sàn danh bạ B2B',
+    };
+  }
+
   // Priority 1: CONFIRMED_JUNK (ONLY when the email address itself is press/portal/job-test/agency/placeholder)
   if (PRESS_LOCAL_TOKENS.some((tok) => compactLocal.includes(tok) || localSegments.includes(tok))) {
     const companyIsPress = PRESS_COMPANY_INDICATORS.some((ind) =>
@@ -854,7 +888,10 @@ export function evaluateEntityEmailCoherence(params: {
 
   if (
     (params.emailType === 'GMAIL' || isWebmailOrIsp || params.emailType === 'OTHER_PROVIDER') &&
-    params.foundOrigin !== 'COMPANY_WEBSITE'
+    params.foundOrigin !== 'COMPANY_WEBSITE' &&
+    params.foundOrigin !== 'TV247_DIRECT' &&
+    params.foundOrigin !== 'TVVN_DIRECT' &&
+    params.foundOrigin !== 'CDDN_AUTH_DIRECT'
   ) {
     return {
       valid: true,
@@ -866,8 +903,13 @@ export function evaluateEntityEmailCoherence(params: {
     };
   }
 
-  // Priority 4: Official Company Website SME Gmail or unmatched clean corporate email
-  if (officialDomain && params.foundOrigin === 'COMPANY_WEBSITE') {
+  // Priority 4: Official Company Website or Authenticated Direct Directory Profile
+  if (
+    params.foundOrigin === 'TV247_DIRECT' ||
+    params.foundOrigin === 'TVVN_DIRECT' ||
+    params.foundOrigin === 'CDDN_AUTH_DIRECT' ||
+    (officialDomain && params.foundOrigin === 'COMPANY_WEBSITE')
+  ) {
     return {
       valid: true,
       severity: 'OK',

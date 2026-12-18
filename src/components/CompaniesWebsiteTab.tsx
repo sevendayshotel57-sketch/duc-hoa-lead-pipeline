@@ -7,12 +7,14 @@ import { ExternalLinkIcon } from '@/components/Icons';
 
 interface CompaniesWebsiteTabProps {
   sites: BusinessSiteData[];
+  sourceFilter: string;
   regionFilter: string;
   categoryFilter: string;
   statusFilter: string;
   searchQuery: string;
   regionOptions: string[];
   categoryOptions: string[];
+  onChangeSource: (v: string) => void;
   onChangeRegion: (v: string) => void;
   onChangeCategory: (v: string) => void;
   onChangeStatus: (v: string) => void;
@@ -31,12 +33,14 @@ const SITE_STATUS_KEYS = [
 
 export function CompaniesWebsiteTab({
   sites,
+  sourceFilter,
   regionFilter,
   categoryFilter,
   statusFilter,
   searchQuery,
   regionOptions,
   categoryOptions,
+  onChangeSource,
   onChangeRegion,
   onChangeCategory,
   onChangeStatus,
@@ -51,7 +55,7 @@ export function CompaniesWebsiteTab({
       </div>
 
       {/* Filters */}
-      <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
         <input
           type="text"
           value={searchQuery}
@@ -59,6 +63,18 @@ export function CompaniesWebsiteTab({
           placeholder={UI_CONFIG.companies.searchPlaceholder}
           className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-base text-[#0F172A] sm:text-sm"
         />
+
+        <select
+          value={sourceFilter}
+          onChange={(e) => onChangeSource(e.target.value)}
+          className="min-h-[44px] rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+        >
+          {UI_CONFIG.companies.sourceOptions.map((opt) => (
+            <option key={opt.code} value={opt.code}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
 
         <select
           value={regionFilter}
@@ -139,7 +155,15 @@ export function CompaniesWebsiteTab({
                 return (
                   <tr key={site.id} className="align-top hover:bg-slate-50">
                     <td className="px-3 py-3">
-                      <div className="font-semibold text-[#0F172A]">{site.companyName}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#0F172A]">{site.companyName}</span>
+                        {site.sourceDirectory && (
+                          <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                            {UI_CONFIG.companies.sourceDirectoryLabels[site.sourceDirectory] ||
+                              site.sourceDirectory}
+                          </span>
+                        )}
+                      </div>
                       {site.phone && <div className="mt-0.5 text-slate-600">{site.phone}</div>}
                       {site.address && (
                         <div className="mt-0.5 max-w-xs text-[11px] text-slate-500">

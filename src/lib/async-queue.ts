@@ -1109,6 +1109,19 @@ export class Tv247OriginGate {
   private nextAllowedLaunchAt = 0;
   private throttledUntilMs = 0;
   private uaCursor = 0;
+  private readonly paceConfig: Record<
+    Tv247PaceMode,
+    { concurrency: number; minDelayMs: number; maxDelayMs: number }
+  >;
+
+  constructor(
+    paceConfig: Record<
+      Tv247PaceMode,
+      { concurrency: number; minDelayMs: number; maxDelayMs: number }
+    > = TV247_PACE_CONFIG
+  ) {
+    this.paceConfig = paceConfig;
+  }
 
   setMode(mode: Tv247PaceMode): void {
     this.mode = mode;
@@ -1135,11 +1148,11 @@ export class Tv247OriginGate {
 
   getEffectiveConcurrency(): number {
     if (this.isThrottled()) return 1;
-    return TV247_PACE_CONFIG[this.mode].concurrency;
+    return this.paceConfig[this.mode].concurrency;
   }
 
   getEffectiveDelayRange(): { minDelayMs: number; maxDelayMs: number } {
-    const base = TV247_PACE_CONFIG[this.mode];
+    const base = this.paceConfig[this.mode];
     if (this.isThrottled()) {
       return {
         minDelayMs: base.minDelayMs * 2,
@@ -1229,11 +1242,27 @@ export class Tv247OriginGate {
 
 const globalForTv247Gate = globalThis as unknown as {
   __tv247OriginGate?: Tv247OriginGate;
+  __tvvnOriginGate?: Tv247OriginGate;
+  __cddnAuthOriginGate?: Tv247OriginGate;
 };
 
 export const tv247OriginGate: Tv247OriginGate =
   globalForTv247Gate.__tv247OriginGate ??
   (globalForTv247Gate.__tv247OriginGate = new Tv247OriginGate());
+
+export const tvvnOriginGate: Tv247OriginGate =
+  globalForTv247Gate.__tvvnOriginGate ??
+  (globalForTv247Gate.__tvvnOriginGate = new Tv247OriginGate({
+    SINGLE_MACHINE: { concurrency: 2, minDelayMs: 450, maxDelayMs: 850 },
+    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1700 },
+  }));
+
+export const cddnAuthOriginGate: Tv247OriginGate =
+  globalForTv247Gate.__cddnAuthOriginGate ??
+  (globalForTv247Gate.__cddnAuthOriginGate = new Tv247OriginGate({
+    SINGLE_MACHINE: { concurrency: 2, minDelayMs: 900, maxDelayMs: 1500 },
+    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1800 },
+  }));
 
 async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return;
@@ -1275,6 +1304,8 @@ export interface FetchTv247ResilientOptions {
   retryDelaysMs?: number[];
   minGateDelayOverrideMs?: number;
   maxGateDelayOverrideMs?: number;
+  cookieHeader?: string;
+  userAgent?: string;
   signal?: AbortSignal;
   headers?: Record<string, string>;
   onRetryLog?: (msg: string) => void;
@@ -1286,15 +1317,9 @@ export interface Tv247ResilientResult extends FastFetchResult {
   usedConnectionClose: boolean;
 }
 
-/**
- * Dedicated resilient HTTP fetcher for trangvang247.com:
- * - Routes every attempt strictly through tv247OriginGate.
- * - Uses Chrome Windows headers + 12000ms header timeout.
- * - On 500/502/503/504/429/520-524 or ECONNRESET: notifies adaptive throttling,
- *   forces Connection: close (disabling Keep-Alive pool), and retries up to 4 times
- *   with Exponential Backoff + Jitter.
- */
-export async function fetchTv247Resilient(
+async function fetchWithOriginGateResilient(
+  gate: Tv247OriginGate,
+  sourceTag: string,
   url: string,
   options: FetchTv247ResilientOptions = {}
 ): Promise<Tv247ResilientResult> {
@@ -1316,7 +1341,7 @@ export async function fetchTv247Resilient(
     body: '',
     bytesRead: 0,
     elapsedMs: 0,
-    error: 'Không nhận được phản hồi từ trangvang247.com',
+    error: `Không nhận được phản hồi từ ${sourceTag}`,
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -1332,7 +1357,20 @@ export async function fetchTv247Resilient(
     attempts += 1;
 
     try {
-      lastResult = await tv247OriginGate.schedule(
+      const requestHeaders: Record<string, string> = {
+        'User-Agent': options.userAgent?.trim() || gate.nextUserAgent(),
+        Accept: options.expectJson
+          ? 'application/json, text/plain, */*'
+          : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8',
+        'Cache-Control': 'no-cache',
+        ...options.headers,
+      };
+      if (options.cookieHeader?.trim()) {
+        requestHeaders.Cookie = options.cookieHeader.trim();
+      }
+
+      lastResult = await gate.schedule(
         () =>
           fastFetchHtml(url, {
             dnsTimeoutMs,
@@ -1344,15 +1382,7 @@ export async function fetchTv247Resilient(
             skipNonHtmlContentType: false,
             forceCloseConnection,
             signal: options.signal,
-            headers: {
-              'User-Agent': tv247OriginGate.nextUserAgent(),
-              Accept: options.expectJson
-                ? 'application/json, text/plain, */*'
-                : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-              'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8',
-              'Cache-Control': 'no-cache',
-              ...options.headers,
-            },
+            headers: requestHeaders,
           }),
         {
           signal: options.signal,
@@ -1396,7 +1426,7 @@ export async function fetchTv247Resilient(
     }
 
     upstreamOverloaded = true;
-    tv247OriginGate.notifyUpstreamOverload();
+    gate.notifyUpstreamOverload();
 
     if (attempt < maxRetries) {
       const waitMs = options.retryDelaysMs
@@ -1406,7 +1436,7 @@ export async function fetchTv247Resilient(
 
       options.onRetryLog?.(
         formatTimeLog(
-          `[TV247 HTTP ${lastResult.status || 'RESET'}] Thử lại lần ${attempt + 1}/${maxRetries} với Connection: close sau ${Math.round(waitMs / 100) / 10}s (giảm Làn 1 về 1 luồng).`
+          `[${sourceTag} HTTP ${lastResult.status || 'RESET'}] Thử lại lần ${attempt + 1}/${maxRetries} với Connection: close sau ${Math.round(waitMs / 100) / 10}s (giảm Làn 1 về 1 luồng).`
         )
       );
 
@@ -1420,6 +1450,33 @@ export async function fetchTv247Resilient(
     upstreamOverloaded,
     usedConnectionClose,
   };
+}
+
+/**
+ * Dedicated resilient HTTP fetcher for trangvang247.com:
+ * - Routes every attempt strictly through tv247OriginGate.
+ * - On 500/502/503/504/429/520-524 or ECONNRESET: notifies adaptive throttling,
+ *   forces Connection: close, and retries with Exponential Backoff + Jitter.
+ */
+export async function fetchTv247Resilient(
+  url: string,
+  options: FetchTv247ResilientOptions = {}
+): Promise<Tv247ResilientResult> {
+  return fetchWithOriginGateResilient(tv247OriginGate, 'TV247', url, options);
+}
+
+export async function fetchTvvnResilient(
+  url: string,
+  options: FetchTv247ResilientOptions = {}
+): Promise<Tv247ResilientResult> {
+  return fetchWithOriginGateResilient(tvvnOriginGate, 'TVVN', url, options);
+}
+
+export async function fetchCddnResilient(
+  url: string,
+  options: FetchTv247ResilientOptions = {}
+): Promise<Tv247ResilientResult> {
+  return fetchWithOriginGateResilient(cddnAuthOriginGate, 'VBC', url, options);
 }
 
 export async function fetchTv247JsonResilient<T>(

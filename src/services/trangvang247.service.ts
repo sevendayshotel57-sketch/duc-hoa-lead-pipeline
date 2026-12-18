@@ -302,10 +302,18 @@ export async function syncTaxonomyFromTrangVang247(): Promise<{
 }
 
 export async function getTaxonomyGrouped() {
-  let items = await prisma.taxonomyItem.findMany();
+  let items = await prisma.taxonomyItem.findMany({
+    where: {
+      NOT: [{ code: { startsWith: 'TVVN_' } }, { code: { startsWith: 'CDDN_' } }],
+    },
+  });
   if (items.length === 0) {
     await syncTaxonomyFromTrangVang247().catch(() => {});
-    items = await prisma.taxonomyItem.findMany();
+    items = await prisma.taxonomyItem.findMany({
+      where: {
+        NOT: [{ code: { startsWith: 'TVVN_' } }, { code: { startsWith: 'CDDN_' } }],
+      },
+    });
   }
 
   const priorityRank = new Map<string, number>(

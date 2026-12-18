@@ -109,7 +109,7 @@ export function LiveGmailsExportTab({
   // Google Gemini API Audit state
   const [geminiConfig, setGeminiConfig] = useState<GeminiConfigStatus | null>(null);
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
-  const [selectedGeminiModel, setSelectedGeminiModel] = useState('');
+  const [selectedGeminiModel, setSelectedGeminiModel] = useState('AUTO');
   const [availableGeminiModels, setAvailableGeminiModels] = useState<string[]>([]);
   const [testingGemini, setTestingGemini] = useState(false);
   const [geminiTestFeedback, setGeminiTestFeedback] = useState<{
@@ -369,7 +369,8 @@ export function LiveGmailsExportTab({
         body: JSON.stringify({
           action: 'TEST_CONNECTION',
           apiKey: candidate || undefined,
-          preferredModel: selectedGeminiModel || undefined,
+          preferredModel:
+            selectedGeminiModel && selectedGeminiModel !== 'AUTO' ? selectedGeminiModel : undefined,
         }),
       });
       const data = (await res.json()) as {
@@ -397,7 +398,7 @@ export function LiveGmailsExportTab({
         keyPreview: data.keyPreview || data.maskedKey || null,
         maskedKey: data.maskedKey || data.keyPreview || null,
         source: 'DB',
-        preferredModel: data.activeModel || data.selectedModel || 'gemini-3.8-flash',
+        preferredModel: data.activeModel || data.selectedModel || 'gemini-3.5-flash-lite',
         availableModels: nextAvailable,
       };
       setGeminiConfig(nextConfig);
@@ -453,7 +454,7 @@ export function LiveGmailsExportTab({
 
     try {
       while (!googleVerifyStopRef.current) {
-        const nextSliceIds = queueIds ? queueIds.splice(0, 10) : undefined;
+        const nextSliceIds = queueIds ? queueIds.splice(0, 20) : undefined;
         if (queueIds && (!nextSliceIds || nextSliceIds.length === 0)) {
           break;
         }
@@ -464,9 +465,12 @@ export function LiveGmailsExportTab({
           body: JSON.stringify({
             action: 'VERIFY_BATCH',
             apiKey: candidateKey || undefined,
-            preferredModel: selectedGeminiModel || undefined,
+            preferredModel:
+              selectedGeminiModel && selectedGeminiModel !== 'AUTO'
+                ? selectedGeminiModel
+                : undefined,
             ids: nextSliceIds,
-            limit: 10,
+            limit: 20,
             enableWebSearch: enableGoogleWebSearch,
             fallbackNoSearch: useNoSearchFallback,
           }),
@@ -488,6 +492,9 @@ export function LiveGmailsExportTab({
           okCount += data.verifiedOkCount;
           renameCount += data.suggestRenameCount;
           junkCount += data.confirmedJunkCount;
+          appendGoogleLogs([
+            `[LÔ] Model: ${data.usedModel} | Đã xử lý +${data.processedCount} (Khớp +${data.verifiedOkCount}, Đổi tên +${data.suggestRenameCount}, Rác +${data.confirmedJunkCount}) | Còn chờ: ${data.remainingNeedsCheck}`,
+          ]);
           const pct = Math.min(100, Math.round((doneTotal / Math.max(1, totalToCheck)) * 100));
           setGoogleVerifyProgress({
             done: doneTotal,
@@ -503,14 +510,20 @@ export function LiveGmailsExportTab({
 
         if (data.rateLimited) {
           consecutiveRateLimits += 1;
+          if (consecutiveRateLimits >= 4) {
+            appendGoogleLogs([
+              '[DỪNG AN TOÀN] Đã chạm giới hạn hạn mức 4 lần liên tiếp (có thể hết quota ngày trên khóa API). Dừng vòng lặp tại đây, bạn có thể chạy tiếp sau hoặc đổi khóa API khác.',
+            ]);
+            break;
+          }
           const waitSec = data.retryAfterSeconds || 15;
           appendGoogleLogs([
-            `[HẠN MỨC 429] Đếm ngược ${waitSec} giây trước khi thử lại (lần ${consecutiveRateLimits})...`,
+            `[HẠN MỨC 429] Đếm ngược ${waitSec} giây trước khi tự động chạy tiếp (lần ${consecutiveRateLimits}/4)...`,
           ]);
           if (consecutiveRateLimits >= 2) {
             useNoSearchFallback = true;
             appendGoogleLogs([
-              '[TỰ ĐỘNG HẠ BẬC] Chuyển sang Phân tích Ngữ nghĩa Gemini thuần cho lô kế tiếp để không bị nghẽn quota Search.',
+              '[TỰ ĐỘNG HẠ BẬC] Chuyển sang Phân tích Ngữ nghĩa Gemini 3.x thuần cho lô kế tiếp để không bị nghẽn quota Search.',
             ]);
           }
           // Re-queue slice IDs if queueIds mode had uncompleted rows
@@ -1177,7 +1190,7 @@ export function LiveGmailsExportTab({
                   onChange={(e) => setSelectedGeminiModel(e.target.value)}
                   className="min-h-[42px] max-w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] disabled:opacity-50 sm:max-w-[300px] sm:text-sm"
                 >
-                  <option value="">{UI_CONFIG.dataAudit.googleApi.autoModelOption}</option>
+                  <option value="AUTO">{UI_CONFIG.dataAudit.googleApi.autoModelOption}</option>
                   {availableGeminiModels.map((modelName) => (
                     <option key={modelName} value={modelName}>
                       {modelName}

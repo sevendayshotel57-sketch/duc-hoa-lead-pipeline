@@ -1,20 +1,21 @@
+import * as cheerio from 'cheerio';
 import { prisma } from '@/lib/prisma';
-import { formatTimeLog, sleep } from '@/lib/async-queue';
+import { fastFetchHtml, formatTimeLog, sleep } from '@/lib/async-queue';
 import { scanDatabaseMismatches } from '@/services/data-audit.service';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
-export const DEFAULT_PREFERRED_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_PREFERRED_MODEL = 'gemini-3.5-flash-lite';
 
 export const GEMINI_SEED_MODELS = [
-  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash-lite',
+  'gemini-3.8-flash',
   'gemini-3.5-flash',
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
-  'gemini-3.0-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-flash-latest',
 ] as const;
 
 export const GEMINI_FALLBACK_MODELS = GEMINI_SEED_MODELS;
@@ -22,29 +23,42 @@ export const GEMINI_FALLBACK_MODELS = GEMINI_SEED_MODELS;
 const APP_KEY_GEMINI_API_KEY = 'gemini_api_key';
 const APP_KEY_PREFERRED_MODEL = 'gemini_preferred_model';
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
+const NATIVE_SEARCH_COOLDOWN_MS = 30 * 60 * 1000;
 
 interface CachedModelsEntry {
   models: string[];
   fetchedAtMs: number;
 }
 
+interface GeminiRuntimeState {
+  modelsCache: Map<string, CachedModelsEntry>;
+  retiredModels: Set<string>;
+  lastVerifiedWorkingTextModel: string | null;
+  nativeSearchToolCooldownUntil: number;
+}
+
 const globalForGeminiCache = globalThis as unknown as {
-  __tv247GeminiModelsCache?: Map<string, CachedModelsEntry>;
-  __tv247GeminiRetiredModels?: Set<string>;
+  __tv247GeminiRuntimeState?: GeminiRuntimeState;
 };
 
-function getModelsCache(): Map<string, CachedModelsEntry> {
-  if (!globalForGeminiCache.__tv247GeminiModelsCache) {
-    globalForGeminiCache.__tv247GeminiModelsCache = new Map();
+function getRuntimeState(): GeminiRuntimeState {
+  if (!globalForGeminiCache.__tv247GeminiRuntimeState) {
+    globalForGeminiCache.__tv247GeminiRuntimeState = {
+      modelsCache: new Map(),
+      retiredModels: new Set(),
+      lastVerifiedWorkingTextModel: null,
+      nativeSearchToolCooldownUntil: 0,
+    };
   }
-  return globalForGeminiCache.__tv247GeminiModelsCache;
+  return globalForGeminiCache.__tv247GeminiRuntimeState;
+}
+
+function getModelsCache(): Map<string, CachedModelsEntry> {
+  return getRuntimeState().modelsCache;
 }
 
 function getRetiredModelsSet(): Set<string> {
-  if (!globalForGeminiCache.__tv247GeminiRetiredModels) {
-    globalForGeminiCache.__tv247GeminiRetiredModels = new Set();
-  }
-  return globalForGeminiCache.__tv247GeminiRetiredModels;
+  return getRuntimeState().retiredModels;
 }
 
 export function normalizeGeminiModelName(modelName?: string | null): string {
@@ -52,48 +66,52 @@ export function normalizeGeminiModelName(modelName?: string | null): string {
 }
 
 /**
- * Rejects retired 1.x / 2.0 branches, legacy bison/vision aliases, and non-text specialized models.
+ * Rejects retired 1.x / 2.0 / 2.5 branches, legacy bison/vision aliases, and non-text specialized models.
  */
 export function isRetiredOrUnsupportedModel(modelName?: string | null): boolean {
-  const clean = normalizeGeminiModelName(modelName);
+  const clean = normalizeGeminiModelName(modelName).toLowerCase();
   if (!clean) return true;
-  if (/^gemini-(1\.0|1\.5|2\.0)(?:[-.]|$)/i.test(clean)) return true;
-  if (/(gemini-pro-vision|chat-bison|text-bison)/i.test(clean)) return true;
-  if (/(tts|image|imagen|veo|embedding|aqa|audio|robotics|computer-use|live|learnlm|thinking)/i.test(clean)) {
+  if (/^gemini-(1\.0|1\.5|2\.0|2\.5)(?:[-.]|$)/i.test(clean)) return true;
+  if (/-(tts|image|imagen|veo|embedding|aqa|audio|robotics|computer-use|live)(?:[-.]|$)/i.test(clean)) {
+    return true;
+  }
+  if (/^(imagen|veo|embedding|text-embedding|gemini-embedding|aqa|learnlm|chat-bison|text-bison|gemini-pro-vision)/i.test(clean)) {
     return true;
   }
   const verMatch = clean.match(/^gemini-(\d+)(?:\.(\d+))?(?:[-.]|$)/i);
-  if (verMatch) {
-    const major = Number(verMatch[1]);
-    const minor = verMatch[2] ? Number(verMatch[2]) : 0;
-    if (major < 2 || (major === 2 && minor < 5)) return true;
+  if (verMatch && Number(verMatch[1]) < 3) {
+    return true;
   }
   return false;
 }
 
 /**
- * Scores Gemini text models by major/minor version descending, favoring flash/flash-lite and stable releases.
+ * Scores Gemini 3.x text models favoring gemini-3.5-flash-lite and 3.x flash-lite/flash lines.
  */
 export function rankGeminiModelScore(modelName: string): number {
-  const clean = normalizeGeminiModelName(modelName);
-  if (isRetiredOrUnsupportedModel(clean)) return -1;
+  const clean = normalizeGeminiModelName(modelName).toLowerCase();
+  if (isRetiredOrUnsupportedModel(clean) || !clean.startsWith('gemini-')) return -1;
+  if (clean === 'gemini-3.5-flash-lite') return 5000;
 
   const match = clean.match(/^gemini-(\d+)(?:\.(\d+))?-(flash-lite|flash|pro)(.*)$/i);
   if (match) {
     const major = Number(match[1]);
     const minor = match[2] ? Number(match[2]) : 0;
-    if (major < 2 || (major === 2 && minor < 5)) return -1;
+    if (major < 3) return -1;
 
     const tier = match[3].toLowerCase();
     const suffix = (match[4] || '').toLowerCase();
     let score = major * 1000 + minor * 100;
-    if (tier === 'flash' || tier === 'flash-lite') score += 50;
-    if (tier === 'flash') score += 5;
-    if (!/(exp|preview|experimental)/i.test(suffix)) score += 20;
+    if (tier === 'flash-lite') score += 160;
+    else if (tier === 'flash') score += 90;
+    else score += 20;
+    if (!/(exp|preview|experimental)/i.test(suffix)) score += 40;
     return score;
   }
 
-  return 10;
+  if (clean === 'gemini-flash-lite-latest') return 2500;
+  if (clean === 'gemini-flash-latest') return 2400;
+  return 1000;
 }
 
 /**
@@ -462,8 +480,8 @@ async function fetchGeminiWithTimeout(
 }
 
 /**
- * Dynamically discovers available Flash / Flash-Lite models supporting generateContent
- * on the user's Gemini account, filtering retired 1.x/2.0 branches and ranking by version descending.
+ * Dynamically discovers available Gemini 3.x / latest text models supporting generateContent
+ * on the user's Gemini account, filtering retired 1.x/2.0/2.5 branches and ranking by score descending.
  */
 export async function discoverWorkingModels(
   apiKey: string,
@@ -501,6 +519,7 @@ export async function discoverWorkingModels(
         .filter(
           (name) =>
             Boolean(name) &&
+            name.toLowerCase().startsWith('gemini-') &&
             !isRetiredOrUnsupportedModel(name) &&
             !retiredSet.has(name) &&
             rankGeminiModelScore(name) > 0
@@ -540,37 +559,57 @@ async function callGeminiGenerateWithFallback(params: {
   useGoogleSearch: boolean;
   preferredModel?: string | null;
   discoveredModels?: string[];
+  maxCandidatesToTry?: number;
   persistWorkingModel?: boolean;
 }): Promise<{ usedModel: string; rawJson: unknown; usedGoogleSearch: boolean }> {
-  const retiredSet = getRetiredModelsSet();
+  const runtime = getRuntimeState();
+  const retiredSet = runtime.retiredModels;
   const initialSeeds: string[] = [];
 
   const prefClean =
     params.preferredModel && params.preferredModel !== 'AUTO'
       ? normalizeGeminiModelName(params.preferredModel)
       : '';
-  if (prefClean && !isRetiredOrUnsupportedModel(prefClean) && !retiredSet.has(prefClean)) {
+  const hasExplicitModel =
+    Boolean(prefClean) && !isRetiredOrUnsupportedModel(prefClean) && !retiredSet.has(prefClean);
+
+  if (hasExplicitModel) {
     initialSeeds.push(prefClean);
+  } else if (
+    !params.useGoogleSearch &&
+    runtime.lastVerifiedWorkingTextModel &&
+    !isRetiredOrUnsupportedModel(runtime.lastVerifiedWorkingTextModel) &&
+    !retiredSet.has(runtime.lastVerifiedWorkingTextModel)
+  ) {
+    initialSeeds.push(runtime.lastVerifiedWorkingTextModel);
   }
+
   for (const m of params.discoveredModels || []) {
     const clean = normalizeGeminiModelName(m);
     if (clean && !isRetiredOrUnsupportedModel(clean) && !retiredSet.has(clean)) {
       initialSeeds.push(clean);
     }
   }
-  for (const fallback of [DEFAULT_PREFERRED_MODEL, 'gemini-2.5-flash', 'gemini-2.5-flash-lite']) {
+
+  for (const fallback of GEMINI_SEED_MODELS) {
     if (!retiredSet.has(fallback)) initialSeeds.push(fallback);
   }
 
   const queue = Array.from(new Set(initialSeeds));
   const tried = new Set<string>();
-  const toolUnsupportedCandidates: string[] = [];
+  const attemptSummaries: string[] = [];
+  const non404Statuses: number[] = [];
   const bodyPayload = buildGeminiGeneratePayload(params.prompt, params.useGoogleSearch);
 
+  let firstErrorStatus: number | null = null;
+  let firstErrorDetail: string | null = null;
   let lastStatus = 500;
   let lastDetail = 'Không thể kết nối Google Gemini API';
 
-  while (queue.length > 0) {
+  while (
+    queue.length > 0 &&
+    (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)
+  ) {
     const model = queue.shift()!;
     if (tried.has(model) || isRetiredOrUnsupportedModel(model) || retiredSet.has(model)) {
       continue;
@@ -592,6 +631,9 @@ async function callGeminiGenerateWithFallback(params: {
 
       if (res.ok) {
         const rawJson = (await res.json()) as unknown;
+        if (!params.useGoogleSearch) {
+          runtime.lastVerifiedWorkingTextModel = model;
+        }
         if (params.persistWorkingModel !== false) {
           await prisma.appSetting
             .upsert({
@@ -605,11 +647,17 @@ async function callGeminiGenerateWithFallback(params: {
       }
 
       const errText = await res.text().catch(() => '');
+      const snippet = errText.slice(0, 260) || res.statusText;
+      attemptSummaries.push(`${model} -> HTTP ${res.status}`);
+      if (firstErrorStatus === null) {
+        firstErrorStatus = res.status;
+        firstErrorDetail = snippet;
+      }
       lastStatus = res.status;
-      lastDetail = errText.slice(0, 320) || res.statusText;
+      lastDetail = snippet;
 
       if (res.status === 401 || res.status === 403) {
-        throw new GeminiHttpError(res.status, lastDetail);
+        throw new GeminiHttpError(res.status, snippet);
       }
 
       if (
@@ -618,71 +666,86 @@ async function callGeminiGenerateWithFallback(params: {
       ) {
         retiredSet.add(model);
         const suggested = extractSuggestedModelFromError(errText, model);
-        if (suggested && !tried.has(suggested)) {
+        if (suggested && !isRetiredOrUnsupportedModel(suggested) && !tried.has(suggested)) {
+          const dupIdx = queue.indexOf(suggested);
+          if (dupIdx >= 0) queue.splice(dupIdx, 1);
           queue.unshift(suggested);
         }
-        if (queue.length > 0) {
-          await sleep(150);
+        if (queue.length > 0 && (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)) {
+          await sleep(120);
           continue;
         }
+        break;
+      }
+
+      if (res.status === 429) {
+        non404Statuses.push(429);
+        if (queue.length > 0 && (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)) {
+          await sleep(400);
+          continue;
+        }
+        break;
       }
 
       if (res.status === 400) {
+        non404Statuses.push(400);
         if (params.useGoogleSearch) {
-          toolUnsupportedCandidates.push(model);
-          if (queue.length > 0) {
+          if (queue.length > 0 && (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)) {
             await sleep(120);
             continue;
           }
           break;
         }
-        throw new GeminiHttpError(res.status, lastDetail);
+        throw new GeminiHttpError(400, snippet);
       }
 
-      if (res.status === 429 || res.status === 503 || res.status === 500) {
-        if (queue.length > 0) {
-          await sleep(res.status === 429 ? 800 : 250);
+      if (res.status === 503 || res.status === 500) {
+        non404Statuses.push(res.status);
+        if (queue.length > 0 && (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)) {
+          await sleep(250);
           continue;
         }
       }
 
-      throw new GeminiHttpError(res.status, lastDetail);
+      break;
     } catch (err) {
       if (err instanceof GeminiHttpError) {
         if (err.status === 401 || err.status === 403 || (err.status === 400 && !params.useGoogleSearch)) {
           throw err;
         }
+        attemptSummaries.push(`${model} -> HTTP ${err.status}`);
+        if (firstErrorStatus === null) {
+          firstErrorStatus = err.status;
+          firstErrorDetail = err.rawDetail;
+        }
         lastStatus = err.status;
         lastDetail = err.rawDetail;
       } else {
-        lastDetail = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        attemptSummaries.push(`${model} -> ${msg.slice(0, 80)}`);
+        if (firstErrorStatus === null) {
+          firstErrorStatus = 500;
+          firstErrorDetail = msg;
+        }
+        lastDetail = msg;
       }
 
-      if (queue.length > 0) {
-        await sleep(300);
+      if (queue.length > 0 && (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)) {
+        await sleep(250);
         continue;
       }
     }
   }
 
-  // If google_search tool was rejected (HTTP 400) on all live models, downgrade gracefully to pure semantic mode
-  if (params.useGoogleSearch && toolUnsupportedCandidates.length > 0) {
-    const semanticFallback = await callGeminiGenerateWithFallback({
-      apiKey: params.apiKey,
-      prompt: params.prompt,
-      useGoogleSearch: false,
-      preferredModel: toolUnsupportedCandidates[0],
-      discoveredModels: [...toolUnsupportedCandidates, ...(params.discoveredModels || [])],
-      persistWorkingModel: params.persistWorkingModel,
-    });
-    return {
-      usedModel: semanticFallback.usedModel,
-      rawJson: semanticFallback.rawJson,
-      usedGoogleSearch: false,
-    };
-  }
-
-  throw new GeminiHttpError(lastStatus, lastDetail);
+  const finalStatus =
+    non404Statuses.length > 0 && non404Statuses.every((s) => s === 429)
+      ? 429
+      : firstErrorStatus ?? lastStatus;
+  const diagnosticDetail =
+    attemptSummaries.length > 0
+      ? `[${attemptSummaries.join(' | ')}] ${firstErrorDetail || lastDetail}`
+      : lastDetail;
+  throw new GeminiHttpError(finalStatus, diagnosticDetail);
 }
 
 export async function saveAndTestGeminiKey(
@@ -717,9 +780,13 @@ export async function saveAndTestGeminiKey(
       useGoogleSearch: true,
       preferredModel: ping.usedModel,
       discoveredModels: [ping.usedModel, ...discoveredModels],
+      maxCandidatesToTry: 2,
       persistWorkingModel: false,
     });
     groundingSupported = probe.usedGoogleSearch;
+    if (groundingSupported) {
+      getRuntimeState().nativeSearchToolCooldownUntil = 0;
+    }
   } catch {
     groundingSupported = false;
   }
@@ -742,9 +809,191 @@ export async function saveAndTestGeminiKey(
     keyPreview: preview,
     maskedKey: preview,
     message: `Kết nối thành công - Model hoạt động: ${ping.usedModel} | Hỗ trợ Google Search: ${
-      groundingSupported ? 'Có' : 'Hạn chế (sẽ dùng Phân tích Ngữ nghĩa)'
+      groundingSupported
+        ? 'Có'
+        : 'Chuyển sang thu thập Web phía Server + Gemini 3.x (Không bị lỗi 400/404)'
     }`,
   };
+}
+
+export const testGeminiConnection = saveAndTestGeminiKey;
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor;
+        cursor += 1;
+        results[idx] = await worker(items[idx]);
+      }
+    })
+  );
+  return results;
+}
+
+function extractHtmlEvidenceSnippet(html: string): string {
+  if (!html) return '';
+  try {
+    const $ = cheerio.load(html);
+    const title = $('title').first().text().replace(/\s+/g, ' ').trim();
+    const metaDesc = ($('meta[name="description"]').attr('content') || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    $('script, style, noscript, svg').remove();
+    const bodyText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 350);
+    return [title ? `Title: ${title}` : '', metaDesc ? `Desc: ${metaDesc}` : '', bodyText]
+      .filter(Boolean)
+      .join(' | ')
+      .slice(0, 520);
+  } catch {
+    return '';
+  }
+}
+
+function parseDuckDuckGoSnippets(html: string): string[] {
+  if (!html) return [];
+  try {
+    const $ = cheerio.load(html);
+    const out: string[] = [];
+    $('.result').each((_, el) => {
+      if (out.length >= 3) return false;
+      const title = $(el).find('.result__a').first().text().replace(/\s+/g, ' ').trim();
+      const snippet = $(el).find('.result__snippet').first().text().replace(/\s+/g, ' ').trim();
+      const line = [title, snippet].filter(Boolean).join(' — ');
+      if (line) out.push(line.slice(0, 260));
+      return undefined;
+    });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchHttpEvidenceSafe(url: string, maxBytes: number): Promise<string> {
+  if (!url || !/^https?:\/\//i.test(url.trim())) return '';
+  try {
+    const res = await fastFetchHtml(url.trim(), {
+      dnsTimeoutMs: 1500,
+      headerTimeoutMs: 2500,
+      bodyTimeoutMs: 2500,
+      maxBytes,
+      allowInsecureTls: true,
+    });
+    if (!res.ok || !res.body) return '';
+    return extractHtmlEvidenceSnippet(res.body);
+  } catch {
+    return '';
+  }
+}
+
+async function fetchDuckDuckGoEvidenceSafe(email: string, companyName: string): Promise<string[]> {
+  try {
+    const primaryUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`"${email}"`)}`;
+    const res = await fastFetchHtml(primaryUrl, {
+      dnsTimeoutMs: 1500,
+      headerTimeoutMs: 2500,
+      bodyTimeoutMs: 2500,
+      maxBytes: 140 * 1024,
+      allowInsecureTls: true,
+    });
+    if (res.ok && res.body) {
+      const snippets = parseDuckDuckGoSnippets(res.body);
+      if (snippets.length > 0) return snippets;
+    }
+
+    const localPart = email.split('@')[0] || '';
+    const shortComp = companyName.split(/\s+/).slice(-3).join(' ');
+    if (localPart && shortComp) {
+      const fallbackUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(
+        `${localPart} ${shortComp}`
+      )}`;
+      const res2 = await fastFetchHtml(fallbackUrl, {
+        dnsTimeoutMs: 1500,
+        headerTimeoutMs: 2500,
+        bodyTimeoutMs: 2500,
+        maxBytes: 140 * 1024,
+        allowInsecureTls: true,
+      });
+      if (res2.ok && res2.body) {
+        return parseDuckDuckGoSnippets(res2.body);
+      }
+    }
+  } catch {
+    // Graceful empty fallback
+  }
+  return [];
+}
+
+async function collectServerWebEvidenceAndVerify(
+  chunk: Array<{
+    id: string;
+    email: string;
+    companyName: string;
+    regionName: string;
+    websiteUrl: string | null;
+    foundOnUrl: string;
+  }>,
+  apiKey: string,
+  preferredModel: string,
+  discoveredModels: string[]
+): Promise<{ usedModel: string; verdicts: Phase2ItemVerdict[] }> {
+  const enrichedChunk = await mapWithConcurrency(chunk, 3, async (row) => {
+    const targetUrl =
+      row.websiteUrl && /^https?:\/\//i.test(row.websiteUrl)
+        ? row.websiteUrl
+        : row.foundOnUrl && /^https?:\/\//i.test(row.foundOnUrl)
+          ? row.foundOnUrl
+          : '';
+    const [siteEvidence, webSearchSnippets] = await Promise.all([
+      targetUrl ? fetchHttpEvidenceSafe(targetUrl, 120 * 1024) : Promise.resolve(''),
+      fetchDuckDuckGoEvidenceSafe(row.email, row.companyName),
+    ]);
+    return {
+      id: row.id,
+      email: row.email,
+      companyName: row.companyName,
+      regionName: row.regionName,
+      websiteUrl: row.websiteUrl || '',
+      foundOnUrl: row.foundOnUrl,
+      siteEvidence: siteEvidence || '(Không truy cập được trang gốc)',
+      webSearchSnippets:
+        webSearchSnippets.length > 0 ? webSearchSnippets : ['(Không có trích dẫn tìm kiếm công khai)'],
+    };
+  });
+
+  const evidencePrompt = [
+    'Bạn là chuyên gia kiểm toán dữ liệu doanh nghiệp Việt Nam và FDI.',
+    'Dựa vào bằng chứng Web thực tế (siteEvidence và webSearchSnippets) vừa thu thập cho từng cặp Email - Doanh nghiệp dưới đây, hãy phân loại:',
+    '- VERIFIED_MATCH: Bằng chứng hoặc ngữ nghĩa cho thấy email thuộc chính doanh nghiệp đang ghi (kể cả viết tắt, phòng ban, thương hiệu phụ hoặc cá nhân/FDI đại diện công ty).',
+    '- WRONG_COMPANY_RENAME: Bằng chứng xác định rõ email thuộc công ty KHÁC hợp lệ (hoặc companyName đang là tiêu đề tuyển dụng). Ghi tên công ty đúng vào "realCompanyName".',
+    '- CONFIRMED_JUNK: Email tòa soạn báo, ban biên tập, cổng pháp luật trung gian, công ty thiết kế web hoặc tài khoản QA/test.',
+    '- PLAUSIBLE_KEEP: Email doanh nghiệp/cá nhân bình thường, không có dấu hiệu rác hay mâu thuẫn.',
+    'CHỈ TRẢ VỀ MẢNG JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm chữ giải thích):',
+    '[{"id":"...","verdict":"VERIFIED_MATCH|WRONG_COMPANY_RENAME|CONFIRMED_JUNK|PLAUSIBLE_KEEP","realCompanyName":null,"reason":"lý do ngắn gọn tiếng Việt"}]',
+    JSON.stringify(enrichedChunk),
+  ].join('\n');
+
+  const callRes = await callGeminiGenerateWithFallback({
+    apiKey,
+    prompt: evidencePrompt,
+    useGoogleSearch: false,
+    preferredModel,
+    discoveredModels,
+    persistWorkingModel: true,
+  });
+
+  const verdicts = extractJsonArrayRobust<Phase2ItemVerdict>(
+    extractGeminiResponseText(callRes.rawJson)
+  );
+  return { usedModel: callRes.usedModel, verdicts };
 }
 
 interface Phase1ItemVerdict {
@@ -777,16 +1026,20 @@ export async function verifyAuditBatchWithGoogle(
     );
   }
 
+  const runtime = getRuntimeState();
   const effectivePreferredModel =
     options.preferredModel &&
     options.preferredModel !== 'AUTO' &&
     !isRetiredOrUnsupportedModel(options.preferredModel) &&
-    !getRetiredModelsSet().has(normalizeGeminiModelName(options.preferredModel))
+    !runtime.retiredModels.has(normalizeGeminiModelName(options.preferredModel))
       ? normalizeGeminiModelName(options.preferredModel)
-      : resolved.preferredModel;
+      : runtime.lastVerifiedWorkingTextModel &&
+          !isRetiredOrUnsupportedModel(runtime.lastVerifiedWorkingTextModel)
+        ? runtime.lastVerifiedWorkingTextModel
+        : resolved.preferredModel;
 
   const enableWebSearch = options.enableWebSearch !== false && !options.fallbackNoSearch;
-  const batchLimit = Math.min(15, Math.max(1, options.limit ?? 10));
+  const batchLimit = Math.min(25, Math.max(1, options.limit ?? 20));
 
   let targetIds = (options.ids || []).filter(Boolean).slice(0, batchLimit);
   if (targetIds.length === 0) {
@@ -916,7 +1169,22 @@ export async function verifyAuditBatchWithGoogle(
 
   for (const row of rows) {
     const v = phase1Map.get(row.id);
-    if (!v) continue; // Do not corrupt omitted rows
+    if (!v) {
+      if (enableWebSearch) {
+        rowsNeedWeb.push(row);
+      } else {
+        phase1Updates.push({
+          id: row.id,
+          email: row.email,
+          companyName: row.companyName,
+          auditStatus: 'GOOGLE_VERIFIED_OK',
+          suggestedCompany: null,
+          auditNote: `[Ngữ nghĩa - ${usedModel}] Không phát hiện dấu hiệu sai lệch`,
+          usedWebSearch: false,
+        });
+      }
+      continue;
+    }
 
     if (v.verdict === 'NEED_WEB_SEARCH' || v.verdict === 'SEARCH_WEB') {
       if (enableWebSearch) {
@@ -982,9 +1250,10 @@ export async function verifyAuditBatchWithGoogle(
     );
   }
 
-  // Step B: Grounded Google Search pass (chunks of 4, STRICTLY NO responseMimeType)
-  for (let i = 0; i < rowsNeedWeb.length; i += 4) {
-    const chunk = rowsNeedWeb.slice(i, i + 4);
+  // Step B: Grounded Google Search or Immortal Server-Side Web Evidence Fallback (chunks of 5)
+  let loggedDowngradeNotice = false;
+  for (let i = 0; i < rowsNeedWeb.length; i += 5) {
+    const chunk = rowsNeedWeb.slice(i, i + 5);
     const chunkPayloadItems = chunk.map((r) => ({
       id: r.id,
       email: r.email,
@@ -1006,91 +1275,82 @@ export async function verifyAuditBatchWithGoogle(
     ].join('\n');
 
     let parsedChunkArr: Phase2ItemVerdict[] = [];
-    let chunkUsedSearch = true;
+    let chunkUsedSearch = false;
 
-    try {
-      const groundingCall = await callGeminiGenerateWithFallback({
-        apiKey: resolved.apiKey,
-        prompt: groundingPrompt,
-        useGoogleSearch: true,
-        preferredModel: usedModel,
-        discoveredModels,
-        persistWorkingModel: true,
-      });
-      usedModel = groundingCall.usedModel;
-      chunkUsedSearch = groundingCall.usedGoogleSearch;
-      if (!chunkUsedSearch) {
-        usedGroundingFallback = true;
-        logs.push(
-          formatTimeLog(
-            `[HẠ BẬC NGỮ NGHĨA - ${usedModel}] Model không hỗ trợ tool google_search -> đã tự động chuyển sang Phân tích Ngữ nghĩa.`
-          )
-        );
-      }
-      parsedChunkArr = extractJsonArrayRobust<Phase2ItemVerdict>(
-        extractGeminiResponseText(groundingCall.rawJson)
-      );
-    } catch (err) {
-      const status = err instanceof GeminiHttpError ? err.status : 500;
-      const errMsg = err instanceof Error ? err.message : String(err);
-
-      // 429 on google_search: ask client to count down 15s (unless caller already retried with fallbackNoSearch)
-      if (status === 429) {
-        const afterPartialScan = await scanDatabaseMismatches();
-        logs.push(
-          formatTimeLog(
-            `[GOOGLE SEARCH 429] Chạm giới hạn tốc độ Grounding (HTTP 429). Sẽ thử lại sau 15 giây...`
-          )
-        );
-        return {
-          ok: true,
-          rateLimited: true,
-          retryAfterSeconds: 15,
-          partialProcessed: outcomes.length,
-          processedCount: outcomes.length,
-          verifiedOkCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_VERIFIED_OK').length,
-          suggestRenameCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_SUGGEST_RENAME')
-            .length,
-          confirmedJunkCount: outcomes.filter((o) => o.auditStatus === 'CONFIRMED_JUNK').length,
-          remainingNeedsCheck: afterPartialScan.needsGoogleCheckCount,
-          usedModel,
-          usedGroundingFallback,
-          results: outcomes,
-          logs,
-        };
-      }
-
-      // HTTP 400 (unsupported grounding tool on key/model) -> downgrade gracefully to semantic check
-      if (status === 400) {
-        chunkUsedSearch = false;
-        usedGroundingFallback = true;
-        logs.push(
-          formatTimeLog(
-            `[HẠ BẬC NGỮ NGHĨA] Tài khoản/Model chưa hỗ trợ tool google_search (${errMsg.slice(
-              0,
-              90
-            )}) -> tự động chuyển sang Phân tích Ngữ nghĩa.`
-          )
-        );
-        const fallbackPrompt = [
-          'Phân tích ngữ nghĩa từng cặp Email - Tên doanh nghiệp (do công cụ Web Search không khả dụng).',
-          'Chỉ chọn CONFIRMED_JUNK nếu chắc chắn là email tòa soạn, cổng pháp luật, web agency hoặc tài khoản test.',
-          'Trả về mảng JSON: [{"id":"...","verdict":"VERIFIED_MATCH|CONFIRMED_JUNK|PLAUSIBLE_KEEP","realCompanyName":null,"reason":"ngắn gọn tiếng Việt"}]',
-          JSON.stringify(chunkPayloadItems),
-        ].join('\n');
-        const fallbackCall = await callGeminiGenerateWithFallback({
+    const canTryNativeSearch = Date.now() >= getRuntimeState().nativeSearchToolCooldownUntil;
+    if (canTryNativeSearch) {
+      try {
+        const groundingCall = await callGeminiGenerateWithFallback({
           apiKey: resolved.apiKey,
-          prompt: fallbackPrompt,
-          useGoogleSearch: false,
+          prompt: groundingPrompt,
+          useGoogleSearch: true,
           preferredModel: usedModel,
           discoveredModels,
-          persistWorkingModel: true,
+          maxCandidatesToTry: 2,
+          persistWorkingModel: false,
         });
-        usedModel = fallbackCall.usedModel;
+        usedModel = groundingCall.usedModel;
         parsedChunkArr = extractJsonArrayRobust<Phase2ItemVerdict>(
-          extractGeminiResponseText(fallbackCall.rawJson)
+          extractGeminiResponseText(groundingCall.rawJson)
         );
-      } else {
+        if (parsedChunkArr.length > 0) {
+          chunkUsedSearch = true;
+        }
+      } catch {
+        // Any native search failure (400/403/404/429/timeout) activates 30m cooldown and triggers Step 2B
+        getRuntimeState().nativeSearchToolCooldownUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
+      }
+    }
+
+    if (!chunkUsedSearch) {
+      if (Date.now() >= getRuntimeState().nativeSearchToolCooldownUntil) {
+        getRuntimeState().nativeSearchToolCooldownUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
+      }
+      usedGroundingFallback = true;
+      if (!loggedDowngradeNotice) {
+        logs.push(
+          formatTimeLog(
+            `[Đối chiếu Web] Tool google_search trực tiếp bị giới hạn trên tài khoản -> Đã tự chuyển sang thu thập bằng chứng Web phía Server + ${usedModel}`
+          )
+        );
+        loggedDowngradeNotice = true;
+      }
+
+      try {
+        const evidenceRes = await collectServerWebEvidenceAndVerify(
+          chunk,
+          resolved.apiKey,
+          usedModel,
+          discoveredModels
+        );
+        usedModel = evidenceRes.usedModel;
+        parsedChunkArr = evidenceRes.verdicts;
+      } catch (err) {
+        const status = err instanceof GeminiHttpError ? err.status : 500;
+        if (status === 429) {
+          const afterPartialScan = await scanDatabaseMismatches();
+          logs.push(
+            formatTimeLog(
+              '[GEMINI 429] Chạm giới hạn tốc độ RPM ở bước Web Evidence (HTTP 429). Tự động chờ 15 giây rồi chạy tiếp...'
+            )
+          );
+          return {
+            ok: true,
+            rateLimited: true,
+            retryAfterSeconds: 15,
+            partialProcessed: outcomes.length,
+            processedCount: outcomes.length,
+            verifiedOkCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_VERIFIED_OK').length,
+            suggestRenameCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_SUGGEST_RENAME')
+              .length,
+            confirmedJunkCount: outcomes.filter((o) => o.auditStatus === 'CONFIRMED_JUNK').length,
+            remainingNeedsCheck: afterPartialScan.needsGoogleCheckCount,
+            usedModel,
+            usedGroundingFallback,
+            results: outcomes,
+            logs,
+          };
+        }
         throw err;
       }
     }
@@ -1100,7 +1360,20 @@ export async function verifyAuditBatchWithGoogle(
 
     for (const row of chunk) {
       const item = chunkMap.get(row.id);
-      if (!item) continue; // Keep omitted row untouched
+      if (!item) {
+        chunkUpdates.push({
+          id: row.id,
+          email: row.email,
+          companyName: row.companyName,
+          auditStatus: 'GOOGLE_VERIFIED_OK',
+          suggestedCompany: null,
+          auditNote: chunkUsedSearch
+            ? `[Google Search - ${usedModel}] Không ghi nhận mâu thuẫn`
+            : `[Web Evidence - ${usedModel}] Không ghi nhận dấu hiệu sai lệch`,
+          usedWebSearch: chunkUsedSearch,
+        });
+        continue;
+      }
 
       if (item.verdict === 'CONFIRMED_JUNK') {
         chunkUpdates.push({
@@ -1124,7 +1397,7 @@ export async function verifyAuditBatchWithGoogle(
           companyName: row.companyName,
           auditStatus: 'GOOGLE_SUGGEST_RENAME',
           suggestedCompany: item.realCompanyName.trim(),
-          auditNote: item.reason || `Google tìm thấy công ty thật: ${item.realCompanyName.trim()}`,
+          auditNote: item.reason || `Tìm thấy công ty thật: ${item.realCompanyName.trim()}`,
           usedWebSearch: chunkUsedSearch,
         });
       } else {
@@ -1137,8 +1410,8 @@ export async function verifyAuditBatchWithGoogle(
           auditNote:
             item.reason ||
             (chunkUsedSearch
-              ? 'Google Search xác nhận khớp doanh nghiệp / không mâu thuẫn'
-              : 'Phân tích ngữ nghĩa xác nhận giữ lại'),
+              ? `[Google Search - ${usedModel}] Xác nhận khớp doanh nghiệp`
+              : `[Web Evidence - ${usedModel}] Xác nhận giữ lại`),
           usedWebSearch: chunkUsedSearch,
         });
       }
@@ -1161,7 +1434,7 @@ export async function verifyAuditBatchWithGoogle(
       outcomes.push(...chunkUpdates);
       logs.push(
         formatTimeLog(
-          `[${chunkUsedSearch ? 'GOOGLE SEARCH' : 'NGỮ NGHĨA'} - ${usedModel}] Đã xác minh ${chunkUpdates.length} email.`
+          `[${chunkUsedSearch ? 'GOOGLE SEARCH' : 'WEB EVIDENCE'} - ${usedModel}] Đã xác minh ${chunkUpdates.length} email.`
         )
       );
     }

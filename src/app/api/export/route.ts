@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateGmailsExportBuffer } from '@/services/export-rollback.service';
 import { UI_CONFIG } from '@/config/ui-config';
+import type { GmailFoundOriginFilter } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -23,11 +24,7 @@ export async function GET(request: NextRequest) {
       | 'CATCH_ALL_OR_MX'
       | 'UNVERIFIED'
       | 'DEAD';
-    const origin = (sp.get('origin') || 'ALL') as
-      | 'ALL'
-      | 'COMPANY_WEBSITE'
-      | 'TV247_DIRECT'
-      | 'MULTI_MACHINE_IMPORT';
+    const origin = (sp.get('origin') || 'ALL') as GmailFoundOriginFilter;
     const q = sp.get('q') || '';
 
     const out = await generateGmailsExportBuffer(

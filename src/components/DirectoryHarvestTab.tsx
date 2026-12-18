@@ -11,11 +11,13 @@ import {
   type Tv247PaceModeId,
 } from '@/config/ui-config';
 import type {
+  CddnAuthStatus,
+  DirectorySourceId,
+  MultiSourceHealthStatus,
   PreviewBusinessItem,
   TaxonomyItemData,
   TempChromeStatusData,
   TurboEngineStatus,
-  Tv247HealthStatus,
 } from '@/types/tv247';
 import {
   ExternalLinkIcon,
@@ -29,9 +31,13 @@ import {
 interface DirectoryHarvestTabProps {
   regions: TaxonomyItemData[];
   categories: TaxonomyItemData[];
+  taxonomyBySource: Record<
+    DirectorySourceId,
+    { regions: TaxonomyItemData[]; categories: TaxonomyItemData[] }
+  >;
   pendingWebsitesCount: number;
   chromeStatus: TempChromeStatusData | null;
-  onSyncTaxonomy: () => Promise<void>;
+  onSyncTaxonomy: (source?: DirectorySourceId | 'ALL') => Promise<void>;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
@@ -39,12 +45,15 @@ interface DirectoryHarvestTabProps {
 export function DirectoryHarvestTab({
   regions,
   categories,
+  taxonomyBySource,
   pendingWebsitesCount,
   chromeStatus,
   onSyncTaxonomy,
   onRefreshDashboard,
   onNotify,
 }: DirectoryHarvestTabProps) {
+  const [activeViewSource, setActiveViewSource] = useState<DirectorySourceId>('TRANGVANG247');
+  const [selectedSources, setSelectedSources] = useState<DirectorySourceId[]>(['TRANGVANG247']);
   const [selectedRegions, setSelectedRegions] = useState<string[]>(['ho-chi-minh']);
   const [selectedCategories, setSelectedCategories] = useState<string[]>(['xay-dung']);
   const [regionQuery, setRegionQuery] = useState('');
@@ -53,6 +62,19 @@ export function DirectoryHarvestTab({
   const [directUrlsText, setDirectUrlsText] = useState('');
   const [maxPages, setMaxPages] = useState<number>(APP_FEATURES.defaultMaxPages);
   const [useChrome9222, setUseChrome9222] = useState(false);
+
+  // Source-specific options
+  const [deepFetchTvvnDetail, setDeepFetchTvvnDetail] = useState(true);
+  const [cddnScanSitemap, setCddnScanSitemap] = useState(false);
+  const [cddnGmailOnlyUnlock, setCddnGmailOnlyUnlock] = useState(false);
+
+  // VBC Hybrid Auth Session Manager state
+  const [cddnAuthStatus, setCddnAuthStatus] = useState<CddnAuthStatus | null>(null);
+  const [cddnBusyAction, setCddnBusyAction] = useState<string | null>(null);
+  const [cddnAuthTab, setCddnAuthTab] = useState<'CREDENTIALS' | 'RAW_COOKIE'>('CREDENTIALS');
+  const [cddnEmailInput, setCddnEmailInput] = useState('');
+  const [cddnPasswordInput, setCddnPasswordInput] = useState('');
+  const [cddnRawCookieInput, setCddnRawCookieInput] = useState('');
 
   // Turbo Streaming controls
   const [speedProfile, setSpeedProfile] = useState<TurboSpeedProfileId>('TURBO');
@@ -63,7 +85,7 @@ export function DirectoryHarvestTab({
   const [turboActiveMode, setTurboActiveMode] = useState(false);
 
   const [checkingHealth, setCheckingHealth] = useState(false);
-  const [tv247Health, setTv247Health] = useState<Tv247HealthStatus | null>(null);
+  const [multiHealth, setMultiHealth] = useState<MultiSourceHealthStatus | null>(null);
 
   const [syncingTax, setSyncingTax] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -108,9 +130,24 @@ export function DirectoryHarvestTab({
     }
   }, []);
 
+  const loadCddnAuth = useCallback(async (verifyLive = false) => {
+    try {
+      const res = await fetch(`/api/auth/cddn${verifyLive ? '?verify=1' : ''}`, {
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const st = (await res.json()) as CddnAuthStatus;
+        setCddnAuthStatus(st);
+      }
+    } catch {
+      // Ignore transient load error
+    }
+  }, []);
+
   useEffect(() => {
     void pollTurboStatusOnce();
-  }, [pollTurboStatusOnce]);
+    void loadCddnAuth(false);
+  }, [pollTurboStatusOnce, loadCddnAuth]);
 
   useEffect(() => {
     if (!turboActiveMode) return;
@@ -158,21 +195,105 @@ export function DirectoryHarvestTab({
     setLogs((prev) => [...lines, ...prev].slice(0, 350));
   };
 
+  const activeRegions = useMemo(() => {
+    const srcList = taxonomyBySource?.[activeViewSource]?.regions;
+    if (srcList && srcList.length > 0) return srcList;
+    return activeViewSource === 'TRANGVANG247' ? regions : [];
+  }, [taxonomyBySource, activeViewSource, regions]);
+
+  const activeCategories = useMemo(() => {
+    const srcList = taxonomyBySource?.[activeViewSource]?.categories;
+    if (srcList && srcList.length > 0) return srcList;
+    return activeViewSource === 'TRANGVANG247' ? categories : [];
+  }, [taxonomyBySource, activeViewSource, categories]);
+
   const filteredRegions = useMemo(() => {
     const q = regionQuery.trim().toLowerCase();
-    if (!q) return regions;
-    return regions.filter(
+    if (!q) return activeRegions;
+    return activeRegions.filter(
       (r) => r.name.toLowerCase().includes(q) || r.code.toLowerCase().includes(q)
     );
-  }, [regions, regionQuery]);
+  }, [activeRegions, regionQuery]);
 
   const filteredCategories = useMemo(() => {
     const q = categoryQuery.trim().toLowerCase();
-    if (!q) return categories;
-    return categories.filter(
+    if (!q) return activeCategories;
+    return activeCategories.filter(
       (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
     );
-  }, [categories, categoryQuery]);
+  }, [activeCategories, categoryQuery]);
+
+  const activeSelectedRegionCount = useMemo(
+    () => activeRegions.filter((r) => selectedRegions.includes(r.code)).length,
+    [activeRegions, selectedRegions]
+  );
+
+  const activeSelectedCategoryCount = useMemo(
+    () => activeCategories.filter((c) => selectedCategories.includes(c.code)).length,
+    [activeCategories, selectedCategories]
+  );
+
+  const toggleSourceSelected = (src: DirectorySourceId) => {
+    setSelectedSources((prev) => {
+      if (prev.includes(src)) {
+        if (prev.length === 1) return prev;
+        return prev.filter((x) => x !== src);
+      }
+      return [...prev, src];
+    });
+    setActiveViewSource(src);
+  };
+
+  const handleCddnAuthAction = async (
+    action:
+      | 'OPEN_CHROME_LOGIN'
+      | 'CAPTURE_CHROME_COOKIES'
+      | 'DIRECT_CREDENTIALS_LOGIN'
+      | 'SAVE_RAW_COOKIE'
+      | 'VERIFY_UNLOCK'
+      | 'CLEAR_SESSION'
+  ) => {
+    setCddnBusyAction(action);
+    try {
+      const res = await fetch('/api/auth/cddn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          email: cddnEmailInput.trim() || undefined,
+          password: cddnPasswordInput || undefined,
+          cookieHeader: cddnRawCookieInput.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as CddnAuthStatus & {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || UI_CONFIG.errors.genericError);
+      }
+      if (data.status) {
+        setCddnAuthStatus(data);
+        if (data.status === 'AUTHENTICATED_UNLOCKED') {
+          setCddnPasswordInput('');
+          setCddnRawCookieInput('');
+        }
+      }
+      addLogs([`[VBC AUTH] ${data.message || 'Đã cập nhật phiên VBC.'}`]);
+      onNotify(
+        data.status === 'SESSION_EXPIRED_OR_LOCKED' ? 'error' : 'success',
+        data.message || 'Đã xử lý phiên VBC.'
+      );
+      await onRefreshDashboard();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
+      addLogs([`[LỖI VBC AUTH] ${msg}`]);
+      onNotify('error', msg);
+    } finally {
+      setCddnBusyAction(null);
+    }
+  };
 
   const toggleRegion = (code: string) => {
     setSelectedRegions((prev) =>
@@ -189,7 +310,7 @@ export function DirectoryHarvestTab({
   const handleSyncClick = async () => {
     setSyncingTax(true);
     try {
-      await onSyncTaxonomy();
+      await onSyncTaxonomy('ALL');
       onNotify('success', UI_CONFIG.messages.taxonomySynced);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.genericError);
@@ -232,15 +353,19 @@ export function DirectoryHarvestTab({
       return;
     }
 
+    const activeRegionPick = activeRegions.find((r) => selectedRegions.includes(r.code))?.code;
+    const activeCatPick = activeCategories.find((c) => selectedCategories.includes(c.code))?.code;
+
     setPreviewing(true);
     try {
       const res = await fetch('/api/scraper/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          source: activeViewSource,
           directUrl: directUrls[0] || undefined,
-          provinceSlug: directUrls[0] ? undefined : selectedRegions[0],
-          categorySlug: directUrls[0] ? undefined : selectedCategories[0],
+          provinceSlug: directUrls[0] ? undefined : activeRegionPick,
+          categorySlug: directUrls[0] ? undefined : activeCatPick,
           keyword: keyword.trim() || undefined,
           useChrome9222,
           tv247PaceMode,
@@ -249,14 +374,21 @@ export function DirectoryHarvestTab({
       const data = (await res.json()) as {
         items?: PreviewBusinessItem[];
         total?: number;
+        totalEstimate?: number | null;
+        warningNote?: string;
         logs?: string[];
         error?: string;
       };
       if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
       setPreviewItems(data.items || []);
-      setPreviewTotal(data.total ?? null);
+      setPreviewTotal(data.total ?? data.totalEstimate ?? null);
       if (data.logs) addLogs(data.logs);
-      onNotify('success', UI_CONFIG.messages.previewLoaded);
+      if (data.warningNote) {
+        addLogs([`[CẢNH BÁO PREVIEW] ${data.warningNote}`]);
+        onNotify('error', data.warningNote);
+      } else {
+        onNotify('success', UI_CONFIG.messages.previewLoaded);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
       addLogs([`[LỖI PREVIEW] ${msg}`]);
@@ -416,11 +548,15 @@ export function DirectoryHarvestTab({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             mode: 'FULL_PIPELINE',
+            sources: selectedSources,
             speedProfile,
             tv247PaceMode,
             useChrome9222,
             earlyExitOnEmail,
             skipVerification,
+            deepFetchTvvnDetail,
+            cddnScanSitemap,
+            cddnGmailOnlyUnlock,
             regionCodes: selectedRegions,
             categoryCodes: selectedCategories,
             regionLabel: regionNames,
@@ -656,10 +792,11 @@ export function DirectoryHarvestTab({
   const handleCheckTv247Health = async () => {
     setCheckingHealth(true);
     try {
-      const res = await fetch('/api/scraper/health-tv247', { cache: 'no-store' });
-      const data = (await res.json()) as Tv247HealthStatus & { error?: string };
+      const res = await fetch('/api/scraper/health-sources', { cache: 'no-store' });
+      const data = (await res.json()) as MultiSourceHealthStatus & { error?: string };
       if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-      setTv247Health(data);
+      setMultiHealth(data);
+      if (data.cddnAuth) setCddnAuthStatus(data.cddnAuth);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
     } finally {
@@ -704,67 +841,312 @@ export function DirectoryHarvestTab({
           </div>
         </div>
 
-        {tv247Health && (
-          <div
-            className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
-              tv247Health.status === 'ONLINE'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                : tv247Health.status === 'SLOW'
-                  ? 'border-amber-200 bg-amber-50 text-amber-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-900'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-              <span>
-                {UI_CONFIG.harvest.tv247Health.statusLabels[tv247Health.status] ||
-                  tv247Health.status}{' '}
-                (HTTP {tv247Health.statusCode} - {tv247Health.latencyMs}ms)
-              </span>
-              <span>Website PENDING trong kho: {tv247Health.pendingWebsitesCount}</span>
+        {multiHealth && (
+          <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F172A]">
+              <span>Trạng thái kết nối 3 nguồn danh bạ B2B:</span>
+              <span>Website PENDING trong kho: {multiHealth.pendingWebsitesCount}</span>
             </div>
-            <p className="mt-1 text-[11px]">{tv247Health.recommendation}</p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {(['TRANGVANG247', 'TRANGVANGVIETNAM', 'CONGDONGDOANHNGHIEP'] as const).map(
+                (srcId) => {
+                  const h = multiHealth.sources[srcId];
+                  const cls =
+                    h.status === 'ONLINE'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : h.status === 'SLOW'
+                        ? 'border-amber-200 bg-amber-50 text-amber-900'
+                        : 'border-rose-200 bg-rose-50 text-rose-900';
+                  return (
+                    <div key={srcId} className={`rounded-lg border px-2.5 py-2 ${cls}`}>
+                      <div className="font-semibold">
+                        {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}:{' '}
+                        {UI_CONFIG.harvest.tv247Health.statusLabels[h.status] || h.status} (HTTP{' '}
+                        {h.statusCode} - {h.latencyMs}ms)
+                      </div>
+                      <p className="mt-0.5 text-[11px] opacity-90">{h.recommendation}</p>
+                    </div>
+                  );
+                }
+              )}
+            </div>
           </div>
         )}
 
-        {/* Priority region presets */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-xs font-medium text-slate-600">
-            {UI_CONFIG.harvest.quickPresetsLabel}
-          </span>
-          {PRIORITY_REGION_CODES.map((code) => {
-            const reg = regions.find((r) => r.code === code);
-            if (!reg) return null;
-            const active = selectedRegions.includes(code);
-            return (
-              <button
-                key={code}
-                type="button"
+        {/* Multi-Source B2B Directory Selector Cards */}
+        <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[#0F172A]">
+              {UI_CONFIG.harvest.sources.sectionTitle}
+            </span>
+            <span className="text-slate-600">
+              {UI_CONFIG.harvest.sources.viewingTreeHint}{' '}
+              <strong className="text-[#1D4ED8]">
+                {UI_CONFIG.companies.sourceDirectoryLabels[activeViewSource] || activeViewSource}
+              </strong>
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {UI_CONFIG.harvest.sources.items.map((src) => {
+              const srcId = src.id as DirectorySourceId;
+              const isChecked = selectedSources.includes(srcId);
+              const isViewing = activeViewSource === srcId;
+              return (
+                <div
+                  key={srcId}
+                  onClick={() => setActiveViewSource(srcId)}
+                  className={`cursor-pointer rounded-xl border p-3 transition ${
+                    isViewing
+                      ? 'border-[#1D4ED8] bg-white ring-1 ring-[#1D4ED8]'
+                      : 'border-[#E2E8F0] bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <label
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex cursor-pointer items-center gap-2 text-xs font-bold text-[#0F172A]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        disabled={running}
+                        onChange={() => toggleSourceSelected(srcId)}
+                        className="h-4 w-4 shrink-0 rounded border-slate-300"
+                      />
+                      <span>{src.name}</span>
+                    </label>
+                    <span className="shrink-0 rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#1D4ED8]">
+                      {src.badge}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-slate-600">{src.description}</p>
+                </div>
+              );
+            })}
+          </div>
+
+          {(activeViewSource === 'TRANGVANGVIETNAM' ||
+            selectedSources.includes('TRANGVANGVIETNAM')) && (
+            <label className="mt-2.5 flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A]">
+              <input
+                type="checkbox"
+                checked={deepFetchTvvnDetail}
                 disabled={running}
-                onClick={() => toggleRegion(code)}
-                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                  active
-                    ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                    : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:border-slate-300'
+                onChange={(e) => setDeepFetchTvvnDetail(e.target.checked)}
+                className="h-4 w-4 shrink-0 rounded border-slate-300"
+              />
+              <span>{UI_CONFIG.harvest.sources.tvvnDeepDetailLabel}</span>
+            </label>
+          )}
+        </div>
+
+        {/* VBC Hybrid Auth Session Manager (Shown when CONGDONGDOANHNGHIEP is active or selected) */}
+        {(activeViewSource === 'CONGDONGDOANHNGHIEP' ||
+          selectedSources.includes('CONGDONGDOANHNGHIEP')) && (
+          <div className="mt-3 space-y-3 rounded-xl border border-blue-200 bg-white p-3.5">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <h3 className="text-xs font-bold text-[#0F172A]">
+                {UI_CONFIG.harvest.sources.cddnAuth.panelTitle}
+              </h3>
+              <span
+                className={`inline-block rounded-md border px-2.5 py-1 text-[11px] font-bold ${
+                  cddnAuthStatus?.status === 'AUTHENTICATED_UNLOCKED'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-amber-200 bg-amber-50 text-amber-900'
                 }`}
               >
-                {reg.name}
+                {cddnAuthStatus?.status === 'AUTHENTICATED_UNLOCKED'
+                  ? UI_CONFIG.harvest.sources.cddnAuth.statusUnlocked
+                  : UI_CONFIG.harvest.sources.cddnAuth.statusLocked}
+              </span>
+            </div>
+
+            {cddnAuthStatus?.message && (
+              <p className="text-xs text-slate-600">{cddnAuthStatus.message}</p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={Boolean(cddnBusyAction) || running}
+                onClick={() => void handleCddnAuthAction('OPEN_CHROME_LOGIN')}
+                className="min-h-[40px] rounded-lg border border-[#1D4ED8] bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+              >
+                {UI_CONFIG.harvest.sources.cddnAuth.openChromeBtn}
               </button>
-            );
-          })}
-        </div>
+              <button
+                type="button"
+                disabled={Boolean(cddnBusyAction) || running}
+                onClick={() => void handleCddnAuthAction('CAPTURE_CHROME_COOKIES')}
+                className="min-h-[40px] rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {UI_CONFIG.harvest.sources.cddnAuth.captureCookieBtn}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(cddnBusyAction) || running}
+                onClick={() => void handleCddnAuthAction('VERIFY_UNLOCK')}
+                className="min-h-[40px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
+              >
+                {UI_CONFIG.harvest.sources.cddnAuth.verifyUnlockBtn}
+              </button>
+              {cddnAuthStatus?.hasCookie && (
+                <button
+                  type="button"
+                  disabled={Boolean(cddnBusyAction) || running}
+                  onClick={() => void handleCddnAuthAction('CLEAR_SESSION')}
+                  className="min-h-[40px] rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                >
+                  {UI_CONFIG.harvest.sources.cddnAuth.clearSessionBtn}
+                </button>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+              <div className="mb-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCddnAuthTab('CREDENTIALS')}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${
+                    cddnAuthTab === 'CREDENTIALS'
+                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      : 'border-[#E2E8F0] bg-white text-slate-700'
+                  }`}
+                >
+                  {UI_CONFIG.harvest.sources.cddnAuth.tabCredentials}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCddnAuthTab('RAW_COOKIE')}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${
+                    cddnAuthTab === 'RAW_COOKIE'
+                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      : 'border-[#E2E8F0] bg-white text-slate-700'
+                  }`}
+                >
+                  {UI_CONFIG.harvest.sources.cddnAuth.tabRawCookie}
+                </button>
+              </div>
+
+              {cddnAuthTab === 'CREDENTIALS' ? (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <input
+                    type="email"
+                    value={cddnEmailInput}
+                    disabled={Boolean(cddnBusyAction)}
+                    onChange={(e) => setCddnEmailInput(e.target.value)}
+                    placeholder={UI_CONFIG.harvest.sources.cddnAuth.emailPlaceholder}
+                    className="min-h-[42px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={cddnPasswordInput}
+                    disabled={Boolean(cddnBusyAction)}
+                    onChange={(e) => setCddnPasswordInput(e.target.value)}
+                    placeholder={UI_CONFIG.harvest.sources.cddnAuth.passwordPlaceholder}
+                    className="min-h-[42px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(cddnBusyAction)}
+                    onClick={() => void handleCddnAuthAction('DIRECT_CREDENTIALS_LOGIN')}
+                    className="min-h-[42px] rounded-lg bg-[#0F172A] px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {UI_CONFIG.harvest.sources.cddnAuth.loginCredsBtn}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={cddnRawCookieInput}
+                    disabled={Boolean(cddnBusyAction)}
+                    onChange={(e) => setCddnRawCookieInput(e.target.value)}
+                    placeholder={UI_CONFIG.harvest.sources.cddnAuth.rawCookiePlaceholder}
+                    className="min-h-[42px] min-w-0 flex-1 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(cddnBusyAction)}
+                    onClick={() => void handleCddnAuthAction('SAVE_RAW_COOKIE')}
+                    className="min-h-[42px] shrink-0 rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {UI_CONFIG.harvest.sources.cddnAuth.saveRawCookieBtn}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A]">
+                <input
+                  type="checkbox"
+                  checked={cddnScanSitemap}
+                  disabled={running}
+                  onChange={(e) => setCddnScanSitemap(e.target.checked)}
+                  className="h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.cddnAuth.scanSitemapLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A]">
+                <input
+                  type="checkbox"
+                  checked={cddnGmailOnlyUnlock}
+                  disabled={running}
+                  onChange={(e) => setCddnGmailOnlyUnlock(e.target.checked)}
+                  className="h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.cddnAuth.gmailOnlyUnlockLabel}</span>
+              </label>
+            </div>
+          </div>
+        )}
+
+        {/* Priority region presets (TrangVang247 view) */}
+        {activeViewSource === 'TRANGVANG247' && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-xs font-medium text-slate-600">
+              {UI_CONFIG.harvest.quickPresetsLabel}
+            </span>
+            {PRIORITY_REGION_CODES.map((code) => {
+              const reg = activeRegions.find((r) => r.code === code);
+              if (!reg) return null;
+              const active = selectedRegions.includes(code);
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  disabled={running}
+                  onClick={() => toggleRegion(code)}
+                  className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                    active
+                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:border-slate-300'
+                  }`}
+                >
+                  {reg.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Region + Category Dual Selectors */}
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[#0F172A]">
-                {UI_CONFIG.harvest.regionsLabel} ({selectedRegions.length}/{regions.length})
+                {UI_CONFIG.harvest.regionsLabel} ({activeSelectedRegionCount}/{activeRegions.length})
               </span>
               <div className="flex gap-1.5">
                 <button
                   type="button"
                   disabled={running}
-                  onClick={() => setSelectedRegions(regions.map((r) => r.code))}
+                  onClick={() =>
+                    setSelectedRegions((prev) =>
+                      Array.from(new Set([...prev, ...activeRegions.map((r) => r.code)]))
+                    )
+                  }
                   className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-[#1D4ED8]"
                 >
                   {UI_CONFIG.harvest.selectAllBtn}
@@ -772,7 +1154,10 @@ export function DirectoryHarvestTab({
                 <button
                   type="button"
                   disabled={running}
-                  onClick={() => setSelectedRegions([])}
+                  onClick={() => {
+                    const activeSet = new Set(activeRegions.map((r) => r.code));
+                    setSelectedRegions((prev) => prev.filter((code) => !activeSet.has(code)));
+                  }}
                   className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600"
                 >
                   {UI_CONFIG.harvest.clearSelectBtn}
@@ -815,13 +1200,18 @@ export function DirectoryHarvestTab({
           <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[#0F172A]">
-                {UI_CONFIG.harvest.categoriesLabel} ({selectedCategories.length}/{categories.length})
+                {UI_CONFIG.harvest.categoriesLabel} ({activeSelectedCategoryCount}/
+                {activeCategories.length})
               </span>
               <div className="flex gap-1.5">
                 <button
                   type="button"
                   disabled={running}
-                  onClick={() => setSelectedCategories(categories.map((c) => c.code))}
+                  onClick={() =>
+                    setSelectedCategories((prev) =>
+                      Array.from(new Set([...prev, ...activeCategories.map((c) => c.code)]))
+                    )
+                  }
                   className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-[#1D4ED8]"
                 >
                   {UI_CONFIG.harvest.selectAllBtn}
@@ -829,7 +1219,10 @@ export function DirectoryHarvestTab({
                 <button
                   type="button"
                   disabled={running}
-                  onClick={() => setSelectedCategories([])}
+                  onClick={() => {
+                    const activeSet = new Set(activeCategories.map((c) => c.code));
+                    setSelectedCategories((prev) => prev.filter((code) => !activeSet.has(code)));
+                  }}
                   className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600"
                 >
                   {UI_CONFIG.harvest.clearSelectBtn}

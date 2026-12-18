@@ -22,15 +22,16 @@ model TaxonomyItem {
 }
 
 model ScrapeBatch {
-  id             String   @id @default(uuid())
-  regionLabel    String
-  categoryLabel  String
-  sourceEntryUrl String?
-  companiesFound Int      @default(0)
-  websitesFound  Int      @default(0)
-  gmailsFound    Int      @default(0)
-  status         String   @default("RUNNING")
-  createdAt      DateTime @default(now())
+  id              String   @id @default(uuid())
+  sourceDirectory String   @default("TRANGVANG247")
+  regionLabel     String
+  categoryLabel   String
+  sourceEntryUrl  String?
+  companiesFound  Int      @default(0)
+  websitesFound   Int      @default(0)
+  gmailsFound     Int      @default(0)
+  status          String   @default("RUNNING")
+  createdAt       DateTime @default(now())
 
   sites  BusinessSite[]
   gmails BusinessGmail[]
@@ -40,6 +41,7 @@ model BusinessSite {
   id              String    @id @default(uuid())
   dedupeKey       String    @unique
   batchId         String
+  sourceDirectory String    @default("TRANGVANG247")
   companyName     String
   regionName      String
   categoryName    String
@@ -62,6 +64,7 @@ model BusinessSite {
   gmails BusinessGmail[]
 
   @@index([batchId])
+  @@index([sourceDirectory])
   @@index([webCrawlStatus])
   @@index([regionName])
   @@index([categoryName])

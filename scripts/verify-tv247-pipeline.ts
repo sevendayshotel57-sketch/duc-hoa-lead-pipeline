@@ -59,6 +59,21 @@ import {
   rankGeminiModelScore,
   resolveValidGeminiApiKey,
 } from '../src/services/google-ai-audit.service';
+import {
+  checkTvvnHealth,
+  isTvvnCloudflareBlocked,
+  parseTrangVangVietNamUrl,
+  parseTvvnDetailHtml,
+  parseTvvnListingCardsHtml,
+} from '../src/services/trangvangvietnam.service';
+import {
+  checkCddnHealth,
+  normalizeCookieHeaderInput,
+  parseCddnListHtml,
+  parseCddnProfileHtml,
+  parseCddnUrl,
+  previewCddn,
+} from '../src/services/congdongdoanhnghiep.service';
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -771,20 +786,24 @@ async function main() {
   assert.equal(robustParsed.length, 1);
   assert.equal(robustParsed[0]?.verdict, 'VERIFIED_MATCH');
 
+  assert.equal(isRetiredOrUnsupportedModel('models/gemini-2.5-flash-lite'), true);
+  assert.equal(isRetiredOrUnsupportedModel('gemini-2.5-flash'), true);
   assert.equal(isRetiredOrUnsupportedModel('models/gemini-2.0-flash'), true);
   assert.equal(isRetiredOrUnsupportedModel('gemini-1.5-pro'), true);
+  assert.equal(isRetiredOrUnsupportedModel('models/gemini-3.5-flash-lite'), false);
   assert.equal(isRetiredOrUnsupportedModel('gemini-3.8-flash'), false);
-  assert.equal(isRetiredOrUnsupportedModel('gemini-2.5-flash'), false);
+  assert.equal(isRetiredOrUnsupportedModel('gemini-3.5-flash-thinking'), false);
+  assert.equal(rankGeminiModelScore('gemini-2.5-flash'), -1);
   assert.ok(
-    rankGeminiModelScore('gemini-3.8-flash') > rankGeminiModelScore('gemini-2.5-flash'),
-    'gemini-3.8-flash phai xep hang cao hon gemini-2.5-flash'
+    rankGeminiModelScore('gemini-3.5-flash-lite') > rankGeminiModelScore('gemini-3.8-flash'),
+    'gemini-3.5-flash-lite phai duoc uu tien cao nhat cho kiem toan'
   );
   assert.equal(
     extractSuggestedModelFromError(
-      'This model models/gemini-2.0-flash is no longer available. Please update your code to use models/gemini-3.8-flash for the latest features and improvements.',
-      'gemini-2.0-flash'
+      'This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements.',
+      'gemini-2.5-flash-lite'
     ),
-    'gemini-3.8-flash'
+    'gemini-3.5-flash-lite'
   );
 
   const parsedFence = parseGeminiJsonSafely<{ results: Array<{ id: string; verdict: string }> }>({
@@ -845,7 +864,184 @@ async function main() {
     console.log(`   -> [NEEDS_GOOGLE_CHECK] ${sample.email} | ${sample.companyName} | ${sample.reason}`);
   }
 
-  console.log('\n=== TAT CA 9 NHOM NGHIEM THU DA DAT 100% ===');
+  // 10. Multi-source B2B (TrangVangVietNam + CongDongDoanhNghiep + Directory Guard + Live VBC Preview)
+  const junkTvvn = evaluateEntityEmailCoherence({
+    email: 'contact@trangvangvietnam.com',
+    emailType: 'CORPORATE',
+    emailDomain: 'trangvangvietnam.com',
+    companyName: 'Công ty TNHH Bao Bì Á Châu',
+    foundOrigin: 'TVVN_DIRECT',
+  });
+  assert.equal(junkTvvn.auditBucket, 'CONFIRMED_JUNK');
+
+  const junkVbc = evaluateEntityEmailCoherence({
+    email: 'cddoanhnghiepvietnam@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH Dịch vụ Bảo vệ Bách Thắng',
+    foundOrigin: 'CDDN_AUTH_DIRECT',
+  });
+  assert.equal(junkVbc.auditBucket, 'CONFIRMED_JUNK');
+
+  const validTvvn = evaluateEntityEmailCoherence({
+    email: 'kinhdoanh.achau@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH Bao Bì Á Châu',
+    foundOrigin: 'TVVN_DIRECT',
+  });
+  assert.equal(validTvvn.auditBucket, 'LOCAL_MATCH_OK');
+
+  const validCddn = evaluateEntityEmailCoherence({
+    email: 'hanhchinh.bachthang@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH Dịch vụ Bảo vệ Bách Thắng',
+    foundOrigin: 'CDDN_AUTH_DIRECT',
+  });
+  assert.equal(validCddn.auditBucket, 'LOCAL_MATCH_OK');
+
+  for (const dirUrl of [
+    'https://congdongdoanhnghiep.vn/doanh-nghiep/test',
+    'https://yellowpages.com.vn/test',
+    'https://niengiamtrangvang.com/test',
+  ]) {
+    assert.equal(sanitizeOfficialCompanyWebsite(dirUrl).cleanDomain, null);
+  }
+
+  // Test TrangVangVietNam URL & HTML parsers (including Cloudflare XOR email + hotline filtering)
+  assert.equal(
+    parseTrangVangVietNamUrl('https://trangvangvietnam.com/psearch/email.html?page=3').page,
+    3
+  );
+  assert.equal(
+    isTvvnCloudflareBlocked(403, '<title>Attention Required! | Cloudflare</title>'),
+    true
+  );
+
+  // Encode "ketoan.baobiminhanh@gmail.com" with XOR key 0x2a
+  const rawPlainEmail = 'ketoan.baobiminhanh@gmail.com';
+  let tvvnCfHex = '2a';
+  for (let idx = 0; idx < rawPlainEmail.length; idx += 1) {
+    tvvnCfHex += (rawPlainEmail.charCodeAt(idx) ^ 0x2a).toString(16).padStart(2, '0');
+  }
+  const tvvnSampleListHtml = `
+    <html><body>
+      <div class="w-100 h-auto shadow">
+        <a href="/listings/1187999/cong-ty-bao-bi-minh-anh.html">Công Ty TNHH Bao Bì Minh Anh</a>
+        <div>Địa chỉ: Lô B2, KCN Tân Đức, Đức Hòa, Long An</div>
+        <div>Điện thoại: 0272 377 8899</div>
+        <a href="https://baobiminhanh.vn">baobiminhanh.vn</a>
+        <a href="/cdn-cgi/l/email-protection" data-cfemail="${tvvnCfHex}">[email protected]</a>
+        <a href="mailto:contact@trangvangvietnam.com">Hotline TVVN</a>
+      </div>
+      <footer>CÔNG TY CỔ PHẦN CÔNG NGHỆ VÀ THÔNG TIN DOANH NGHIỆP VIỆT - contact@trangvangvietnam.com</footer>
+      <a href="/psearch/email.html?page=2">Trang 2</a>
+    </body></html>
+  `;
+  const tvvnParsedList = parseTvvnListingCardsHtml(
+    tvvnSampleListHtml,
+    'https://trangvangvietnam.com/psearch/email.html?page=1'
+  );
+  assert.equal(tvvnParsedList.items.length, 1);
+  assert.equal(tvvnParsedList.hasNextPage, true);
+  assert.equal(tvvnParsedList.items[0]?.cleanDomain, 'baobiminhanh.vn');
+  assert.ok(
+    tvvnParsedList.items[0]?.directGmails.some((g) => g.email === 'ketoan.baobiminhanh@gmail.com')
+  );
+  assert.ok(
+    !tvvnParsedList.items[0]?.directWorkEmails.includes('contact@trangvangvietnam.com'),
+    'Phai loai sach contact@trangvangvietnam.com'
+  );
+
+  const tvvnDet = parseTvvnDetailHtml(
+    `<html><body><h1>Công Ty TNHH Bao Bì Minh Anh</h1>
+      <a href="https://yellowpages.com.vn/test">YP</a>
+      <a href="https://baobiminhanh.vn">Website</a>
+      <a href="mailto:sales.minhanh@gmail.com">sales.minhanh@gmail.com</a>
+      <footer>contact@trangvangvietnam.com</footer></body></html>`,
+    'https://trangvangvietnam.com/listings/1187999/cong-ty-bao-bi-minh-anh.html'
+  );
+  assert.equal(tvvnDet.cleanDomain, 'baobiminhanh.vn');
+  assert.ok(tvvnDet.directGmails.some((g) => g.email === 'sales.minhanh@gmail.com'));
+
+  // Test VBC parsers (locked vs unlocked, cookie normalize, pagination ?trang=N, footer removal)
+  assert.equal(
+    normalizeCookieHeaderInput('Cookie: sid=abc;\n next-auth=xyz '),
+    'sid=abc; next-auth=xyz'
+  );
+  assert.equal(parseCddnUrl('https://congdongdoanhnghiep.vn/ma-so-thue?kv=Hồ Chí Minh&trang=4').page, 4);
+
+  const cddnListParsed = parseCddnListHtml(
+    `<main>
+      <a href="/doanh-nghiep/dich-vu-bao-ve-bach-thang">Bách Thắng</a>
+      <a href="/doanh-nghiep?trang=2">Trang 2</a>
+    </main><footer><a href="mailto:cddoanhnghiepvietnam@gmail.com">Mail</a></footer>`,
+    'https://congdongdoanhnghiep.vn/doanh-nghiep?trang=1'
+  );
+  assert.equal(cddnListParsed.profileUrls.length, 1);
+  assert.equal(cddnListParsed.hasNextPage, true);
+
+  const cddnLockedProf = parseCddnProfileHtml(
+    `<main><h1>Công ty TNHH Dịch vụ Bảo vệ Bách Thắng</h1>
+      <ul class="pf-contact">
+        <li><small>Website</small><a href="https://baovebachthang.vn/">baovebachthang.vn</a></li>
+        <li><small>Email</small><span class="locked">••••@<!-- -->gmail.com</span></li>
+      </ul>
+      <div class="op-lock">Đăng nhập để xem đầy đủ thông tin liên hệ.</div>
+    </main>
+    <footer class="site-footer"><a href="mailto:cddoanhnghiepvietnam@gmail.com">Support</a></footer>`,
+    'https://congdongdoanhnghiep.vn/doanh-nghiep/dich-vu-bao-ve-bach-thang'
+  );
+  assert.equal(cddnLockedProf.isEmailLocked, true);
+  assert.equal(cddnLockedProf.maskedEmailDomain, 'gmail.com');
+  assert.equal(cddnLockedProf.cleanDomain, 'baovebachthang.vn');
+  assert.equal(cddnLockedProf.directGmails.length, 0);
+
+  const cddnUnlockedProf = parseCddnProfileHtml(
+    `<main><h1>Công ty TNHH Dịch vụ Bảo vệ Bách Thắng</h1>
+      <ul class="pf-contact">
+        <li><small>Website</small><a href="https://baovebachthang.vn/">baovebachthang.vn</a></li>
+        <li><small>Email</small><a href="mailto:baovebachthang.vn@gmail.com">baovebachthang.vn@gmail.com</a></li>
+      </ul>
+    </main>
+    <footer class="site-footer"><a href="mailto:cddoanhnghiepvietnam@gmail.com">Support</a></footer>`,
+    'https://congdongdoanhnghiep.vn/doanh-nghiep/dich-vu-bao-ve-bach-thang'
+  );
+  assert.equal(cddnUnlockedProf.isEmailLocked, false);
+  assert.deepEqual(
+    cddnUnlockedProf.directGmails.map((g) => g.email),
+    ['baovebachthang.vn@gmail.com']
+  );
+
+  // Live read-only checks against both new sites (zero DB mutations)
+  const [liveTvvnHealth, liveCddnHealth, liveCddnPreview] = await Promise.all([
+    checkTvvnHealth(),
+    checkCddnHealth(),
+    previewCddn({ provinceSlug: 'CDDN_REGION_ho-chi-minh' }),
+  ]);
+  assert.ok(['ONLINE', 'SLOW', 'CLOUDFLARE_BLOCKED', 'OFFLINE', 'UPSTREAM_502'].includes(liveTvvnHealth.status));
+  assert.equal(liveCddnHealth.status, 'ONLINE');
+  assert.ok(liveCddnPreview.items.length >= 1, 'Preview VBC phai tra ve it nhat 1 ho so that');
+  for (const item of liveCddnPreview.items) {
+    assert.ok(
+      !item.directoryGmails.some((g) => g.email === 'cddoanhnghiepvietnam@gmail.com'),
+      'Khong bao gio ro ri cddoanhnghiepvietnam@gmail.com'
+    );
+  }
+
+  const [group10SitesCount, group10EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group10SitesCount, sitesBefore);
+  assert.equal(group10EmailsCount, emailsBefore);
+
+  console.log(
+    `10. PASS: Multi-Source B2B (TVVN health=${liveTvvnHealth.status}/${liveTvvnHealth.statusCode}, VBC health=${liveCddnHealth.status}, VBC live preview=${liveCddnPreview.items.length} ho so, 0 footer leak, DB intact ${group10SitesCount}/${group10EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 10 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

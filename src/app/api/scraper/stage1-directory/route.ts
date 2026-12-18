@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { resetGlobalStop, tv247OriginGate, type Tv247PaceMode } from '@/lib/async-queue';
 import { harvestDirectoryPage } from '@/services/trangvang247.service';
 import { UI_CONFIG } from '@/config/ui-config';
+import type { DirectorySourceId } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,6 +12,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = (await request.json().catch(() => ({}))) as {
       action?: 'START_BATCH' | 'HARVEST_PAGE' | 'FINISH_BATCH';
+      sourceDirectory?: DirectorySourceId | 'MULTI_SOURCE';
       batchId?: string;
       regionLabel?: string;
       categoryLabel?: string;
@@ -33,6 +35,7 @@ export async function POST(request: NextRequest) {
       resetGlobalStop();
       const batch = await prisma.scrapeBatch.create({
         data: {
+          sourceDirectory: body.sourceDirectory || 'TRANGVANG247',
           regionLabel: body.regionLabel || 'Tùy chọn',
           categoryLabel: body.categoryLabel || 'Tất cả',
           sourceEntryUrl: body.sourceEntryUrl || null,

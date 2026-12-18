@@ -4,8 +4,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { UI_CONFIG } from '@/config/ui-config';
 import type {
   DashboardPayload,
+  DirectorySourceId,
   EmailProviderType,
   EmailStatusFilterMode,
+  GmailFoundOriginFilter,
   TaxonomyItemData,
 } from '@/types/tv247';
 import { FunnelHeader } from '@/components/FunnelHeader';
@@ -40,10 +42,18 @@ export default function HomePage() {
   const [activeTab, setActiveTab] = useState<TabKey>('harvest');
   const [regions, setRegions] = useState<TaxonomyItemData[]>([]);
   const [categories, setCategories] = useState<TaxonomyItemData[]>([]);
+  const [taxonomyBySource, setTaxonomyBySource] = useState<
+    Record<DirectorySourceId, { regions: TaxonomyItemData[]; categories: TaxonomyItemData[] }>
+  >({
+    TRANGVANG247: { regions: [], categories: [] },
+    TRANGVANGVIETNAM: { regions: [], categories: [] },
+    CONGDONGDOANHNGHIEP: { regions: [], categories: [] },
+  });
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const [siteSource, setSiteSource] = useState('ALL');
   const [siteRegion, setSiteRegion] = useState('ALL');
   const [siteCategory, setSiteCategory] = useState('ALL');
   const [siteStatus, setSiteStatus] = useState('ALL');
@@ -53,9 +63,7 @@ export default function HomePage() {
   const [gmailRegion, setGmailRegion] = useState('ALL');
   const [gmailCategory, setGmailCategory] = useState('ALL');
   const [gmailStatusMode, setGmailStatusMode] = useState<EmailStatusFilterMode>('ALL_USABLE');
-  const [gmailOrigin, setGmailOrigin] = useState<
-    'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT' | 'MULTI_MACHINE_IMPORT'
-  >('ALL');
+  const [gmailOrigin, setGmailOrigin] = useState<GmailFoundOriginFilter>('ALL');
   const [gmailQ, setGmailQ] = useState('');
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {
@@ -66,33 +74,61 @@ export default function HomePage() {
   }, []);
 
   const loadTaxonomy = useCallback(async () => {
-    const res = await fetch('/api/taxonomy', { cache: 'no-store' });
+    const res = await fetch('/api/taxonomy?source=ALL', { cache: 'no-store' });
     if (res.ok) {
       const data = (await res.json()) as {
         regions?: TaxonomyItemData[];
         categories?: TaxonomyItemData[];
+        bySource?: Record<
+          DirectorySourceId,
+          { regions: TaxonomyItemData[]; categories: TaxonomyItemData[] }
+        >;
       };
       setRegions(data.regions || []);
       setCategories(data.categories || []);
+      if (data.bySource) {
+        setTaxonomyBySource(data.bySource);
+      }
     }
   }, []);
 
-  const syncTaxonomy = useCallback(async () => {
-    const res = await fetch('/api/taxonomy', { method: 'POST' });
+  const syncTaxonomy = useCallback(async (source: DirectorySourceId | 'ALL' = 'ALL') => {
+    const res = await fetch('/api/taxonomy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source }),
+    });
     const data = (await res.json()) as {
       regions?: TaxonomyItemData[];
       categories?: TaxonomyItemData[];
+      bySource?: Record<
+        DirectorySourceId,
+        { regions: TaxonomyItemData[]; categories: TaxonomyItemData[] }
+      >;
       error?: string;
     };
     if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-    setRegions(data.regions || []);
-    setCategories(data.categories || []);
+    if (source === 'ALL') {
+      setRegions(data.regions || []);
+      setCategories(data.categories || []);
+      if (data.bySource) setTaxonomyBySource(data.bySource);
+    } else {
+      setTaxonomyBySource((prev) => ({
+        ...prev,
+        [source]: { regions: data.regions || [], categories: data.categories || [] },
+      }));
+      if (source === 'TRANGVANG247') {
+        setRegions(data.regions || []);
+        setCategories(data.categories || []);
+      }
+    }
   }, []);
 
   const loadDashboard = useCallback(async () => {
     setRefreshing(true);
     try {
       const qs = new URLSearchParams({
+        siteSource,
         siteRegion,
         siteCategory,
         siteStatus,
@@ -113,6 +149,7 @@ export default function HomePage() {
       setRefreshing(false);
     }
   }, [
+    siteSource,
     siteRegion,
     siteCategory,
     siteStatus,
@@ -210,6 +247,7 @@ export default function HomePage() {
           <DirectoryHarvestTab
             regions={regions}
             categories={categories}
+            taxonomyBySource={taxonomyBySource}
             pendingWebsitesCount={funnel.pendingWebsitesCount}
             chromeStatus={dashboard?.chromeStatus ?? null}
             onSyncTaxonomy={syncTaxonomy}
@@ -221,12 +259,14 @@ export default function HomePage() {
         {activeTab === 'companies' && (
           <CompaniesWebsiteTab
             sites={dashboard?.sites ?? []}
+            sourceFilter={siteSource}
             regionFilter={siteRegion}
             categoryFilter={siteCategory}
             statusFilter={siteStatus}
             searchQuery={siteQ}
             regionOptions={dashboard?.filterOptions.siteRegions ?? []}
             categoryOptions={dashboard?.filterOptions.siteCategories ?? []}
+            onChangeSource={setSiteSource}
             onChangeRegion={setSiteRegion}
             onChangeCategory={setSiteCategory}
             onChangeStatus={setSiteStatus}

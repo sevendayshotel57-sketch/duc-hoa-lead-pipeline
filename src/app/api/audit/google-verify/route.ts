@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   getGeminiConfigStatus,
+  isRetiredOrUnsupportedModel,
   saveAndTestGeminiKey,
   verifyAuditBatchWithGoogle,
 } from '@/services/google-ai-audit.service';
@@ -33,15 +34,22 @@ export async function POST(request: NextRequest) {
       fallbackNoSearch?: boolean;
     };
 
+    const cleanRequestedModel =
+      body.preferredModel &&
+      body.preferredModel !== 'AUTO' &&
+      !isRetiredOrUnsupportedModel(body.preferredModel)
+        ? body.preferredModel.trim()
+        : undefined;
+
     if (body.action === 'SAVE_AND_TEST_KEY' || body.action === 'TEST_CONNECTION') {
-      const testRes = await saveAndTestGeminiKey(body.apiKey, body.preferredModel);
+      const testRes = await saveAndTestGeminiKey(body.apiKey, cleanRequestedModel);
       return NextResponse.json(testRes);
     }
 
     if (body.action === 'VERIFY_BATCH') {
       const verifyRes = await verifyAuditBatchWithGoogle({
         apiKey: body.apiKey,
-        preferredModel: body.preferredModel,
+        preferredModel: cleanRequestedModel,
         ids: body.ids,
         limit: body.limit,
         enableWebSearch: body.enableWebSearch,

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { getTempChromeStatus } from '@/lib/chrome-temp-9222';
 import { buildGmailWhereClause } from '@/services/export-rollback.service';
 import { UI_CONFIG } from '@/config/ui-config';
+import type { GmailFoundOriginFilter } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,6 +12,7 @@ export async function GET(request: NextRequest) {
   try {
     const sp = request.nextUrl.searchParams;
 
+    const siteSource = sp.get('siteSource') || 'ALL';
     const siteRegion = sp.get('siteRegion') || 'ALL';
     const siteCategory = sp.get('siteCategory') || 'ALL';
     const siteStatus = sp.get('siteStatus') || 'ALL';
@@ -30,11 +32,7 @@ export async function GET(request: NextRequest) {
       | 'CATCH_ALL_OR_MX'
       | 'UNVERIFIED'
       | 'DEAD';
-    const gmailOrigin = (sp.get('gmailOrigin') || 'ALL') as
-      | 'ALL'
-      | 'COMPANY_WEBSITE'
-      | 'TV247_DIRECT'
-      | 'MULTI_MACHINE_IMPORT';
+    const gmailOrigin = (sp.get('gmailOrigin') || 'ALL') as GmailFoundOriginFilter;
     const gmailQ = sp.get('gmailQ')?.trim() || '';
 
     const [
@@ -121,6 +119,7 @@ export async function GET(request: NextRequest) {
     ]);
 
     const siteAnd: Array<Record<string, unknown>> = [];
+    if (siteSource !== 'ALL') siteAnd.push({ sourceDirectory: siteSource });
     if (siteRegion !== 'ALL') siteAnd.push({ regionName: siteRegion });
     if (siteCategory !== 'ALL') siteAnd.push({ categoryName: siteCategory });
     if (siteStatus !== 'ALL') siteAnd.push({ webCrawlStatus: siteStatus });

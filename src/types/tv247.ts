@@ -1,3 +1,5 @@
+export type DirectorySourceId = 'TRANGVANG247' | 'TRANGVANGVIETNAM' | 'CONGDONGDOANHNGHIEP';
+
 export type EmailProviderType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
 
 export type EmailStatusFilterMode =
@@ -8,11 +10,39 @@ export type EmailStatusFilterMode =
   | 'UNVERIFIED'
   | 'DEAD';
 
-export type EmailOriginFilter =
+export type GmailFoundOriginFilter =
   | 'ALL'
   | 'COMPANY_WEBSITE'
   | 'TV247_DIRECT'
+  | 'TVVN_DIRECT'
+  | 'CDDN_AUTH_DIRECT'
   | 'MULTI_MACHINE_IMPORT';
+
+export type EmailOriginFilter = GmailFoundOriginFilter;
+
+export interface CddnAuthStatus {
+  status: 'AUTHENTICATED_UNLOCKED' | 'SESSION_EXPIRED_OR_LOCKED' | 'NOT_CONFIGURED';
+  hasCookie: boolean;
+  cookieCount: number;
+  userLabel: string | null;
+  verifiedAt: string | null;
+  sampleUnlockPreview: string | null;
+  message: string;
+}
+
+export interface DirectorySourceHealthItem {
+  source: DirectorySourceId;
+  status: 'ONLINE' | 'SLOW' | 'UPSTREAM_502' | 'CLOUDFLARE_BLOCKED' | 'OFFLINE';
+  statusCode: number;
+  latencyMs: number;
+  recommendation: string;
+}
+
+export interface MultiSourceHealthStatus {
+  sources: Record<DirectorySourceId, DirectorySourceHealthItem>;
+  pendingWebsitesCount: number;
+  cddnAuth: CddnAuthStatus;
+}
 
 export interface TaxonomyItemData {
   id: string;
@@ -56,6 +86,7 @@ export interface BusinessSiteData {
   id: string;
   dedupeKey: string;
   batchId: string;
+  sourceDirectory?: string;
   companyName: string;
   regionName: string;
   categoryName: string;
@@ -101,6 +132,7 @@ export interface BusinessGmailData {
 
 export interface ScrapeBatchData {
   id: string;
+  sourceDirectory?: string;
   regionLabel: string;
   categoryLabel: string;
   sourceEntryUrl: string | null;
@@ -135,6 +167,7 @@ export interface DashboardPayload {
 
 export interface PreviewBusinessItem {
   slug: string;
+  sourceDirectory?: DirectorySourceId;
   tv247ListingUrl: string;
   companyName: string;
   regionName: string;
@@ -339,6 +372,7 @@ export type TurboEngineRunState =
 export interface TurboEngineStatus {
   state: TurboEngineRunState;
   mode: 'FULL_PIPELINE' | 'PENDING_ONLY';
+  activeSources?: DirectorySourceId[];
   batchId: string | null;
   speedProfile: TurboSpeedProfileKey;
   tv247PaceMode: Tv247PaceModeKey;

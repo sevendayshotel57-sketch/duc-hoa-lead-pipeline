@@ -6,6 +6,7 @@ import {
 } from '@/services/turbo-engine.service';
 import { UI_CONFIG, type TurboSpeedProfileId } from '@/config/ui-config';
 import type { Tv247PaceMode } from '@/lib/async-queue';
+import type { DirectorySourceId } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,11 +16,15 @@ export async function POST(request: NextRequest) {
     const body = (await request.json().catch(() => ({}))) as {
       action?: 'START' | 'PAUSE' | 'RESUME';
       mode?: 'FULL_PIPELINE' | 'PENDING_ONLY';
+      sources?: DirectorySourceId[];
       speedProfile?: TurboSpeedProfileId;
       tv247PaceMode?: Tv247PaceMode;
       useChrome9222?: boolean;
       earlyExitOnEmail?: boolean;
       skipVerification?: boolean;
+      deepFetchTvvnDetail?: boolean;
+      cddnScanSitemap?: boolean;
+      cddnGmailOnlyUnlock?: boolean;
       regionCodes?: string[];
       categoryCodes?: string[];
       regionLabel?: string;
@@ -39,11 +44,15 @@ export async function POST(request: NextRequest) {
 
     const result = await startTurboPipeline({
       mode: body.mode,
+      sources: body.sources,
       speedProfile: body.speedProfile,
       tv247PaceMode: body.tv247PaceMode,
       useChrome9222: Boolean(body.useChrome9222),
       earlyExitOnEmail: body.earlyExitOnEmail,
       skipVerification: body.skipVerification,
+      deepFetchTvvnDetail: body.deepFetchTvvnDetail,
+      cddnScanSitemap: body.cddnScanSitemap,
+      cddnGmailOnlyUnlock: body.cddnGmailOnlyUnlock,
       regionCodes: body.regionCodes,
       categoryCodes: body.categoryCodes,
       regionLabel: body.regionLabel,

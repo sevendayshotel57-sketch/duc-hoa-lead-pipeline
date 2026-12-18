@@ -3,6 +3,8 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { UI_CONFIG } from '@/config/ui-config';
 
+import type { GmailFoundOriginFilter } from '@/types/tv247';
+
 export interface GmailExportFilter {
   emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
   regionName?: string;
@@ -14,7 +16,7 @@ export interface GmailExportFilter {
     | 'CATCH_ALL_OR_MX'
     | 'UNVERIFIED'
     | 'DEAD';
-  origin?: 'ALL' | 'COMPANY_WEBSITE' | 'TV247_DIRECT' | 'MULTI_MACHINE_IMPORT';
+  origin?: GmailFoundOriginFilter;
   q?: string;
 }
 
@@ -272,6 +274,7 @@ export async function generateGmailsExportBuffer(
     cols.phone,
     cols.address,
     cols.websiteUrl,
+    cols.foundOrigin,
     cols.foundOnUrl,
     cols.createdAt,
   ];
@@ -288,6 +291,7 @@ export async function generateGmailsExportBuffer(
     r.phone || '',
     r.address || '',
     r.websiteUrl || '',
+    UI_CONFIG.statusLabels.foundOrigin[r.foundOrigin] || r.foundOrigin,
     r.foundOnUrl,
     r.createdAt.toISOString(),
   ]);

@@ -255,6 +255,77 @@ export async function fetchHtmlViaTempChrome(
   }
 }
 
+export async function openUrlInTempChrome(
+  url: string,
+  actionLabel?: string
+): Promise<TempChromeStatus> {
+  const { page } = await launchOrConnectTempChrome();
+  const st = getChromeState();
+  st.status.currentUrl = url;
+  st.status.lastAction = actionLabel || `Đang mở trang đăng nhập ${url}`;
+  try {
+    await page.bringToFront().catch(() => {});
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    st.status.currentUrl = page.url();
+  } catch {
+    st.status.currentUrl = page.url() || url;
+  }
+  return { ...st.status, isOpen: true };
+}
+
+export async function captureCookiesFromTempChromeAndClose(
+  domainUrl: string,
+  hostSuffix: string
+): Promise<{
+  cookieHeader: string;
+  userAgent: string;
+  cookieCount: number;
+  cookieNames: string[];
+}> {
+  const open = await isPort9222Open();
+  if (!open) {
+    throw new Error(
+      'Cổng Chrome 9222 chưa mở. Hãy bấm "1. Mở Chrome 9222 Đăng Nhập VBC" và hoàn tất đăng nhập trước.'
+    );
+  }
+
+  const { page } = await launchOrConnectTempChrome();
+  const cdp = await page.createCDPSession();
+  let cookieHeader = '';
+  let cookieCount = 0;
+  let cookieNames: string[] = [];
+  let userAgent = '';
+
+  try {
+    const res = (await cdp.send('Network.getCookies', {
+      urls: [domainUrl],
+    })) as {
+      cookies?: Array<{ name: string; value: string; domain?: string }>;
+    };
+
+    const suffix = hostSuffix.toLowerCase().replace(/^\./, '');
+    const matched = (res.cookies || []).filter((c) => {
+      const dom = (c.domain || '').toLowerCase().replace(/^\./, '');
+      return !dom || dom === suffix || dom.endsWith(`.${suffix}`);
+    });
+
+    cookieCount = matched.length;
+    cookieNames = matched.map((c) => c.name);
+    cookieHeader = matched.map((c) => `${c.name}=${c.value}`).join('; ');
+    userAgent = await page.evaluate(() => navigator.userAgent).catch(() => '');
+  } finally {
+    await cdp.detach().catch(() => {});
+    await closeAndCleanTempChrome();
+  }
+
+  return {
+    cookieHeader,
+    userAgent,
+    cookieCount,
+    cookieNames,
+  };
+}
+
 export async function highlightGmailsOnTempChrome(emails: string[]): Promise<void> {
   const st = getChromeState();
   if (!st.page || st.page.isClosed() || emails.length === 0) return;
