@@ -8,20 +8,21 @@ import {
   tvvnOriginGate,
   type Tv247PaceMode,
 } from '@/lib/async-queue';
+import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
 import { UI_CONFIG } from '@/config/ui-config';
 import type { DirectorySourceId } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function detectSource(explicit?: DirectorySourceId, directUrl?: string): DirectorySourceId {
+function detectSource(explicit?: DirectorySourceId, directUrl?: string): DirectorySourceId | null {
   if (directUrl) {
     const lower = directUrl.toLowerCase();
     if (lower.includes('trangvangvietnam.com')) return 'TRANGVANGVIETNAM';
     if (lower.includes('congdongdoanhnghiep.vn')) return 'CONGDONGDOANHNGHIEP';
     if (lower.includes('trangvang247.com')) return 'TRANGVANG247';
   }
-  return explicit || 'TRANGVANG247';
+  return explicit ?? null;
 }
 
 export async function POST(request: NextRequest) {
@@ -36,6 +37,10 @@ export async function POST(request: NextRequest) {
       tv247PaceMode?: Tv247PaceMode;
     };
 
+    if (body.useChrome9222 !== true) {
+      await closeTempChrome9222IfRunning().catch(() => {});
+    }
+
     if (body.tv247PaceMode === 'MULTI_MACHINE_SAFE' || body.tv247PaceMode === 'SINGLE_MACHINE') {
       tv247OriginGate.setMode(body.tv247PaceMode);
       tvvnOriginGate.setMode(body.tv247PaceMode);
@@ -43,13 +48,20 @@ export async function POST(request: NextRequest) {
     }
 
     const activeSource = detectSource(body.source, body.directUrl?.trim());
+    if (!activeSource) {
+      return NextResponse.json(
+        { error: UI_CONFIG.errors.noSourceSelected },
+        { status: 400 }
+      );
+    }
+
     if (activeSource === 'TRANGVANGVIETNAM') {
       const result = await previewTrangVangVietNam({
         provinceSlug: body.provinceSlug?.trim() || undefined,
         categorySlug: body.categorySlug?.trim() || undefined,
         keyword: body.keyword?.trim() || undefined,
         directUrl: body.directUrl?.trim() || undefined,
-        useChrome9222: Boolean(body.useChrome9222),
+        useChrome9222: body.useChrome9222 === true,
       });
       return NextResponse.json(result);
     }
@@ -69,7 +81,7 @@ export async function POST(request: NextRequest) {
       categorySlug: body.categorySlug?.trim() || undefined,
       keyword: body.keyword?.trim() || undefined,
       directUrl: body.directUrl?.trim() || undefined,
-      useChrome9222: Boolean(body.useChrome9222),
+      useChrome9222: body.useChrome9222 === true,
     });
 
     return NextResponse.json(result);

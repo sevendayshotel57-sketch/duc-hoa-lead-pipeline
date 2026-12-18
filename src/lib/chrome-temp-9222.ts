@@ -215,6 +215,16 @@ export async function closeAndCleanTempChrome(): Promise<TempChromeStatus> {
   return { ...st.status };
 }
 
+export async function closeTempChrome9222IfRunning(): Promise<boolean> {
+  const st = getChromeState();
+  const open = await isPort9222Open();
+  if (!open && !st.browser?.connected && !st.childPid) {
+    return false;
+  }
+  await closeAndCleanTempChrome().catch(() => {});
+  return true;
+}
+
 export async function fetchHtmlViaTempChrome(
   url: string,
   options: { timeoutMs?: number; actionLabel?: string } = {}

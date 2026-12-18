@@ -580,18 +580,18 @@ export async function loginCddnWithCredentials(
   }
 
   const loginPageUrl = `${CDDN_ORIGIN}/dang-nhap`;
-  const pageRes = await fetch(loginPageUrl, {
-    headers: {
-      'User-Agent': cddnAuthOriginGate.nextUserAgent(),
-      Accept: 'text/html,application/xhtml+xml',
-    },
-    cache: 'no-store',
+  const pageRes = await fetchCddnResilient(loginPageUrl, {
+    maxRetries: 1,
+    minGateDelayOverrideMs: 0,
+    maxGateDelayOverrideMs: 0,
   });
-  const loginHtml = await pageRes.text();
-  const initialCookies =
-    typeof (pageRes.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
-      ? (pageRes.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
-      : [];
+  if (!pageRes.ok || !pageRes.body) {
+    throw new Error(
+      `Không tải được trang đăng nhập VBC (HTTP ${pageRes.status}: ${pageRes.error || 'NET_ERR'}).`
+    );
+  }
+  const loginHtml = pageRes.body;
+  const initialCookies = pageRes.setCookies || [];
 
   const $ = cheerio.load(loginHtml);
   const loginForm = $('form')
@@ -1046,15 +1046,20 @@ export async function checkCddnHealth(): Promise<DirectorySourceHealthItem> {
       status: res.status >= 500 ? 'UPSTREAM_502' : 'OFFLINE',
       statusCode: res.status,
       latencyMs,
-      recommendation: `VBC phản hồi HTTP ${res.status || 0}.`,
+      recommendation:
+        res.status === 0
+          ? `Cộng Đồng Doanh Nghiệp (VBC): ${res.error || `HTTP 0 [${res.errorCode || 'NET_ERR'}]`}.`
+          : `VBC phản hồi HTTP ${res.status}.`,
     };
-  } catch {
+  } catch (err) {
     return {
       source: 'CONGDONGDOANHNGHIEP',
       status: 'OFFLINE',
       statusCode: 0,
       latencyMs: Date.now() - startedAt,
-      recommendation: 'Không thể kết nối tới congdongdoanhnghiep.vn.',
+      recommendation: `Không thể kết nối tới congdongdoanhnghiep.vn (${
+        err instanceof Error ? err.message : 'NET_ERR'
+      }).`,
     };
   }
 }

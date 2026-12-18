@@ -591,10 +591,28 @@ export function clearDnsAliveCache(): void {
   dnsPendingCache.clear();
 }
 
+const DIRECTORY_HOST_SUFFIXES = [
+  'trangvang247.com',
+  'trangvangvietnam.com',
+  'congdongdoanhnghiep.vn',
+] as const;
+
+export function isProtectedDirectoryHost(hostname: string): boolean {
+  const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/^www\./, '');
+  if (!cleanHost) return false;
+  return DIRECTORY_HOST_SUFFIXES.some(
+    (suffix) => cleanHost === suffix || cleanHost.endsWith(`.${suffix}`)
+  );
+}
+
 async function checkHostDnsAlive(hostname: string, dnsTimeoutMs: number): Promise<boolean> {
   const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!cleanHost) return false;
-  if (cleanHost === 'localhost' || net.isIP(cleanHost) !== 0) {
+  if (
+    cleanHost === 'localhost' ||
+    net.isIP(cleanHost) !== 0 ||
+    isProtectedDirectoryHost(cleanHost)
+  ) {
     return true;
   }
 
@@ -1296,8 +1314,10 @@ const DEFAULT_TV247_RETRY_JITTERS_MS = [1000, 1500, 2000, 3000] as const;
 export interface FetchTv247ResilientOptions {
   headerTimeoutMs?: number;
   bodyTimeoutMs?: number;
+  totalTimeoutMs?: number;
   dnsTimeoutMs?: number;
   maxBytes?: number;
+  maxHops?: number;
   maxRetries?: number;
   followRedirects?: boolean;
   expectJson?: boolean;
@@ -1315,25 +1335,487 @@ export interface Tv247ResilientResult extends FastFetchResult {
   attempts: number;
   upstreamOverloaded: boolean;
   usedConnectionClose: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  setCookies?: string[];
 }
 
-async function fetchWithOriginGateResilient(
-  gate: Tv247OriginGate,
-  sourceTag: string,
-  url: string,
-  options: FetchTv247ResilientOptions = {}
+export interface FetchDirectoryHtmlOptions extends FetchTv247ResilientOptions {
+  gate?: Tv247OriginGate;
+  sourceTag?: string;
+}
+
+const DEFAULT_DIR_RETRY_DELAYS_MS = [1200, 2800, 5000] as const;
+
+function getRegistrableBaseHost(hostname: string): string {
+  const clean = hostname.trim().toLowerCase().replace(/^www\./, '');
+  const parts = clean.split('.');
+  if (parts.length <= 2) return clean;
+  if (parts[parts.length - 1] === 'vn' && parts[parts.length - 2] === 'com' && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return parts.slice(-2).join('.');
+}
+
+function mergeCookieHeaderMap(existingHeader: string, setCookieHeaders: string[]): string {
+  const map = new Map<string, string>();
+  if (existingHeader.trim()) {
+    for (const part of existingHeader.split(/[;\r\n]+/)) {
+      const trimmed = part.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+      }
+    }
+  }
+  for (const sc of setCookieHeaders) {
+    const firstPair = (sc || '').split(';')[0]?.trim() || '';
+    const eq = firstPair.indexOf('=');
+    if (eq > 0) {
+      map.set(firstPair.slice(0, eq).trim(), firstPair.slice(eq + 1).trim());
+    }
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function singleDirectoryHttpAttempt(
+  rawUrl: string,
+  opts: {
+    headerTimeoutMs: number;
+    totalTimeoutMs: number;
+    maxBytes: number;
+    maxHops: number;
+    followRedirects: boolean;
+    expectJson: boolean;
+    forceCloseConnection: boolean;
+    cookieHeader: string;
+    userAgent: string;
+    signal?: AbortSignal;
+    extraHeaders?: Record<string, string>;
+  }
 ): Promise<Tv247ResilientResult> {
-  const maxRetries = Math.max(0, options.maxRetries ?? 4);
-  const headerTimeoutMs = options.headerTimeoutMs ?? 12000;
-  const bodyTimeoutMs = options.bodyTimeoutMs ?? 10000;
-  const dnsTimeoutMs = options.dnsTimeoutMs ?? 2000;
-  const maxBytes = options.maxBytes ?? 1500 * 1024;
-  const maxRedirects = options.followRedirects === false ? 0 : 4;
+  const startedAt = Date.now();
+
+  return new Promise((resolve) => {
+    if (opts.signal?.aborted || isGlobalStopRequested()) {
+      resolve({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: 0,
+        abortedEarly: true,
+        attempts: 1,
+        upstreamOverloaded: false,
+        usedConnectionClose: opts.forceCloseConnection,
+        errorCode: 'ABORTED',
+        errorMessage: 'ABORTED',
+        error: 'HTTP 0 [ABORTED:ABORTED]',
+      });
+      return;
+    }
+
+    let currentUrl: string;
+    try {
+      currentUrl = new URL(rawUrl.trim()).toString();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'URL không hợp lệ';
+      resolve({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        attempts: 1,
+        upstreamOverloaded: false,
+        usedConnectionClose: opts.forceCloseConnection,
+        errorCode: 'ERR_INVALID_URL',
+        errorMessage: msg,
+        error: `HTTP 0 [ERR_INVALID_URL:${msg}]`,
+      });
+      return;
+    }
+
+    let settled = false;
+    let activeReq: http.ClientRequest | null = null;
+    let headerTimer: NodeJS.Timeout | undefined;
+    let totalTimer: NodeJS.Timeout | undefined;
+    let activeCookie = opts.cookieHeader;
+    const collectedSetCookies: string[] = [];
+    let hops = 0;
+
+    const cleanup = () => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = undefined;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finish = (result: Tv247ResilientResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      try {
+        activeReq?.destroy();
+      } catch {
+        // ignore
+      }
+      finish({
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        abortedEarly: true,
+        attempts: 1,
+        upstreamOverloaded: false,
+        usedConnectionClose: opts.forceCloseConnection,
+        errorCode: 'ABORTED',
+        errorMessage: 'ABORTED',
+        error: 'HTTP 0 [ABORTED:ABORTED]',
+      });
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    totalTimer = setTimeout(() => {
+      try {
+        activeReq?.destroy();
+      } catch {
+        // ignore
+      }
+      finish({
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        attempts: 1,
+        upstreamOverloaded: false,
+        usedConnectionClose: opts.forceCloseConnection,
+        errorCode: 'TOTAL_TIMEOUT',
+        errorMessage: `Quá thời gian đọc trang ${opts.totalTimeoutMs}ms`,
+        error: `HTTP 0 [TOTAL_TIMEOUT:Quá thời gian đọc trang ${opts.totalTimeoutMs}ms]`,
+      });
+    }, opts.totalTimeoutMs);
+
+    const runHop = (targetUrl: string) => {
+      if (settled) return;
+
+      let urlObj: URL;
+      try {
+        urlObj = new URL(targetUrl);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Redirect URL không hợp lệ';
+        finish({
+          ok: false,
+          status: 0,
+          finalUrl: targetUrl,
+          contentType: '',
+          body: '',
+          bytesRead: 0,
+          elapsedMs: Date.now() - startedAt,
+          attempts: 1,
+          upstreamOverloaded: false,
+          usedConnectionClose: opts.forceCloseConnection,
+          errorCode: 'ERR_INVALID_URL',
+          errorMessage: msg,
+          error: `HTTP 0 [ERR_INVALID_URL:${msg}]`,
+        });
+        return;
+      }
+
+      const isHttps = urlObj.protocol === 'https:';
+      const transport = isHttps ? https : http;
+      const headers: Record<string, string> = {
+        'User-Agent': opts.userAgent,
+        Accept: opts.expectJson
+          ? 'application/json, text/plain, */*'
+          : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Upgrade-Insecure-Requests': '1',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none',
+        'Cache-Control': 'no-cache',
+        Connection: 'close',
+        ...opts.extraHeaders,
+      };
+      if (activeCookie.trim()) {
+        headers.Cookie = activeCookie.trim();
+      }
+
+      const reqOptions: https.RequestOptions = {
+        protocol: urlObj.protocol,
+        hostname: urlObj.hostname,
+        port: urlObj.port || (isHttps ? 443 : 80),
+        path: `${urlObj.pathname}${urlObj.search}`,
+        method: 'GET',
+        family: 4,
+        agent: false,
+        headers,
+        ...(isHttps
+          ? {
+              servername: urlObj.hostname,
+              rejectUnauthorized: false,
+              minVersion: 'TLSv1.2' as const,
+            }
+          : {}),
+      };
+
+      if (headerTimer) clearTimeout(headerTimer);
+      headerTimer = setTimeout(() => {
+        try {
+          activeReq?.destroy();
+        } catch {
+          // ignore
+        }
+        finish({
+          ok: false,
+          status: 0,
+          finalUrl: currentUrl,
+          contentType: '',
+          body: '',
+          bytesRead: 0,
+          elapsedMs: Date.now() - startedAt,
+          attempts: 1,
+          upstreamOverloaded: false,
+          usedConnectionClose: true,
+          errorCode: 'HEADER_TIMEOUT',
+          errorMessage: `Quá thời gian chờ Header ${opts.headerTimeoutMs}ms`,
+          error: `HTTP 0 [HEADER_TIMEOUT:Quá thời gian chờ Header ${opts.headerTimeoutMs}ms]`,
+        });
+      }, opts.headerTimeoutMs);
+
+      const req = transport.request(reqOptions, (res) => {
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = undefined;
+        }
+
+        const status = res.statusCode ?? 0;
+        const contentType = String(res.headers['content-type'] ?? '');
+        const rawSetCookie = res.headers['set-cookie'];
+        if (Array.isArray(rawSetCookie) && rawSetCookie.length > 0) {
+          collectedSetCookies.push(...rawSetCookie);
+        }
+
+        const locRaw = res.headers.location;
+        const locationHeader = Array.isArray(locRaw) ? locRaw[0] : locRaw;
+
+        if (status >= 300 && status < 400 && locationHeader) {
+          res.resume();
+          if (opts.followRedirects && hops < opts.maxHops) {
+            try {
+              const nextUrlObj = new URL(locationHeader, urlObj.toString());
+              if (
+                Array.isArray(rawSetCookie) &&
+                rawSetCookie.length > 0 &&
+                getRegistrableBaseHost(nextUrlObj.hostname) ===
+                  getRegistrableBaseHost(urlObj.hostname)
+              ) {
+                activeCookie = mergeCookieHeaderMap(activeCookie, rawSetCookie);
+              }
+              hops += 1;
+              currentUrl = nextUrlObj.toString();
+              runHop(currentUrl);
+              return;
+            } catch {
+              // Fall through if invalid Location
+            }
+          }
+          finish({
+            ok: false,
+            status,
+            finalUrl: currentUrl,
+            contentType,
+            body: '',
+            locationHeader,
+            bytesRead: 0,
+            elapsedMs: Date.now() - startedAt,
+            attempts: 1,
+            upstreamOverloaded: false,
+            usedConnectionClose: true,
+            setCookies: collectedSetCookies,
+          });
+          return;
+        }
+
+        const enc = String(res.headers['content-encoding'] ?? '').toLowerCase().trim();
+        let outputStream: NodeJS.ReadableStream = res;
+        if (enc.includes('br')) {
+          outputStream = res.pipe(
+            zlib.createBrotliDecompress({ finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH })
+          );
+        } else if (enc.includes('gzip') || enc.includes('x-gzip')) {
+          outputStream = res.pipe(
+            zlib.createGunzip({ finishFlush: zlib.constants.Z_SYNC_FLUSH })
+          );
+        } else if (enc.includes('deflate')) {
+          outputStream = res.pipe(
+            zlib.createInflate({ finishFlush: zlib.constants.Z_SYNC_FLUSH })
+          );
+        }
+
+        const decodedChunks: Buffer[] = [];
+        let decodedBytes = 0;
+        let hitCap = false;
+        let streamEnded = false;
+
+        const finalizeBody = (streamErr?: unknown) => {
+          if (streamEnded || settled) return;
+          streamEnded = true;
+
+          const bodyBuf = Buffer.concat(decodedChunks);
+          const charsetIso = /charset=iso-8859-1|latin1/i.test(contentType);
+          const html = bodyBuf.toString(charsetIso ? 'latin1' : 'utf8');
+
+          // Recover gracefully if server closed compressed stream without footer after sending >1KB valid HTML
+          if (streamErr && !(status >= 200 && status < 400 && html.length > 1024)) {
+            const errObj = streamErr as NodeJS.ErrnoException;
+            const code = errObj?.code || 'ZLIB_ERR';
+            const msg = errObj?.message || 'Lỗi giải nén stream';
+            finish({
+              ok: false,
+              status: 0,
+              finalUrl: currentUrl,
+              contentType,
+              body: html,
+              bytesRead: decodedBytes,
+              elapsedMs: Date.now() - startedAt,
+              attempts: 1,
+              upstreamOverloaded: false,
+              usedConnectionClose: true,
+              errorCode: code,
+              errorMessage: msg,
+              error: `HTTP 0 [${code}:${msg}]`,
+              setCookies: collectedSetCookies,
+            });
+            return;
+          }
+
+          finish({
+            ok: status >= 200 && status < 400,
+            status,
+            finalUrl: currentUrl,
+            contentType,
+            body: html,
+            bytesRead: decodedBytes,
+            elapsedMs: Date.now() - startedAt,
+            abortedEarly: hitCap,
+            attempts: 1,
+            upstreamOverloaded: false,
+            usedConnectionClose: true,
+            setCookies: collectedSetCookies,
+          });
+        };
+
+        outputStream.on('data', (chunk: Buffer) => {
+          if (settled || streamEnded) return;
+          const remaining = opts.maxBytes - decodedBytes;
+          if (remaining <= 0) {
+            hitCap = true;
+            try {
+              res.destroy();
+            } catch {
+              // ignore
+            }
+            finalizeBody(undefined);
+            return;
+          }
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          decodedChunks.push(slice);
+          decodedBytes += slice.length;
+          if (decodedBytes >= opts.maxBytes) {
+            hitCap = true;
+            try {
+              res.destroy();
+            } catch {
+              // ignore
+            }
+            finalizeBody(undefined);
+          }
+        });
+
+        outputStream.on('end', () => finalizeBody(undefined));
+        outputStream.on('close', () => finalizeBody(undefined));
+        outputStream.on('error', (err) => finalizeBody(err));
+        res.on('error', (err) => finalizeBody(err));
+      });
+
+      activeReq = req;
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        if (settled) return;
+        const code = err?.code || 'NET_ERR';
+        const msg = err?.message || 'Lỗi kết nối socket';
+        finish({
+          ok: false,
+          status: 0,
+          finalUrl: currentUrl,
+          contentType: '',
+          body: '',
+          bytesRead: 0,
+          elapsedMs: Date.now() - startedAt,
+          attempts: 1,
+          upstreamOverloaded: false,
+          usedConnectionClose: true,
+          errorCode: code,
+          errorMessage: msg,
+          error: `HTTP 0 [${code}:${msg}]`,
+        });
+      });
+
+      req.end();
+    };
+
+    runHop(currentUrl);
+  });
+}
+
+/**
+ * Dedicated streaming directory fetcher (pure http/https + IPv4 + TLS SNI + Z_SYNC_FLUSH zlib + 3.5MB cap).
+ * Prevents false HTTP 0 caused by Undici cert checks, IPv6 hangs, Z_BUF_ERROR footers, or 220KB cutoffs.
+ */
+export async function fetchDirectoryHtmlResilient(
+  url: string,
+  options: FetchDirectoryHtmlOptions = {}
+): Promise<Tv247ResilientResult> {
+  const maxRetries = Math.max(0, options.maxRetries ?? 3);
+  const headerTimeoutMs = options.headerTimeoutMs ?? 15000;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 22000;
+  const maxBytes = options.maxBytes ?? Math.floor(3.5 * 1024 * 1024);
+  const maxHops = options.maxHops ?? 6;
+  const followRedirects = options.followRedirects !== false;
+  const sourceTag = options.sourceTag || 'DIR';
+  const gate = options.gate;
 
   let attempts = 0;
   let upstreamOverloaded = false;
-  let usedConnectionClose = false;
-  let lastResult: FastFetchResult = {
+  let lastResult: Tv247ResilientResult = {
     ok: false,
     status: 0,
     finalUrl: url,
@@ -1341,7 +1823,12 @@ async function fetchWithOriginGateResilient(
     body: '',
     bytesRead: 0,
     elapsedMs: 0,
-    error: `Không nhận được phản hồi từ ${sourceTag}`,
+    attempts: 0,
+    upstreamOverloaded: false,
+    usedConnectionClose: true,
+    errorCode: 'NO_RESPONSE',
+    errorMessage: `Không nhận được phản hồi từ ${sourceTag}`,
+    error: `HTTP 0 [NO_RESPONSE:Không nhận được phản hồi từ ${sourceTag}]`,
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -1349,48 +1836,34 @@ async function fetchWithOriginGateResilient(
       break;
     }
 
-    const forceCloseConnection = attempt > 0;
-    if (forceCloseConnection) {
-      usedConnectionClose = true;
-    }
-
     attempts += 1;
+    const ua = options.userAgent?.trim() || gate?.nextUserAgent() || DEFAULT_BROWSER_HEADERS['User-Agent'];
+
+    const executeAttempt = () =>
+      singleDirectoryHttpAttempt(url, {
+        headerTimeoutMs,
+        totalTimeoutMs,
+        maxBytes,
+        maxHops,
+        followRedirects,
+        expectJson: Boolean(options.expectJson),
+        forceCloseConnection: true,
+        cookieHeader: options.cookieHeader || '',
+        userAgent: ua,
+        signal: options.signal,
+        extraHeaders: options.headers,
+      });
 
     try {
-      const requestHeaders: Record<string, string> = {
-        'User-Agent': options.userAgent?.trim() || gate.nextUserAgent(),
-        Accept: options.expectJson
-          ? 'application/json, text/plain, */*'
-          : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8',
-        'Cache-Control': 'no-cache',
-        ...options.headers,
-      };
-      if (options.cookieHeader?.trim()) {
-        requestHeaders.Cookie = options.cookieHeader.trim();
-      }
-
-      lastResult = await gate.schedule(
-        () =>
-          fastFetchHtml(url, {
-            dnsTimeoutMs,
-            headerTimeoutMs,
-            bodyTimeoutMs,
-            maxBytes,
-            maxRedirects,
-            allowInsecureTls: true,
-            skipNonHtmlContentType: false,
-            forceCloseConnection,
+      lastResult = gate
+        ? await gate.schedule(executeAttempt, {
             signal: options.signal,
-            headers: requestHeaders,
-          }),
-        {
-          signal: options.signal,
-          minDelayOverrideMs: options.minGateDelayOverrideMs,
-          maxDelayOverrideMs: options.maxGateDelayOverrideMs,
-        }
-      );
+            minDelayOverrideMs: options.minGateDelayOverrideMs,
+            maxDelayOverrideMs: options.maxGateDelayOverrideMs,
+          })
+        : await executeAttempt();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ABORTED';
       lastResult = {
         ok: false,
         status: 0,
@@ -1399,44 +1872,55 @@ async function fetchWithOriginGateResilient(
         body: '',
         bytesRead: 0,
         elapsedMs: 0,
-        error: err instanceof Error ? err.message : 'ABORTED',
+        attempts,
+        upstreamOverloaded,
+        usedConnectionClose: true,
+        errorCode: 'GATE_ABORTED',
+        errorMessage: msg,
+        error: `HTTP 0 [GATE_ABORTED:${msg}]`,
       };
       break;
     }
 
     const isRedirectSuccess =
-      options.followRedirects === false && lastResult.status >= 300 && lastResult.status < 400;
+      !followRedirects && lastResult.status >= 300 && lastResult.status < 400;
 
     if (lastResult.ok || isRedirectSuccess) {
       return {
         ...lastResult,
         attempts,
         upstreamOverloaded,
-        usedConnectionClose,
+        usedConnectionClose: true,
       };
     }
 
-    if (!isTv247RetryableResult(lastResult)) {
+    const retryableNet =
+      lastResult.status === 0 &&
+      lastResult.errorCode !== 'ERR_INVALID_URL' &&
+      lastResult.errorCode !== 'ABORTED' &&
+      lastResult.errorCode !== 'GATE_ABORTED';
+    const retryableHttp = TV247_RETRYABLE_STATUSES.has(lastResult.status);
+
+    if (!retryableNet && !retryableHttp) {
       return {
         ...lastResult,
         attempts,
         upstreamOverloaded: false,
-        usedConnectionClose,
+        usedConnectionClose: true,
       };
     }
 
     upstreamOverloaded = true;
-    gate.notifyUpstreamOverload();
+    gate?.notifyUpstreamOverload();
 
     if (attempt < maxRetries) {
       const waitMs = options.retryDelaysMs
-        ? options.retryDelaysMs[Math.min(attempt, options.retryDelaysMs.length - 1)] ?? 100
-        : (DEFAULT_TV247_RETRY_BASES_MS[attempt] ?? 28000) +
-          Math.floor(Math.random() * ((DEFAULT_TV247_RETRY_JITTERS_MS[attempt] ?? 3000) + 1));
+        ? options.retryDelaysMs[Math.min(attempt, options.retryDelaysMs.length - 1)] ?? 1200
+        : (DEFAULT_DIR_RETRY_DELAYS_MS[attempt] ?? 5000);
 
       options.onRetryLog?.(
         formatTimeLog(
-          `[${sourceTag} HTTP ${lastResult.status || 'RESET'}] Thử lại lần ${attempt + 1}/${maxRetries} với Connection: close sau ${Math.round(waitMs / 100) / 10}s (giảm Làn 1 về 1 luồng).`
+          `[${sourceTag} ${lastResult.status ? `HTTP ${lastResult.status}` : `HTTP 0 [${lastResult.errorCode || 'NET_ERR'}]`}] Thử lại lần ${attempt + 1}/${maxRetries} với socket mới sau ${Math.round(waitMs / 100) / 10}s.`
         )
       );
 
@@ -1448,35 +1932,45 @@ async function fetchWithOriginGateResilient(
     ...lastResult,
     attempts,
     upstreamOverloaded,
-    usedConnectionClose,
+    usedConnectionClose: true,
   };
 }
 
 /**
  * Dedicated resilient HTTP fetcher for trangvang247.com:
- * - Routes every attempt strictly through tv247OriginGate.
- * - On 500/502/503/504/429/520-524 or ECONNRESET: notifies adaptive throttling,
- *   forces Connection: close, and retries with Exponential Backoff + Jitter.
+ * Routes through tv247OriginGate + fetchDirectoryHtmlResilient.
  */
 export async function fetchTv247Resilient(
   url: string,
   options: FetchTv247ResilientOptions = {}
 ): Promise<Tv247ResilientResult> {
-  return fetchWithOriginGateResilient(tv247OriginGate, 'TV247', url, options);
+  return fetchDirectoryHtmlResilient(url, {
+    ...options,
+    gate: tv247OriginGate,
+    sourceTag: 'TV247',
+  });
 }
 
 export async function fetchTvvnResilient(
   url: string,
   options: FetchTv247ResilientOptions = {}
 ): Promise<Tv247ResilientResult> {
-  return fetchWithOriginGateResilient(tvvnOriginGate, 'TVVN', url, options);
+  return fetchDirectoryHtmlResilient(url, {
+    ...options,
+    gate: tvvnOriginGate,
+    sourceTag: 'TVVN',
+  });
 }
 
 export async function fetchCddnResilient(
   url: string,
   options: FetchTv247ResilientOptions = {}
 ): Promise<Tv247ResilientResult> {
-  return fetchWithOriginGateResilient(cddnAuthOriginGate, 'VBC', url, options);
+  return fetchDirectoryHtmlResilient(url, {
+    ...options,
+    gate: cddnAuthOriginGate,
+    sourceTag: 'VBC',
+  });
 }
 
 export async function fetchTv247JsonResilient<T>(

@@ -8,11 +8,17 @@ import {
   DynamicWorkerQueue,
   clearDnsAliveCache,
   fastFetchHtml,
+  fetchDirectoryHtmlResilient,
   fetchHtmlSmart,
   fetchTv247Resilient,
   sleep,
   tv247OriginGate,
 } from '../src/lib/async-queue';
+import { getTempChromeStatus } from '../src/lib/chrome-temp-9222';
+import {
+  buildIsolatedTurboCombos,
+  detectDirectUrlSource,
+} from '../src/services/turbo-engine.service';
 import {
   classifyAndNormalizeAnyEmail,
   decodeCloudflareEmail,
@@ -1029,6 +1035,74 @@ async function main() {
       'Khong bao gio ro ri cddoanhnghiepvietnam@gmail.com'
     );
   }
+
+  // Live HTTP 0 elimination checks + strict source isolation + Chrome 9222 lock-down
+  const [cddnHomeRes, cddnHcmRes, tvvnHomeRes, tvvnEmailRes] = await Promise.all([
+    fetchDirectoryHtmlResilient('https://congdongdoanhnghiep.vn/doanh-nghiep'),
+    fetchDirectoryHtmlResilient('https://congdongdoanhnghiep.vn/doanh-nghiep-tai/ho-chi-minh'),
+    fetchDirectoryHtmlResilient('https://www.trangvangvietnam.com/'),
+    fetchDirectoryHtmlResilient('https://www.trangvangvietnam.com/psearch/email.html?page=1'),
+  ]);
+  assert.equal(cddnHomeRes.status, 200, `VBC home must not be HTTP 0 (got ${cddnHomeRes.status})`);
+  assert.ok(cddnHomeRes.body.length > 10_000, 'VBC home HTML length > 10KB');
+  assert.ok(
+    parseCddnListHtml(cddnHomeRes.body, 'https://congdongdoanhnghiep.vn/doanh-nghiep').profileUrls
+      .length >= 1,
+    'VBC home must parse real /doanh-nghiep/ links'
+  );
+  assert.equal(cddnHcmRes.status, 200, `VBC HCM must not be HTTP 0 (got ${cddnHcmRes.status})`);
+  assert.ok(cddnHcmRes.body.length > 10_000, 'VBC HCM HTML length > 10KB');
+
+  assert.notEqual(tvvnHomeRes.status, 0, 'TVVN home must NEVER return HTTP 0');
+  assert.ok(
+    tvvnHomeRes.status === 200 || tvvnHomeRes.status === 403,
+    `TVVN home unexpected status ${tvvnHomeRes.status}`
+  );
+  assert.notEqual(tvvnEmailRes.status, 0, 'TVVN email page must NEVER return HTTP 0');
+  assert.ok(
+    tvvnEmailRes.status === 200 || tvvnEmailRes.status === 403,
+    `TVVN email unexpected status ${tvvnEmailRes.status}`
+  );
+
+  // Strict source isolation checks
+  const isolatedPlan = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['TRANGVANGVIETNAM'],
+    regionCodes: ['ho-chi-minh', 'TVVN_REGION_tp-ho-chi-minh'],
+    categoryCodes: ['xay-dung', 'TVVN_CAT_psearch-email'],
+  });
+  assert.deepEqual(isolatedPlan.selectedSources, ['TRANGVANGVIETNAM']);
+  assert.ok(isolatedPlan.combos.length >= 1, 'Isolated combos must produce TVVN work');
+  assert.ok(
+    isolatedPlan.combos.every((c) => c.source === 'TRANGVANGVIETNAM'),
+    'Must NEVER emit TRANGVANG247 combo when TRANGVANG247 is unchecked'
+  );
+  assert.equal(isolatedPlan.combos[0].source, 'TRANGVANGVIETNAM');
+  assert.equal(isolatedPlan.combos[0].provinceSlug, 'TVVN_REGION_tp-ho-chi-minh');
+  assert.equal(isolatedPlan.combos[0].categorySlug, 'TVVN_CAT_psearch-email');
+
+  assert.throws(
+    () =>
+      buildIsolatedTurboCombos({
+        mode: 'FULL_PIPELINE',
+        sources: [],
+        regionCodes: ['ho-chi-minh'],
+        categoryCodes: ['xay-dung'],
+      }),
+    /Vui lòng tích chọn ít nhất 1 nguồn danh bạ để bắt đầu\./
+  );
+
+  assert.equal(
+    detectDirectUrlSource('https://www.trangvangvietnam.com/psearch/email.html'),
+    'TRANGVANGVIETNAM'
+  );
+  assert.equal(
+    detectDirectUrlSource('https://congdongdoanhnghiep.vn/doanh-nghiep'),
+    'CONGDONGDOANHNGHIEP'
+  );
+
+  const chromeSt = await getTempChromeStatus();
+  assert.equal(chromeSt.isOpen, false, 'Chrome 9222 must remain closed when useChrome9222 is false');
 
   const [group10SitesCount, group10EmailsCount] = await Promise.all([
     prisma.businessSite.count(),

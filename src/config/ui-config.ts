@@ -196,10 +196,11 @@ export const UI_CONFIG = {
       'Ví dụ:\nhttps://trangvang247.com/ho-chi-minh/xay-dung\nhttps://trangvangvietnam.com/psearch/email.html?page=1\nhttps://congdongdoanhnghiep.vn/doanh-nghiep-tai/ho-chi-minh',
     maxPagesLabel: 'Số trang tối đa mỗi tổ hợp:',
     chromeSectionLabel:
-      'Mở Chrome thật cổng 9222 để quan sát trực tiếp quá trình vào trangvang247.com & Website doanh nghiệp (Profile lưu tại thư mục tạm OS - 0MB rác dự án)',
+      'Mở cửa sổ Chrome cổng 9222 để quan sát trực tiếp nguồn đang chọn (Mặc định TẮT - Chạy ngầm HTTP tốc độ cao)',
     chromeStatusOpen: 'Chrome 9222 đang mở (Profile tạm)',
     chromeStatusClosed: 'Đang dùng HTTP Fetch siêu nhanh (0MB ổ cứng)',
     closeChromeBtn: 'Đóng & Xóa Chrome tạm',
+    closeChromeAlwaysBtn: 'Đóng Chrome 9222',
     previewBtn: 'Xem Thử 1 Trang Đầu (Preview Không Lưu DB)',
     previewingBtn: 'Đang tải thử trang 1...',
     runFullBtn:
@@ -529,11 +530,12 @@ export const UI_CONFIG = {
   },
   errors: {
     missingInput:
-      'Vui lòng chọn ít nhất 1 Khu vực / Danh mục hoặc dán tối thiểu 1 URL trangvang247.com.',
+      'Vui lòng chọn ít nhất 1 Khu vực / Danh mục hoặc dán tối thiểu 1 URL danh bạ hợp lệ.',
+    noSourceSelected: 'Vui lòng tích chọn ít nhất 1 nguồn danh bạ để bắt đầu.',
     noPendingWebsites: 'Không còn website nào ở trạng thái Chờ cào (PENDING).',
     noImportFilesSelected: 'Vui lòng chọn ít nhất 1 file .xlsx, .xls hoặc .csv trước khi phân tích.',
     networkError: 'Không thể kết nối máy chủ. Vui lòng thử lại.',
     genericError: 'Đã xảy ra lỗi khi xử lý yêu cầu.',
-    invalidUrl: 'URL không hợp lệ hoặc không thuộc trangvang247.com.',
+    invalidUrl: 'URL không hợp lệ hoặc không thuộc danh sách nguồn hỗ trợ.',
   },
 } as const;

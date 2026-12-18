@@ -98,8 +98,6 @@ export function DirectoryHarvestTab({
   const [progressText, setProgressText] = useState<string>(UI_CONFIG.harvest.progressIdle);
   const [logs, setLogs] = useState<string[]>([]);
 
-  const pauseRef = useRef(false);
-  const stopRef = useRef(false);
   const pollTickRef = useRef(0);
 
   const pollTurboStatusOnce = useCallback(async (): Promise<TurboEngineStatus | null> => {
@@ -236,13 +234,19 @@ export function DirectoryHarvestTab({
   const toggleSourceSelected = (src: DirectorySourceId) => {
     setSelectedSources((prev) => {
       if (prev.includes(src)) {
-        if (prev.length === 1) return prev;
         return prev.filter((x) => x !== src);
       }
       return [...prev, src];
     });
     setActiveViewSource(src);
   };
+
+  const filterCodesBySelectedSources = (codes: string[], sources: DirectorySourceId[]): string[] =>
+    codes.filter((code) => {
+      if (code.startsWith('TVVN_')) return sources.includes('TRANGVANGVIETNAM');
+      if (code.startsWith('CDDN_')) return sources.includes('CONGDONGDOANHNGHIEP');
+      return sources.includes('TRANGVANG247');
+    });
 
   const handleCddnAuthAction = async (
     action:
@@ -343,6 +347,10 @@ export function DirectoryHarvestTab({
 
   const handlePreview = async () => {
     const directUrls = getDirectUrlList();
+    if (selectedSources.length === 0 && directUrls.length === 0) {
+      onNotify('error', UI_CONFIG.errors.noSourceSelected);
+      return;
+    }
     if (
       directUrls.length === 0 &&
       selectedRegions.length === 0 &&
@@ -399,16 +407,7 @@ export function DirectoryHarvestTab({
     }
   };
 
-  const waitIfPaused = async () => {
-    while (pauseRef.current) {
-      if (stopRef.current) break;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  };
-
   const handleStop = async () => {
-    stopRef.current = true;
-    pauseRef.current = false;
     setPaused(false);
     setProgressText('Đang dừng khẩn cấp...');
     await fetch('/api/scraper/stop', {
@@ -423,92 +422,26 @@ export function DirectoryHarvestTab({
   };
 
   const handleTogglePause = async () => {
-    if (turboActiveMode) {
-      const nextPause = !paused;
-      await fetch('/api/scraper/turbo-start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: nextPause ? 'PAUSE' : 'RESUME' }),
-      }).catch(() => {});
-      setPaused(nextPause);
-      await pollTurboStatusOnce();
-      return;
-    }
-    pauseRef.current = !pauseRef.current;
-    setPaused(pauseRef.current);
-  };
-
-  const runWebsiteAndVerifyLoop = async (batchId?: string) => {
-    setProgressText('Bước 2: Đang truy cập Website doanh nghiệp tìm @gmail.com...');
-    while (!stopRef.current) {
-      await waitIfPaused();
-      if (stopRef.current) break;
-
-      const res = await fetch('/api/scraper/stage2-websites', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          batchId,
-          limit: APP_FEATURES.websiteBatchSize,
-          useChrome9222,
-        }),
-      });
-      const data = (await res.json()) as {
-        processedCount?: number;
-        pendingRemaining?: number;
-        logs?: string[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-      if (data.logs) addLogs(data.logs);
-      await onRefreshDashboard();
-
-      if (!data.processedCount || data.processedCount === 0 || !data.pendingRemaining) {
-        break;
-      }
-      setProgressText(
-        `Bước 2: Đã cào thêm ${data.processedCount} website (còn ${data.pendingRemaining} đang chờ)...`
-      );
-      setProgressPct((prev) => Math.min(85, Math.max(prev + 4, 65)));
-    }
-
-    if (stopRef.current) return;
-
-    setProgressText('Bước 3: Đang bắt tay Google MX Port 25 kiểm tra Gmail Sống...');
-    while (!stopRef.current) {
-      await waitIfPaused();
-      if (stopRef.current) break;
-
-      const res = await fetch('/api/scraper/stage3-verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          batchId,
-          limit: APP_FEATURES.verifyBatchSize,
-        }),
-      });
-      const data = (await res.json()) as {
-        checkedCount?: number;
-        remainingUnverified?: number;
-        logs?: string[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-      if (data.logs) addLogs(data.logs);
-      await onRefreshDashboard();
-
-      if (!data.checkedCount || data.checkedCount === 0 || !data.remainingUnverified) {
-        break;
-      }
-      setProgressText(
-        `Bước 3: Đã kiểm tra ${data.checkedCount} Gmail (còn ${data.remainingUnverified})...`
-      );
-      setProgressPct((prev) => Math.min(98, Math.max(prev + 5, 90)));
-    }
+    const nextPause = !paused;
+    await fetch('/api/scraper/turbo-start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: nextPause ? 'PAUSE' : 'RESUME' }),
+    }).catch(() => {});
+    setPaused(nextPause);
+    await pollTurboStatusOnce();
   };
 
   const handleRunFullPipeline = async () => {
     const directUrls = getDirectUrlList();
+    if (selectedSources.length === 0 && directUrls.length === 0) {
+      onNotify('error', UI_CONFIG.errors.noSourceSelected);
+      return;
+    }
+
+    const filteredRegionCodes = filterCodesBySelectedSources(selectedRegions, selectedSources);
+    const filteredCategoryCodes = filterCodesBySelectedSources(selectedCategories, selectedSources);
+
     if (
       directUrls.length === 0 &&
       selectedRegions.length === 0 &&
@@ -525,195 +458,64 @@ export function DirectoryHarvestTab({
     );
 
     const regionNames =
-      selectedRegions
+      filteredRegionCodes
         .map((c) => regions.find((r) => r.code === c)?.name || c)
         .slice(0, 3)
-        .join(', ') || 'URL trực tiếp';
+        .join(', ') || 'Mặc định theo nguồn';
     const catNames =
-      selectedCategories
+      filteredCategoryCodes
         .map((c) => categories.find((x) => x.code === c)?.name || c)
         .slice(0, 3)
         .join(', ') || 'Tất cả';
 
-    // Default fast path: Server-side 3-lane Turbo Streaming Engine
-    if (!useChrome9222) {
-      try {
-        setRunning(true);
-        setPaused(false);
-        setProgressPct(6);
-        setProgressText('Đang khởi động động cơ Turbo Streaming 3 làn...');
-
-        const res = await fetch('/api/scraper/turbo-start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mode: 'FULL_PIPELINE',
-            sources: selectedSources,
-            speedProfile,
-            tv247PaceMode,
-            useChrome9222,
-            earlyExitOnEmail,
-            skipVerification,
-            deepFetchTvvnDetail,
-            cddnScanSitemap,
-            cddnGmailOnlyUnlock,
-            regionCodes: selectedRegions,
-            categoryCodes: selectedCategories,
-            regionLabel: regionNames,
-            categoryLabel: catNames,
-            keyword: keyword.trim() || undefined,
-            directUrls,
-            maxPages: clampedPages,
-          }),
-        });
-        const data = (await res.json()) as {
-          started?: boolean;
-          alreadyRunning?: boolean;
-          status?: TurboEngineStatus;
-          error?: string;
-        };
-        if (!res.ok && !data.alreadyRunning) {
-          throw new Error(data.error || UI_CONFIG.errors.genericError);
-        }
-        if (data.status) {
-          setTurboStatus(data.status);
-        }
-        pollTickRef.current = 0;
-        setTurboActiveMode(true);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
-        addLogs([`[LỖI TURBO] ${msg}`]);
-        onNotify('error', msg);
-        setRunning(false);
-      }
-      return;
-    }
-
-    stopRef.current = false;
-    pauseRef.current = false;
-    setPaused(false);
-    setRunning(true);
-    setProgressPct(5);
-
-    let batchId: string | undefined;
-
     try {
-      const startRes = await fetch('/api/scraper/stage1-directory', {
+      setRunning(true);
+      setPaused(false);
+      setProgressPct(6);
+      setProgressText('Đang khởi động động cơ Turbo Streaming 3 làn...');
+
+      const res = await fetch('/api/scraper/turbo-start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'START_BATCH',
+          mode: 'FULL_PIPELINE',
+          sources: selectedSources,
+          speedProfile,
+          tv247PaceMode,
+          useChrome9222,
+          earlyExitOnEmail,
+          skipVerification,
+          deepFetchTvvnDetail,
+          cddnScanSitemap,
+          cddnGmailOnlyUnlock,
+          regionCodes: filteredRegionCodes,
+          categoryCodes: filteredCategoryCodes,
           regionLabel: regionNames,
           categoryLabel: catNames,
-          sourceEntryUrl: directUrls[0] || undefined,
+          keyword: keyword.trim() || undefined,
+          directUrls,
+          maxPages: clampedPages,
         }),
       });
-      const startData = (await startRes.json()) as { batchId?: string; error?: string };
-      if (!startRes.ok || !startData.batchId) {
-        throw new Error(startData.error || UI_CONFIG.errors.genericError);
-      }
-      batchId = startData.batchId;
-
-      type ComboJob = {
-        directUrl?: string;
-        provinceSlug?: string;
-        categorySlug?: string;
+      const data = (await res.json()) as {
+        started?: boolean;
+        alreadyRunning?: boolean;
+        status?: TurboEngineStatus;
+        error?: string;
       };
-      const jobs: ComboJob[] = [];
-      if (directUrls.length > 0) {
-        for (const u of directUrls) jobs.push({ directUrl: u });
-      } else {
-        const provList = selectedRegions.length > 0 ? selectedRegions : [undefined];
-        const catList = selectedCategories.length > 0 ? selectedCategories : [undefined];
-        for (const p of provList) {
-          for (const c of catList) {
-            jobs.push({ provinceSlug: p, categorySlug: c });
-          }
-        }
+      if (!res.ok && !data.alreadyRunning) {
+        throw new Error(data.error || UI_CONFIG.errors.genericError);
       }
-
-      const totalStepsEst = Math.max(1, jobs.length * clampedPages);
-      let completedSteps = 0;
-
-      for (const job of jobs) {
-        for (let page = 1; page <= clampedPages; page += 1) {
-          await waitIfPaused();
-          if (stopRef.current) break;
-
-          setProgressText(
-            `Bước 1: Đang quét TrangVang247 (${job.directUrl || `${job.provinceSlug || 'Toàn quốc'} x ${job.categorySlug || 'Tất cả'}`}) trang ${page}/${clampedPages}...`
-          );
-
-          const res = await fetch('/api/scraper/stage1-directory', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              batchId,
-              provinceSlug: job.provinceSlug,
-              categorySlug: job.categorySlug,
-              keyword: keyword.trim() || undefined,
-              directUrl: job.directUrl,
-              page,
-              useChrome9222,
-              tv247PaceMode,
-            }),
-          });
-          const data = (await res.json()) as {
-            hasMore?: boolean;
-            logs?: string[];
-            error?: string;
-          };
-          if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-          if (data.logs) addLogs(data.logs);
-          completedSteps += 1;
-          setProgressPct(Math.min(55, Math.round((completedSteps / totalStepsEst) * 55)));
-          await onRefreshDashboard();
-
-          if (!data.hasMore) break;
-        }
-        if (stopRef.current) break;
+      if (data.status) {
+        setTurboStatus(data.status);
       }
-
-      if (!stopRef.current) {
-        await runWebsiteAndVerifyLoop(batchId);
-      }
-
-      await fetch('/api/scraper/stage1-directory', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'FINISH_BATCH',
-          batchId,
-          finalStatus: stopRef.current ? 'STOPPED' : 'COMPLETED',
-        }),
-      });
-
-      if (!stopRef.current) {
-        setProgressPct(100);
-        setProgressText(UI_CONFIG.messages.fullPipelineDone);
-        onNotify('success', UI_CONFIG.messages.fullPipelineDone);
-      } else {
-        setProgressText('Đã dừng tiến trình theo yêu cầu.');
-      }
-      await onRefreshDashboard();
+      pollTickRef.current = 0;
+      setTurboActiveMode(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
-      addLogs([`[LỖI] ${msg}`]);
+      addLogs([`[LỖI TURBO] ${msg}`]);
       onNotify('error', msg);
-      if (batchId) {
-        await fetch('/api/scraper/stage1-directory', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'FINISH_BATCH',
-            batchId,
-            finalStatus: 'STOPPED',
-          }),
-        }).catch(() => {});
-      }
-    } finally {
       setRunning(false);
-      setPaused(false);
     }
   };
 
@@ -723,69 +525,39 @@ export function DirectoryHarvestTab({
       return;
     }
 
-    if (!useChrome9222) {
-      try {
-        setRunning(true);
-        setPaused(false);
-        setProgressPct(10);
-        setProgressText('Đang nạp Website PENDING vào Turbo Worker Pool...');
-
-        const res = await fetch('/api/scraper/turbo-start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mode: 'PENDING_ONLY',
-            speedProfile,
-            earlyExitOnEmail,
-            skipVerification,
-          }),
-        });
-        const data = (await res.json()) as {
-          status?: TurboEngineStatus;
-          alreadyRunning?: boolean;
-          error?: string;
-        };
-        if (!res.ok && !data.alreadyRunning) {
-          throw new Error(data.error || UI_CONFIG.errors.genericError);
-        }
-        if (data.status) setTurboStatus(data.status);
-        pollTickRef.current = 0;
-        setTurboActiveMode(true);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
-        addLogs([`[LỖI TURBO] ${msg}`]);
-        onNotify('error', msg);
-        setRunning(false);
-      }
-      return;
-    }
-
-    stopRef.current = false;
-    pauseRef.current = false;
-    setPaused(false);
-    setRunning(true);
-    setProgressPct(15);
-
     try {
-      await fetch('/api/scraper/stop', {
+      setRunning(true);
+      setPaused(false);
+      setProgressPct(10);
+      setProgressText('Đang nạp Website PENDING vào Turbo Worker Pool...');
+
+      const res = await fetch('/api/scraper/turbo-start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'RESET' }),
+        body: JSON.stringify({
+          mode: 'PENDING_ONLY',
+          speedProfile,
+          useChrome9222,
+          earlyExitOnEmail,
+          skipVerification,
+        }),
       });
-
-      await runWebsiteAndVerifyLoop();
-      if (!stopRef.current) {
-        setProgressPct(100);
-        setProgressText(UI_CONFIG.messages.crawlPendingDone);
-        onNotify('success', UI_CONFIG.messages.crawlPendingDone);
+      const data = (await res.json()) as {
+        status?: TurboEngineStatus;
+        alreadyRunning?: boolean;
+        error?: string;
+      };
+      if (!res.ok && !data.alreadyRunning) {
+        throw new Error(data.error || UI_CONFIG.errors.genericError);
       }
+      if (data.status) setTurboStatus(data.status);
+      pollTickRef.current = 0;
+      setTurboActiveMode(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
-      addLogs([`[LỖI] ${msg}`]);
+      addLogs([`[LỖI TURBO] ${msg}`]);
       onNotify('error', msg);
-    } finally {
       setRunning(false);
-      setPaused(false);
     }
   };
 
@@ -937,6 +709,12 @@ export function DirectoryHarvestTab({
               />
               <span>{UI_CONFIG.harvest.sources.tvvnDeepDetailLabel}</span>
             </label>
+          )}
+
+          {selectedSources.length === 0 && getDirectUrlList().length === 0 && (
+            <div className="mt-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+              {UI_CONFIG.errors.noSourceSelected}
+            </div>
           )}
         </div>
 
@@ -1403,7 +1181,11 @@ export function DirectoryHarvestTab({
               type="checkbox"
               checked={useChrome9222}
               disabled={running}
-              onChange={(e) => setUseChrome9222(e.target.checked)}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setUseChrome9222(next);
+                if (!next) void handleCloseTempChrome();
+              }}
               className="h-5 w-5 shrink-0 rounded border-slate-300"
             />
             <span>{UI_CONFIG.harvest.chromeSectionLabel}</span>
@@ -1414,15 +1196,15 @@ export function DirectoryHarvestTab({
                 ? UI_CONFIG.harvest.chromeStatusOpen
                 : UI_CONFIG.harvest.chromeStatusClosed}
             </span>
-            {chromeStatus?.isOpen && (
-              <button
-                type="button"
-                onClick={() => void handleCloseTempChrome()}
-                className="min-h-[36px] rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
-              >
-                {UI_CONFIG.harvest.closeChromeBtn}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => void handleCloseTempChrome()}
+              className="min-h-[36px] rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+            >
+              {chromeStatus?.isOpen
+                ? UI_CONFIG.harvest.closeChromeBtn
+                : UI_CONFIG.harvest.closeChromeAlwaysBtn}
+            </button>
           </div>
         </div>
 
@@ -1430,7 +1212,7 @@ export function DirectoryHarvestTab({
         <div className="mt-4 flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            disabled={running || previewing}
+            disabled={running || previewing || (selectedSources.length === 0 && getDirectUrlList().length === 0)}
             onClick={() => void handlePreview()}
             className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-[#0F172A] bg-white px-4 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 disabled:opacity-50"
           >
@@ -1442,7 +1224,7 @@ export function DirectoryHarvestTab({
 
           <button
             type="button"
-            disabled={running}
+            disabled={running || (selectedSources.length === 0 && getDirectUrlList().length === 0)}
             onClick={() => void handleRunFullPipeline()}
             className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
           >

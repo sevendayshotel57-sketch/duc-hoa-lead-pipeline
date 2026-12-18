@@ -26,6 +26,7 @@ import {
   CDDN_REGION_PREFIX,
   streamHarvestCddnForTurbo,
 } from '@/services/congdongdoanhnghiep.service';
+import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
 import {
   BufferedCrawlWriter,
   crawlSiteWithEarlyExit,
@@ -54,7 +55,7 @@ export interface TurboStartInput {
   maxPages?: number;
 }
 
-interface TurboComboTask {
+export interface TurboComboTask {
   source: DirectorySourceId;
   provinceSlug?: string;
   categorySlug?: string;
@@ -62,11 +63,112 @@ interface TurboComboTask {
   label: string;
 }
 
-function detectDirectUrlSource(rawUrl: string): DirectorySourceId {
+export function detectDirectUrlSource(rawUrl: string): DirectorySourceId {
   const lower = rawUrl.toLowerCase();
   if (lower.includes('trangvangvietnam.com')) return 'TRANGVANGVIETNAM';
   if (lower.includes('congdongdoanhnghiep.vn')) return 'CONGDONGDOANHNGHIEP';
   return 'TRANGVANG247';
+}
+
+/**
+ * Strictly builds Lane-1 tasks ONLY for explicitly selected sources.
+ * Never falls back to TRANGVANG247 when TRANGVANG247 is unchecked.
+ */
+export function buildIsolatedTurboCombos(input: TurboStartInput): {
+  selectedSources: DirectorySourceId[];
+  combos: TurboComboTask[];
+} {
+  const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
+  const directUrls = (input.directUrls || []).map((u) => u.trim()).filter(Boolean);
+  const regions = input.regionCodes || [];
+  const categories = input.categoryCodes || [];
+
+  if (mode === 'PENDING_ONLY') {
+    return { selectedSources: [], combos: [] };
+  }
+
+  const explicitSources =
+    Array.isArray(input.sources) && input.sources.length > 0
+      ? Array.from(new Set(input.sources))
+      : [];
+
+  if (directUrls.length > 0) {
+    const allowedSet = explicitSources.length > 0 ? new Set(explicitSources) : null;
+    const combos: TurboComboTask[] = [];
+    for (const u of directUrls) {
+      const detected = detectDirectUrlSource(u);
+      if (allowedSet && !allowedSet.has(detected)) {
+        continue;
+      }
+      combos.push({ source: detected, directUrl: u, label: u });
+    }
+    if (combos.length === 0) {
+      throw new Error(
+        'Các URL đã dán không thuộc nguồn danh bạ đang tích chọn. Vui lòng tích chọn đúng nguồn tương ứng.'
+      );
+    }
+    return {
+      selectedSources: Array.from(new Set(combos.map((c) => c.source))),
+      combos,
+    };
+  }
+
+  if (explicitSources.length === 0) {
+    throw new Error('Vui lòng tích chọn ít nhất 1 nguồn danh bạ để bắt đầu.');
+  }
+
+  const combos: TurboComboTask[] = [];
+  for (const src of explicitSources) {
+    let srcRegions: string[] = [];
+    let srcCats: string[] = [];
+
+    if (src === 'TRANGVANG247') {
+      srcRegions = regions.filter(
+        (r) => !r.startsWith(TVVN_REGION_PREFIX) && !r.startsWith(CDDN_REGION_PREFIX)
+      );
+      srcCats = categories.filter(
+        (c) => !c.startsWith(TVVN_CAT_PREFIX) && !c.startsWith(CDDN_CAT_PREFIX)
+      );
+    } else if (src === 'TRANGVANGVIETNAM') {
+      srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
+      srcCats = categories.filter((c) => c.startsWith(TVVN_CAT_PREFIX));
+      if (srcRegions.length === 0 && !input.keyword?.trim()) {
+        srcRegions = [`${TVVN_REGION_PREFIX}tp-ho-chi-minh`];
+      }
+      if (srcCats.length === 0 && !input.keyword?.trim()) {
+        srcCats = [`${TVVN_CAT_PREFIX}psearch-email`];
+      }
+    } else if (src === 'CONGDONGDOANHNGHIEP') {
+      srcRegions = regions.filter((r) => r.startsWith(CDDN_REGION_PREFIX));
+      srcCats = categories.filter((c) => c.startsWith(CDDN_CAT_PREFIX));
+      if (srcRegions.length === 0 && srcCats.length === 0 && !input.cddnScanSitemap) {
+        srcRegions = [`${CDDN_REGION_PREFIX}ho-chi-minh`];
+      }
+      if (input.cddnScanSitemap && !srcCats.includes(`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`)) {
+        srcCats = [`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`, ...srcCats];
+      }
+    }
+
+    const regList = srcRegions.length > 0 ? srcRegions : [undefined];
+    const catList = srcCats.length > 0 ? srcCats : [undefined];
+    for (const r of regList) {
+      for (const c of catList) {
+        if (!r && !c && !input.keyword?.trim() && src === 'TRANGVANG247') continue;
+        combos.push({
+          source: src,
+          provinceSlug: r,
+          categorySlug: c,
+          label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tất cả'}`,
+        });
+      }
+    }
+  }
+
+  if (combos.length === 0) {
+    throw new Error('Vui lòng chọn ít nhất 1 Khu vực hoặc Danh mục cho nguồn đang bật.');
+  }
+
+  return { selectedSources: explicitSources, combos };
 }
 
 interface TurboRuntimeState {
@@ -343,6 +445,10 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   resetGlobalStop();
   clearDnsAliveCache();
 
+  if (input.useChrome9222 !== true) {
+    await closeTempChrome9222IfRunning().catch(() => {});
+  }
+
   const profileId: TurboSpeedProfileId =
     input.speedProfile && input.speedProfile in TURBO_SPEED_PROFILES
       ? input.speedProfile
@@ -356,82 +462,13 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
   const earlyExitOnEmail = input.earlyExitOnEmail !== false;
   const skipVerification = Boolean(input.skipVerification);
+  const useChrome9222 = input.useChrome9222 === true;
   const maxPages = Math.max(1, Math.min(200, input.maxPages ?? 5));
 
   const directUrls = (input.directUrls || []).map((u) => u.trim()).filter(Boolean);
   const regions = input.regionCodes || [];
   const categories = input.categoryCodes || [];
-  const selectedSources: DirectorySourceId[] =
-    input.sources && input.sources.length > 0
-      ? Array.from(new Set(input.sources))
-      : directUrls.length > 0
-        ? Array.from(new Set(directUrls.map(detectDirectUrlSource)))
-        : ['TRANGVANG247'];
-
-  const combos: TurboComboTask[] = [];
-  if (mode === 'FULL_PIPELINE') {
-    if (directUrls.length > 0) {
-      for (const u of directUrls) {
-        combos.push({
-          source: detectDirectUrlSource(u),
-          directUrl: u,
-          label: u,
-        });
-      }
-    } else {
-      for (const src of selectedSources) {
-        let srcRegions: string[] = [];
-        let srcCats: string[] = [];
-
-        if (src === 'TRANGVANG247') {
-          srcRegions = regions.filter(
-            (r) => !r.startsWith(TVVN_REGION_PREFIX) && !r.startsWith(CDDN_REGION_PREFIX)
-          );
-          srcCats = categories.filter(
-            (c) => !c.startsWith(TVVN_CAT_PREFIX) && !c.startsWith(CDDN_CAT_PREFIX)
-          );
-        } else if (src === 'TRANGVANGVIETNAM') {
-          srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
-          srcCats = categories.filter((c) => c.startsWith(TVVN_CAT_PREFIX));
-          if (srcRegions.length === 0 && !input.keyword?.trim()) {
-            srcRegions = [`${TVVN_REGION_PREFIX}tp-ho-chi-minh`];
-          }
-          if (srcCats.length === 0 && !input.keyword?.trim()) {
-            srcCats = [`${TVVN_CAT_PREFIX}psearch-email`];
-          }
-        } else if (src === 'CONGDONGDOANHNGHIEP') {
-          srcRegions = regions.filter((r) => r.startsWith(CDDN_REGION_PREFIX));
-          srcCats = categories.filter((c) => c.startsWith(CDDN_CAT_PREFIX));
-          if (srcRegions.length === 0 && srcCats.length === 0 && !input.cddnScanSitemap) {
-            srcRegions = [`${CDDN_REGION_PREFIX}ho-chi-minh`];
-          }
-          if (input.cddnScanSitemap && !srcCats.includes(`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`)) {
-            srcCats = [`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`, ...srcCats];
-          }
-        }
-
-        const regList = srcRegions.length > 0 ? srcRegions : [undefined];
-        const catList = srcCats.length > 0 ? srcCats : [undefined];
-        for (const r of regList) {
-          for (const c of catList) {
-            if (!r && !c && !input.keyword?.trim() && src === 'TRANGVANG247') continue;
-            combos.push({
-              source: src,
-              provinceSlug: r,
-              categorySlug: c,
-              label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tất cả'}`,
-            });
-          }
-        }
-      }
-    }
-
-    if (combos.length === 0) {
-      throw new Error(
-        'Vui lòng chọn ít nhất 1 Nguồn / Khu vực / Danh mục hoặc dán tối thiểu 1 URL danh bạ.'
-      );
-    }
-  }
+  const { selectedSources, combos } = buildIsolatedTurboCombos(input);
 
   const batchSourceDirectory =
     selectedSources.length > 1 ? 'MULTI_SOURCE' : selectedSources[0] || 'TRANGVANG247';
@@ -527,6 +564,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
 
       const result = await crawlSiteWithEarlyExit(site.websiteUrl, {
         earlyExitOnEmail,
+        useChrome9222,
         signal: controller.signal,
       });
 

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requestGlobalStop, resetGlobalStop } from '@/lib/async-queue';
-import { closeAndCleanTempChrome } from '@/lib/chrome-temp-9222';
+import { closeAndCleanTempChrome, closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
 import {
   pauseTurboPipeline,
   resumeTurboPipeline,
@@ -39,6 +39,7 @@ export async function POST(request: NextRequest) {
 
     requestGlobalStop();
     const status = await stopTurboPipeline();
+    await closeTempChrome9222IfRunning().catch(() => {});
     return NextResponse.json({ ok: true, stopped: true, status });
   } catch (err) {
     return NextResponse.json(

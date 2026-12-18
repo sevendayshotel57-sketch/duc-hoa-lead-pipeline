@@ -4,6 +4,7 @@ import {
   resumeTurboPipeline,
   startTurboPipeline,
 } from '@/services/turbo-engine.service';
+import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
 import { UI_CONFIG, type TurboSpeedProfileId } from '@/config/ui-config';
 import type { Tv247PaceMode } from '@/lib/async-queue';
 import type { DirectorySourceId } from '@/types/tv247';
@@ -42,12 +43,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true, status: resumeTurboPipeline() });
     }
 
+    if (body.useChrome9222 !== true) {
+      await closeTempChrome9222IfRunning().catch(() => {});
+    }
+
     const result = await startTurboPipeline({
       mode: body.mode,
       sources: body.sources,
       speedProfile: body.speedProfile,
       tv247PaceMode: body.tv247PaceMode,
-      useChrome9222: Boolean(body.useChrome9222),
+      useChrome9222: body.useChrome9222 === true,
       earlyExitOnEmail: body.earlyExitOnEmail,
       skipVerification: body.skipVerification,
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,

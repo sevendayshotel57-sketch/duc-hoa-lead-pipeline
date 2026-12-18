@@ -31,7 +31,7 @@ import type {
   TurboDiscoveredWebsiteItem,
 } from '@/services/trangvang247.service';
 
-export const TVVN_ORIGIN = 'https://trangvangvietnam.com';
+export const TVVN_ORIGIN = 'https://www.trangvangvietnam.com';
 export const TVVN_REGION_PREFIX = 'TVVN_REGION_';
 export const TVVN_CAT_PREFIX = 'TVVN_CAT_';
 
@@ -658,22 +658,24 @@ export async function previewTrangVangVietNam(params: {
   if (params.directUrl?.trim()) {
     const parsed = parseTrangVangVietNamUrl(params.directUrl);
     if (parsed.kind === 'DETAIL' && parsed.detailUrl) {
-      const detRes = params.useChrome9222
-        ? await fetchHtmlViaTempChrome(parsed.detailUrl, {
-            actionLabel: `[Chrome 9222] Xem hồ sơ TrangVangVN`,
-          })
-        : await fetchTvvnResilient(parsed.detailUrl, { maxRetries: 1 });
+      const detRes =
+        params.useChrome9222 === true
+          ? await fetchHtmlViaTempChrome(parsed.detailUrl, {
+              actionLabel: `[Chrome 9222] Xem hồ sơ TrangVangVN`,
+            })
+          : await fetchTvvnResilient(parsed.detailUrl, { maxRetries: 1 });
       if (isTvvnCloudflareBlocked(detRes.status, detRes.body)) {
         return {
           totalEstimate: 0,
           pageUrl: parsed.detailUrl,
           items: [],
           warningNote:
-            'trangvangvietnam.com đang chặn truy cập HTTP tự động (Cloudflare 403). Vui lòng dùng TrangVang247 hoặc Cộng Đồng Doanh Nghiệp (VBC), hoặc mở trình duyệt tương tác nếu được phép.',
+            'www.trangvangvietnam.com đang chặn truy cập HTTP tự động (Cloudflare 403). Vui lòng dùng TrangVang247 hoặc Cộng Đồng Doanh Nghiệp (VBC), hoặc bật Chrome 9222 để mở trực tiếp.',
         };
       }
       if (!detRes.ok) {
-        throw new Error(`Không tải được hồ sơ trangvangvietnam.com (HTTP ${detRes.status}).`);
+        const diag = detRes.status === 0 ? ` (${detRes.error || 'NET_ERR'})` : '';
+        throw new Error(`Không tải được hồ sơ trangvangvietnam.com (HTTP ${detRes.status}${diag}).`);
       }
       const det = parseTvvnDetailHtml(detRes.body, parsed.detailUrl);
       return {
@@ -703,11 +705,12 @@ export async function previewTrangVangVietNam(params: {
   }
 
   const entry = buildTvvnEntryUrl({ ...params, page: 1 });
-  const res = params.useChrome9222
-    ? await fetchHtmlViaTempChrome(entry.url, {
-        actionLabel: `[Chrome 9222] Xem thử Trang Vàng VN: ${entry.categoryLabel}`,
-      })
-    : await fetchTvvnResilient(entry.url, { maxRetries: 1 });
+  const res =
+    params.useChrome9222 === true
+      ? await fetchHtmlViaTempChrome(entry.url, {
+          actionLabel: `[Chrome 9222] Xem thử Trang Vàng VN: ${entry.categoryLabel}`,
+        })
+      : await fetchTvvnResilient(entry.url, { maxRetries: 1 });
 
   if (isTvvnCloudflareBlocked(res.status, res.body)) {
     return {
@@ -715,12 +718,13 @@ export async function previewTrangVangVietNam(params: {
       pageUrl: entry.url,
       items: [],
       warningNote:
-        'trangvangvietnam.com đang trả về Cloudflare 403 cho truy cập HTTP tự động từ IP hiện tại. Bạn có thể chuyển sang TrangVang247 hoặc Cộng Đồng Doanh Nghiệp (VBC).',
+        'www.trangvangvietnam.com đang trả về Cloudflare 403 cho truy cập HTTP tự động từ IP hiện tại. Bạn có thể chuyển sang TrangVang247 hoặc Cộng Đồng Doanh Nghiệp (VBC).',
     };
   }
 
   if (!res.ok) {
-    throw new Error(`Không kết nối được trangvangvietnam.com (HTTP ${res.status}).`);
+    const diag = res.status === 0 ? ` (${res.error || 'NET_ERR'})` : '';
+    throw new Error(`Không kết nối được trangvangvietnam.com (HTTP ${res.status}${diag}).`);
   }
 
   const parsedList = parseTvvnListingCardsHtml(
@@ -794,15 +798,20 @@ export async function checkTvvnHealth(): Promise<DirectorySourceHealthItem> {
       status: res.status >= 500 ? 'UPSTREAM_502' : 'OFFLINE',
       statusCode: res.status,
       latencyMs,
-      recommendation: `Trang Vàng Việt Nam phản hồi HTTP ${res.status || 0}.`,
+      recommendation:
+        res.status === 0
+          ? `Trang Vàng Việt Nam: ${res.error || `HTTP 0 [${res.errorCode || 'NET_ERR'}]`}.`
+          : `Trang Vàng Việt Nam phản hồi HTTP ${res.status}.`,
     };
-  } catch {
+  } catch (err) {
     return {
       source: 'TRANGVANGVIETNAM',
       status: 'OFFLINE',
       statusCode: 0,
       latencyMs: Date.now() - startedAt,
-      recommendation: 'Không thể kết nối tới trangvangvietnam.com.',
+      recommendation: `Không thể kết nối tới www.trangvangvietnam.com (${
+        err instanceof Error ? err.message : 'NET_ERR'
+      }).`,
     };
   }
 }
@@ -866,12 +875,13 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       page,
     });
 
-    const listRes = params.useChrome9222
-      ? await fetchHtmlViaTempChrome(entry.url, { actionLabel: `[TVVN] Trang ${page}` })
-      : await fetchTvvnResilient(entry.url, {
-          signal: params.signal,
-          onRetryLog: params.onLog,
-        });
+    const listRes =
+      params.useChrome9222 === true
+        ? await fetchHtmlViaTempChrome(entry.url, { actionLabel: `[TVVN] Trang ${page}` })
+        : await fetchTvvnResilient(entry.url, {
+            signal: params.signal,
+            onRetryLog: params.onLog,
+          });
 
     if (isTvvnCloudflareBlocked(listRes.status, listRes.body)) {
       params.onLog?.(

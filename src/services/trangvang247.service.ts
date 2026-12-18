@@ -356,24 +356,18 @@ export async function enrichFromTv247Detail(
   directoryWorkEmails: string[];
 }> {
   const detailUrl = `${TV247_ORIGIN}/doanh-nghiep/${slug}`;
-  let res: { ok: boolean; status: number; body: string } = options.useChrome9222
-    ? await fetchHtmlViaTempChrome(detailUrl, {
-        timeoutMs: 10000,
-        actionLabel: `Đọc hồ sơ TV247: ${slug}`,
-      })
-    : await fetchTv247Resilient(detailUrl, {
-        headerTimeoutMs: 12000,
-        bodyTimeoutMs: 8000,
-        maxBytes: APP_FEATURES.maxHtmlBytes,
-        maxRetries: 2,
-      });
-
-  if (!res.ok && !options.useChrome9222 && options.useChromeFallback && (res.status === 502 || res.status === 403)) {
-    res = await fetchHtmlViaTempChrome(detailUrl, {
-      timeoutMs: 10000,
-      actionLabel: `Fallback Chrome 9222 TV247: ${slug}`,
-    });
-  }
+  let res: { ok: boolean; status: number; body: string } =
+    options.useChrome9222 === true
+      ? await fetchHtmlViaTempChrome(detailUrl, {
+          timeoutMs: 10000,
+          actionLabel: `Đọc hồ sơ TV247: ${slug}`,
+        })
+      : await fetchTv247Resilient(detailUrl, {
+          headerTimeoutMs: 12000,
+          bodyTimeoutMs: 10000,
+          maxBytes: APP_FEATURES.maxHtmlBytes,
+          maxRetries: 2,
+        });
 
   if (!res.ok || !res.body) {
     return {
@@ -704,7 +698,7 @@ export async function previewTrangVang247(params: {
   }
 
   const apiUrl = buildSearchApiUrl({ provinceSlug, categorySlug, keyword, page });
-  if (params.useChrome9222) {
+  if (params.useChrome9222 === true) {
     const browserListUrl = `${TV247_ORIGIN}/tim-kiem?${new URL(apiUrl).searchParams.toString()}`;
     await fetchHtmlViaTempChrome(browserListUrl, {
       timeoutMs: 9000,
@@ -826,7 +820,7 @@ export async function harvestDirectoryPage(params: {
     page: targetPage,
   });
 
-  if (params.useChrome9222) {
+  if (params.useChrome9222 === true) {
     const visualUrl = `${TV247_ORIGIN}/tim-kiem?${new URL(apiUrl).searchParams.toString()}`;
     await fetchHtmlViaTempChrome(visualUrl, {
       timeoutMs: 9000,
