@@ -8,6 +8,7 @@ import {
   runConcurrent,
   sleep,
   tvvnOriginGate,
+  withHardTimeout,
   type Tv247PaceMode,
 } from '@/lib/async-queue';
 import { fetchHtmlViaTempChrome } from '@/lib/chrome-temp-9222';
@@ -829,7 +830,12 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   signal?: AbortSignal;
   isPaused?: () => boolean;
   onLog?: (line: string) => void;
-  onPageDone?: (info: { page: number; totalPages: number; companiesSaved: number }) => void;
+  onPageDone?: (info: {
+    page: number;
+    totalPages: number;
+    companiesSaved: number;
+    pageCompaniesSaved?: number;
+  }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
 }): Promise<{
@@ -917,11 +923,18 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
           needDetail,
           async (card) => {
             if (params.signal?.aborted || isGlobalStopRequested()) return;
-            const detRes = await fetchTvvnResilient(card.listingUrl, {
-              maxRetries: 2,
-              signal: params.signal,
-            });
-            if (!detRes.ok || isTvvnCloudflareBlocked(detRes.status, detRes.body)) return;
+            const detRes = await withHardTimeout(
+              fetchTvvnResilient(card.listingUrl, {
+                maxRetries: 1,
+                totalTimeoutMs: 14000,
+                signal: params.signal,
+                onRetryLog: params.onLog,
+              }),
+              18000,
+              undefined,
+              null as unknown as Awaited<ReturnType<typeof fetchTvvnResilient>>
+            ).catch(() => null);
+            if (!detRes || !detRes.ok || isTvvnCloudflareBlocked(detRes.status, detRes.body)) return;
             const det = parseTvvnDetailHtml(detRes.body, card.listingUrl, card.companyName);
             if (!card.websiteUrl && det.websiteUrl) {
               card.rawWebsiteUrl = det.rawWebsiteUrl;
@@ -938,132 +951,144 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
             if (!card.address && det.address) card.address = det.address;
             if (!card.phone && det.phone) card.phone = det.phone;
           },
-          { concurrency: 2, minDelayMs: 50, maxDelayMs: 150 }
+          { concurrency: 3, minDelayMs: 30, maxDelayMs: 90 }
         );
       }
     }
 
-    await new Promise<void>((resolveDone) => {
-      ramWriteQueue.push(async () => {
-        try {
-          const newWebsites: TurboDiscoveredWebsiteItem[] = [];
-          const newDirectEmails: TurboDiscoveredDirectEmail[] = [];
+    let pageCompaniesSaved = 0;
+    if (!params.signal?.aborted) {
+      await new Promise<void>((resolveDone) => {
+        const onAbort = () => resolveDone();
+        params.signal?.addEventListener('abort', onAbort, { once: true });
+        ramWriteQueue.push(async () => {
+          try {
+            const newWebsites: TurboDiscoveredWebsiteItem[] = [];
+            const newDirectEmails: TurboDiscoveredDirectEmail[] = [];
 
-          await prisma.$transaction(async (tx) => {
-            for (const biz of parsed.items) {
-              const dedupeKey = biz.cleanDomain || biz.listingUrl;
-              let siteId = siteIdByDedupeKey.get(dedupeKey);
+            await prisma.$transaction(async (tx) => {
+              for (const biz of parsed.items) {
+                const dedupeKey = biz.cleanDomain || biz.listingUrl;
+                let siteId = siteIdByDedupeKey.get(dedupeKey);
 
-              if (!siteId) {
-                const initialStatus =
-                  biz.websiteStatus === 'VALID'
-                    ? 'PENDING'
-                    : biz.websiteStatus === 'SOCIAL_SKIPPED'
-                      ? 'SOCIAL_SKIPPED'
-                      : 'NO_WEBSITE';
-                const created = await tx.businessSite
-                  .create({
-                    data: {
-                      dedupeKey,
-                      batchId: params.batchId,
-                      sourceDirectory: 'TRANGVANGVIETNAM',
-                      companyName: biz.companyName,
-                      regionName: biz.regionName,
-                      categoryName: biz.categoryName,
-                      address: biz.address,
-                      phone: biz.phone,
-                      tv247ListingUrl: biz.listingUrl,
-                      rawWebsiteUrl: biz.rawWebsiteUrl,
-                      websiteUrl: biz.websiteUrl,
-                      cleanDomain: biz.cleanDomain,
-                      directoryEmail:
-                        biz.directGmails[0]?.email ?? biz.directWorkEmails[0] ?? null,
-                      webCrawlStatus: initialStatus,
-                      workEmailsNote:
-                        biz.directWorkEmails.length > 0
-                          ? biz.directWorkEmails.join(', ')
-                          : null,
-                    },
-                  })
-                  .catch(() => null);
+                if (!siteId) {
+                  const initialStatus =
+                    biz.websiteStatus === 'VALID'
+                      ? 'PENDING'
+                      : biz.websiteStatus === 'SOCIAL_SKIPPED'
+                        ? 'SOCIAL_SKIPPED'
+                        : 'NO_WEBSITE';
+                  const created = await tx.businessSite
+                    .create({
+                      data: {
+                        dedupeKey,
+                        batchId: params.batchId,
+                        sourceDirectory: 'TRANGVANGVIETNAM',
+                        companyName: biz.companyName,
+                        regionName: biz.regionName,
+                        categoryName: biz.categoryName,
+                        address: biz.address,
+                        phone: biz.phone,
+                        tv247ListingUrl: biz.listingUrl,
+                        rawWebsiteUrl: biz.rawWebsiteUrl,
+                        websiteUrl: biz.websiteUrl,
+                        cleanDomain: biz.cleanDomain,
+                        directoryEmail:
+                          biz.directGmails[0]?.email ?? biz.directWorkEmails[0] ?? null,
+                        webCrawlStatus: initialStatus,
+                        workEmailsNote:
+                          biz.directWorkEmails.length > 0
+                            ? biz.directWorkEmails.join(', ')
+                            : null,
+                      },
+                    })
+                    .catch(() => null);
 
-                if (created) {
-                  siteId = created.id;
-                  siteIdByDedupeKey.set(dedupeKey, created.id);
-                  companiesSaved += 1;
-                  if (initialStatus === 'PENDING' && created.websiteUrl) {
-                    websitesQueued += 1;
-                    newWebsites.push({
-                      id: created.id,
-                      batchId: params.batchId,
-                      companyName: created.companyName,
-                      regionName: created.regionName,
-                      categoryName: created.categoryName,
-                      phone: created.phone,
-                      address: created.address,
-                      websiteUrl: created.websiteUrl,
-                      cleanDomain: created.cleanDomain,
-                      workEmailsNote: created.workEmailsNote,
+                  if (created) {
+                    siteId = created.id;
+                    siteIdByDedupeKey.set(dedupeKey, created.id);
+                    companiesSaved += 1;
+                    pageCompaniesSaved += 1;
+                    if (initialStatus === 'PENDING' && created.websiteUrl) {
+                      websitesQueued += 1;
+                      newWebsites.push({
+                        id: created.id,
+                        batchId: params.batchId,
+                        companyName: created.companyName,
+                        regionName: created.regionName,
+                        categoryName: created.categoryName,
+                        phone: created.phone,
+                        address: created.address,
+                        websiteUrl: created.websiteUrl,
+                        cleanDomain: created.cleanDomain,
+                        workEmailsNote: created.workEmailsNote,
+                      });
+                    }
+                  }
+                }
+
+                if (!siteId) continue;
+
+                for (const rawEmail of [
+                  ...biz.directGmails.map((g) => g.email),
+                  ...biz.directWorkEmails,
+                ]) {
+                  const cls = classifyAndNormalizeAnyEmail(rawEmail);
+                  if (!cls.valid || !cls.email || knownCanonicalGmails.has(cls.canonicalKey)) {
+                    continue;
+                  }
+                  const savedEm = await tx.businessGmail
+                    .create({
+                      data: {
+                        canonicalGmail: cls.canonicalKey,
+                        email: cls.email,
+                        emailType: cls.emailType,
+                        emailDomain: cls.emailDomain,
+                        businessId: siteId,
+                        batchId: params.batchId,
+                        companyName: biz.companyName,
+                        regionName: biz.regionName,
+                        categoryName: biz.categoryName,
+                        phone: biz.phone,
+                        address: biz.address,
+                        websiteUrl: biz.websiteUrl,
+                        foundOnUrl: biz.listingUrl,
+                        foundOrigin: 'TVVN_DIRECT',
+                        verifyStatus: 'UNVERIFIED',
+                      },
+                    })
+                    .catch(() => null);
+                  if (savedEm) {
+                    knownCanonicalGmails.add(cls.canonicalKey);
+                    directGmailsSaved += 1;
+                    newDirectEmails.push({
+                      id: savedEm.id,
+                      canonicalGmail: savedEm.canonicalGmail,
+                      email: savedEm.email,
+                      emailType: cls.emailType,
+                      emailDomain: cls.emailDomain,
                     });
                   }
                 }
               }
+            });
 
-              if (!siteId) continue;
-
-              for (const rawEmail of [
-                ...biz.directGmails.map((g) => g.email),
-                ...biz.directWorkEmails,
-              ]) {
-                const cls = classifyAndNormalizeAnyEmail(rawEmail);
-                if (!cls.valid || !cls.email || knownCanonicalGmails.has(cls.canonicalKey)) {
-                  continue;
-                }
-                const savedEm = await tx.businessGmail
-                  .create({
-                    data: {
-                      canonicalGmail: cls.canonicalKey,
-                      email: cls.email,
-                      emailType: cls.emailType,
-                      emailDomain: cls.emailDomain,
-                      businessId: siteId,
-                      batchId: params.batchId,
-                      companyName: biz.companyName,
-                      regionName: biz.regionName,
-                      categoryName: biz.categoryName,
-                      phone: biz.phone,
-                      address: biz.address,
-                      websiteUrl: biz.websiteUrl,
-                      foundOnUrl: biz.listingUrl,
-                      foundOrigin: 'TVVN_DIRECT',
-                      verifyStatus: 'UNVERIFIED',
-                    },
-                  })
-                  .catch(() => null);
-                if (savedEm) {
-                  knownCanonicalGmails.add(cls.canonicalKey);
-                  directGmailsSaved += 1;
-                  newDirectEmails.push({
-                    id: savedEm.id,
-                    canonicalGmail: savedEm.canonicalGmail,
-                    email: savedEm.email,
-                    emailType: cls.emailType,
-                    emailDomain: cls.emailDomain,
-                  });
-                }
-              }
-            }
-          });
-
-          if (newWebsites.length > 0) params.onSitesDiscovered?.(newWebsites);
-          if (newDirectEmails.length > 0) params.onDirectEmailsSaved?.(newDirectEmails);
-        } finally {
-          resolveDone();
-        }
+            if (newWebsites.length > 0) params.onSitesDiscovered?.(newWebsites);
+            if (newDirectEmails.length > 0) params.onDirectEmailsSaved?.(newDirectEmails);
+          } finally {
+            params.signal?.removeEventListener('abort', onAbort);
+            resolveDone();
+          }
+        });
       });
-    });
+    }
 
-    params.onPageDone?.({ page, totalPages: maxPages, companiesSaved });
+    params.onPageDone?.({
+      page,
+      totalPages: maxPages,
+      companiesSaved,
+      pageCompaniesSaved,
+    });
     params.onLog?.(
       formatTimeLog(
         `[TVVN] Trang ${page}: +${parsed.items.length} hồ sơ, tích lũy ${companiesSaved} DN mới, +${directGmailsSaved} Email.`
@@ -1073,6 +1098,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
     if (!parsed.hasNextPage) break;
   }
 
+  ramWriteQueue.markProducerDone();
   await ramWriteQueue.waitIdle();
   return { pagesScanned, companiesSaved, websitesQueued, directGmailsSaved };
 }

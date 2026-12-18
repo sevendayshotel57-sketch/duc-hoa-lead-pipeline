@@ -1049,7 +1049,12 @@ export interface StreamHarvestTurboParams {
   signal?: AbortSignal;
   isPaused?: () => boolean;
   onLog?: (line: string) => void;
-  onPageDone?: (info: { page: number; totalPages: number; companiesSaved: number }) => void;
+  onPageDone?: (info: {
+    page: number;
+    totalPages: number;
+    companiesSaved: number;
+    pageCompaniesSaved?: number;
+  }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
   onUpstreamCooldown?: (info: {
@@ -1308,8 +1313,11 @@ export async function streamHarvestTrangVang247ForTurbo(
     }
 
     // Persist discovered companies & direct emails in serialized batch chunks
+    let pageCompaniesSaved = 0;
     if (resolved.length > 0 && !params.signal?.aborted) {
       await new Promise<void>((resolveDone) => {
+        const onAbort = () => resolveDone();
+        params.signal?.addEventListener('abort', onAbort, { once: true });
         ramWriteQueue.push(async () => {
           try {
             const sitesToInsert: ResolvedTv247Business[] = [];
@@ -1360,6 +1368,7 @@ export async function streamHarvestTrangVang247ForTurbo(
                       },
                     });
                     companiesSaved += 1;
+                    pageCompaniesSaved += 1;
                   } catch {
                     continue;
                   }
@@ -1444,6 +1453,7 @@ export async function streamHarvestTrangVang247ForTurbo(
               params.onDirectEmailsSaved?.(newDirectEmailsForLane3);
             }
           } finally {
+            params.signal?.removeEventListener('abort', onAbort);
             resolveDone();
           }
         });
@@ -1455,6 +1465,7 @@ export async function streamHarvestTrangVang247ForTurbo(
       page: pageNum,
       totalPages: effectiveTotalPages,
       companiesSaved,
+      pageCompaniesSaved,
     });
   };
 

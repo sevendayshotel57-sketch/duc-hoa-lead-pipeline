@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import puppeteer, { type Browser, type Page } from 'puppeteer-core';
+import { withHardTimeout } from '@/lib/async-queue';
 
 const TEMP_CHROME_PROFILE_DIR = path.join(os.tmpdir(), 'tv247-light-chrome');
 
@@ -19,6 +20,7 @@ interface TempChromeState {
   page: Page | null;
   childPid: number | null;
   launchLock: Promise<{ browser: Browser; page: Page }> | null;
+  navLock: Promise<void>;
   status: TempChromeStatus;
 }
 
@@ -33,6 +35,7 @@ function getChromeState(): TempChromeState {
       page: null,
       childPid: null,
       launchLock: null,
+      navLock: Promise.resolve(),
       status: {
         isOpen: false,
         port: 9222,
@@ -128,6 +131,9 @@ export async function launchOrConnectTempChrome(): Promise<{
           '--media-cache-size=1',
           '--disable-component-update',
           '--disable-background-networking',
+          '--disable-sync',
+          '--disable-extensions',
+          '--test-type',
           '--no-first-run',
           '--no-default-browser-check',
           '--ignore-certificate-errors',
@@ -229,39 +235,104 @@ export async function fetchHtmlViaTempChrome(
   url: string,
   options: { timeoutMs?: number; actionLabel?: string } = {}
 ): Promise<{ ok: boolean; status: number; finalUrl: string; body: string; error?: string }> {
-  const { page } = await launchOrConnectTempChrome();
   const st = getChromeState();
-  const timeoutMs = options.timeoutMs ?? 10000;
+  const prevLock = st.navLock || Promise.resolve();
+  let releaseLock!: () => void;
+  st.navLock = new Promise<void>((res) => {
+    releaseLock = res;
+  });
 
-  st.status.currentUrl = url;
-  st.status.lastAction = options.actionLabel || `Đang mở ${url.slice(0, 70)}`;
+  await prevLock.catch(() => {});
 
   try {
-    const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-    const status = res?.status() ?? 200;
-    const html = await page.content().catch(() => '');
-    const finalUrl = page.url();
-    st.status.currentUrl = finalUrl;
+    const { page } = await launchOrConnectTempChrome();
+    const navTimeout = Math.min(options.timeoutMs ?? 8000, 8000);
 
-    return {
-      ok: status >= 200 && status < 400 && html.length > 0,
-      status,
-      finalUrl,
-      body: html,
+    st.status.currentUrl = url;
+    st.status.lastAction = options.actionLabel || `Đang mở ${url.slice(0, 70)}`;
+
+    const resetErrorTab = async () => {
+      try {
+        await page.evaluate(() => window.stop()).catch(() => {});
+        await withHardTimeout(
+          page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 1000 }),
+          1000
+        ).catch(() => {});
+        st.status.currentUrl = 'about:blank';
+        st.status.lastAction = 'Đã cắt tab lỗi và đưa về trạng thái chờ';
+      } catch {
+        // ignore tab reset errors
+      }
     };
-  } catch (err) {
-    const finalUrl = page.url();
-    const html = await page.content().catch(() => '');
-    if (html.length > 500) {
-      return { ok: true, status: 200, finalUrl, body: html };
+
+    try {
+      const navResult = await withHardTimeout(
+        (async () => {
+          const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navTimeout });
+          const status = res?.status() ?? 200;
+          const finalUrl = page.url();
+          if (finalUrl.startsWith('chrome-error://')) {
+            await resetErrorTab();
+            return {
+              ok: false,
+              status: 0,
+              finalUrl: url,
+              body: '',
+              error: 'CHROME_ERROR_PAGE',
+            };
+          }
+          const html = await page.content().catch(() => '');
+          st.status.currentUrl = finalUrl;
+          return {
+            ok: status >= 200 && status < 400 && html.length > 0,
+            status,
+            finalUrl,
+            body: html,
+          };
+        })(),
+        navTimeout + 1000,
+        () => {
+          void page.evaluate(() => window.stop()).catch(() => {});
+        }
+      );
+      return navResult;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Lỗi tải trang Chrome';
+      const curUrl = page.url();
+      const isDeadNavError =
+        curUrl.startsWith('chrome-error://') ||
+        /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_|ERR_ADDRESS_UNREACHABLE|HARD_TIMEOUT/i.test(errMsg);
+
+      if (isDeadNavError) {
+        await resetErrorTab();
+        return {
+          ok: false,
+          status: 0,
+          finalUrl: url,
+          body: '',
+          error: errMsg,
+        };
+      }
+
+      const html = await withHardTimeout(
+        page.content().catch(() => ''),
+        1000,
+        undefined,
+        ''
+      ).catch(() => '');
+      if (html.length > 500) {
+        return { ok: true, status: 200, finalUrl: curUrl, body: html };
+      }
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: curUrl || url,
+        body: '',
+        error: errMsg,
+      };
     }
-    return {
-      ok: false,
-      status: 0,
-      finalUrl,
-      body: '',
-      error: err instanceof Error ? err.message : 'Lỗi tải trang Chrome',
-    };
+  } finally {
+    releaseLock();
   }
 }
 

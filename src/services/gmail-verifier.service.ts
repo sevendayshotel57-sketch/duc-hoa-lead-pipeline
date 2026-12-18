@@ -608,6 +608,10 @@ export class DualLaneVerifierPool {
     }, 1200);
   }
 
+  isEnqueued(id: string): boolean {
+    return this.enqueuedIds.has(id);
+  }
+
   pushEmail(target: VerifyQueueTarget): void {
     if (this.signal?.aborted || this.enqueuedIds.has(target.id)) return;
     this.enqueuedIds.add(target.id);

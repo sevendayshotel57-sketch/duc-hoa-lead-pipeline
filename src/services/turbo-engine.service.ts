@@ -70,9 +70,13 @@ export function detectDirectUrlSource(rawUrl: string): DirectorySourceId {
   return 'TRANGVANG247';
 }
 
+const TVVN_GLOBAL_CATEGORIES = new Set<string>([`${TVVN_CAT_PREFIX}psearch-email`]);
+const CDDN_GLOBAL_CATEGORIES = new Set<string>([`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`]);
+
 /**
  * Strictly builds Lane-1 tasks ONLY for explicitly selected sources.
- * Never falls back to TRANGVANG247 when TRANGVANG247 is unchecked.
+ * Never falls back to TRANGVANG247 when TRANGVANG247 is unchecked,
+ * and deduplicates nationwide global categories so they run once instead of N provinces.
  */
 export function buildIsolatedTurboCombos(input: TurboStartInput): {
   selectedSources: DirectorySourceId[];
@@ -129,37 +133,101 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       srcCats = categories.filter(
         (c) => !c.startsWith(TVVN_CAT_PREFIX) && !c.startsWith(CDDN_CAT_PREFIX)
       );
-    } else if (src === 'TRANGVANGVIETNAM') {
+      const regList = srcRegions.length > 0 ? srcRegions : [undefined];
+      const catList = srcCats.length > 0 ? srcCats : [undefined];
+      for (const r of regList) {
+        for (const c of catList) {
+          if (!r && !c && !input.keyword?.trim()) continue;
+          combos.push({
+            source: src,
+            provinceSlug: r,
+            categorySlug: c,
+            label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tất cả'}`,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (src === 'TRANGVANGVIETNAM') {
       srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
       srcCats = categories.filter((c) => c.startsWith(TVVN_CAT_PREFIX));
-      if (srcRegions.length === 0 && !input.keyword?.trim()) {
-        srcRegions = [`${TVVN_REGION_PREFIX}tp-ho-chi-minh`];
-      }
       if (srcCats.length === 0 && !input.keyword?.trim()) {
         srcCats = [`${TVVN_CAT_PREFIX}psearch-email`];
       }
-    } else if (src === 'CONGDONGDOANHNGHIEP') {
+
+      const globalCats = srcCats.filter((c) => TVVN_GLOBAL_CATEGORIES.has(c));
+      const localCats = srcCats.filter((c) => !TVVN_GLOBAL_CATEGORIES.has(c));
+
+      for (const gc of globalCats) {
+        combos.push({
+          source: src,
+          provinceSlug: undefined,
+          categorySlug: gc,
+          label: `[${src}] Toàn quốc x ${gc}`,
+        });
+      }
+
+      if (localCats.length > 0 || input.keyword?.trim()) {
+        const effRegions =
+          srcRegions.length > 0 ? srcRegions : [`${TVVN_REGION_PREFIX}tp-ho-chi-minh`];
+        const effCats = localCats.length > 0 ? localCats : [undefined];
+        for (const r of effRegions) {
+          for (const c of effCats) {
+            combos.push({
+              source: src,
+              provinceSlug: r,
+              categorySlug: c,
+              label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tìm từ khóa'}`,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (src === 'CONGDONGDOANHNGHIEP') {
       srcRegions = regions.filter((r) => r.startsWith(CDDN_REGION_PREFIX));
       srcCats = categories.filter((c) => c.startsWith(CDDN_CAT_PREFIX));
-      if (srcRegions.length === 0 && srcCats.length === 0 && !input.cddnScanSitemap) {
-        srcRegions = [`${CDDN_REGION_PREFIX}ho-chi-minh`];
-      }
       if (input.cddnScanSitemap && !srcCats.includes(`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`)) {
         srcCats = [`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`, ...srcCats];
       }
-    }
 
-    const regList = srcRegions.length > 0 ? srcRegions : [undefined];
-    const catList = srcCats.length > 0 ? srcCats : [undefined];
-    for (const r of regList) {
-      for (const c of catList) {
-        if (!r && !c && !input.keyword?.trim() && src === 'TRANGVANG247') continue;
+      const globalCats = srcCats.filter((c) => CDDN_GLOBAL_CATEGORIES.has(c));
+      const localCats = srcCats.filter((c) => !CDDN_GLOBAL_CATEGORIES.has(c));
+
+      for (const gc of globalCats) {
         combos.push({
           source: src,
-          provinceSlug: r,
-          categorySlug: c,
-          label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tất cả'}`,
+          provinceSlug: undefined,
+          categorySlug: gc,
+          label: `[${src}] Toàn quốc x ${gc}`,
         });
+      }
+
+      if (
+        srcRegions.length > 0 ||
+        localCats.length > 0 ||
+        Boolean(input.keyword?.trim()) ||
+        globalCats.length === 0
+      ) {
+        const effRegions =
+          srcRegions.length > 0
+            ? srcRegions
+            : localCats.length === 0
+              ? [`${CDDN_REGION_PREFIX}ho-chi-minh`]
+              : [undefined];
+        const effCats = localCats.length > 0 ? localCats : [undefined];
+        for (const r of effRegions) {
+          for (const c of effCats) {
+            combos.push({
+              source: src,
+              provinceSlug: r,
+              categorySlug: c,
+              label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tất cả'}`,
+            });
+          }
+        }
       }
     }
   }
@@ -169,6 +237,33 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
   }
 
   return { selectedSources: explicitSources, combos };
+}
+
+export function computeTurboRates(params: {
+  elapsedActiveMs: number;
+  startedAtMs: number;
+  websitesCompleted: number;
+  totalEmailsFoundInRun: number;
+  verifiedCompletedInRun: number;
+}): { websitesPerMin: number; emailsPerMin: number; verifiedPerMin: number } {
+  if (params.startedAtMs <= 0) {
+    return { websitesPerMin: 0, emailsPerMin: 0, verifiedPerMin: 0 };
+  }
+  const elapsedMinutes = Math.max(params.elapsedActiveMs / 60000, 0.05);
+  return {
+    websitesPerMin:
+      params.websitesCompleted > 0
+        ? Number((params.websitesCompleted / elapsedMinutes).toFixed(1))
+        : 0,
+    emailsPerMin:
+      params.totalEmailsFoundInRun > 0
+        ? Number((params.totalEmailsFoundInRun / elapsedMinutes).toFixed(1))
+        : 0,
+    verifiedPerMin:
+      params.verifiedCompletedInRun > 0
+        ? Number((params.verifiedCompletedInRun / elapsedMinutes).toFixed(1))
+        : 0,
+  };
 }
 
 interface TurboRuntimeState {
@@ -186,6 +281,7 @@ interface TurboRuntimeState {
   totalCombinations: number;
   completedCombinations: number;
   startedAtMs: number;
+  lastActivityAtMs: number;
   finishedAtMs: number | null;
   pausedAccumulatedMs: number;
   lastPauseStartedMs: number | null;
@@ -233,6 +329,7 @@ function createEmptyState(): TurboRuntimeState {
     totalCombinations: 0,
     completedCombinations: 0,
     startedAtMs: 0,
+    lastActivityAtMs: 0,
     finishedAtMs: null,
     pausedAccumulatedMs: 0,
     lastPauseStartedMs: null,
@@ -284,7 +381,6 @@ export function getTurboEngineStatus(): TurboEngineStatus {
       ? Math.max(0, endTs - rt.startedAtMs - rt.pausedAccumulatedMs - activePauseExtra)
       : 0;
   const elapsedSec = Math.round(elapsedActiveMs / 1000);
-  const minutesForRate = Math.max(elapsedActiveMs / 60000, 1 / 60);
 
   const q2 = rt.lane2Queue?.getStats() ?? {
     pending: 0,
@@ -310,18 +406,13 @@ export function getTurboEngineStatus(): TurboEngineStatus {
   const newEmailsFromLane2 = rt.crawlWriter?.totalNewGmailsSaved ?? 0;
   const totalEmailsCollected = rt.lane1.directEmailsSaved + newEmailsFromLane2;
 
-  const websitesPerMin =
-    rt.startedAtMs > 0 && q2.completed > 0
-      ? Math.round((q2.completed / minutesForRate) * 10) / 10
-      : 0;
-  const emailsPerMin =
-    rt.startedAtMs > 0 && totalEmailsCollected > 0
-      ? Math.round((totalEmailsCollected / minutesForRate) * 10) / 10
-      : 0;
-  const verifiedPerMin =
-    rt.startedAtMs > 0 && v3.checkedCount > 0
-      ? Math.round((v3.checkedCount / minutesForRate) * 10) / 10
-      : 0;
+  const { websitesPerMin, emailsPerMin, verifiedPerMin } = computeTurboRates({
+    elapsedActiveMs,
+    startedAtMs: rt.startedAtMs,
+    websitesCompleted: q2.completed,
+    totalEmailsFoundInRun: totalEmailsCollected,
+    verifiedCompletedInRun: v3.checkedCount,
+  });
 
   return {
     state: rt.state,
@@ -508,6 +599,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
     totalCombinations: mode === 'PENDING_ONLY' ? 1 : combos.length,
     completedCombinations: 0,
     startedAtMs: Date.now(),
+    lastActivityAtMs: Date.now(),
     finishedAtMs: null,
     pausedAccumulatedMs: 0,
     lastPauseStartedMs: null,
@@ -538,6 +630,9 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
         gmailConcurrency: profile.gmailVerifyConcurrency,
         signal: controller.signal,
         isPaused: isPausedFn,
+        onOutcome: () => {
+          rt.lastActivityAtMs = Date.now();
+        },
       });
 
   const crawlWriter = new BufferedCrawlWriter({
@@ -567,6 +662,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
         useChrome9222,
         signal: controller.signal,
       });
+      rt.lastActivityAtMs = Date.now();
 
       if (controller.signal.aborted && !result.ok && result.errorNote === 'ABORTED') {
         return;
@@ -740,6 +836,72 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   };
 
   rt.runPromise = (async () => {
+    let activeComboController: AbortController | null = null;
+    let lane3SweepTimer: NodeJS.Timeout | null = null;
+    let heartbeatTimer: NodeJS.Timeout | null = null;
+    let sweepBusy = false;
+
+    const runLane3UnverifiedSweep = async () => {
+      if (!verifierPool || sweepBusy || controller.signal.aborted || rt.state !== 'RUNNING') {
+        return;
+      }
+      sweepBusy = true;
+      try {
+        const unverifiedRows = await prisma.businessGmail.findMany({
+          where: { verifyStatus: 'UNVERIFIED' },
+          orderBy: { createdAt: 'desc' },
+          take: 80,
+          select: {
+            id: true,
+            email: true,
+            emailType: true,
+            emailDomain: true,
+          },
+        });
+        const freshTargets = unverifiedRows
+          .filter((r) => !verifierPool.isEnqueued(r.id))
+          .slice(0, 30);
+        if (freshTargets.length > 0) {
+          verifierPool.pushMany(
+            freshTargets.map((r) => ({
+              id: r.id,
+              email: r.email,
+              emailType:
+                r.emailType === 'CORPORATE' || r.emailType === 'OTHER_PROVIDER'
+                  ? r.emailType
+                  : 'GMAIL',
+              emailDomain: r.emailDomain,
+            }))
+          );
+        }
+      } catch {
+        // Ignore sweep read hiccups
+      } finally {
+        sweepBusy = false;
+      }
+    };
+
+    if (verifierPool) {
+      void runLane3UnverifiedSweep();
+      lane3SweepTimer = setInterval(() => {
+        void runLane3UnverifiedSweep();
+      }, 4000);
+    }
+
+    heartbeatTimer = setInterval(() => {
+      if (rt.state !== 'RUNNING' || !rt.lane1.active) return;
+      if (Date.now() - rt.lastActivityAtMs > 40000) {
+        appendTurboLog(
+          rt,
+          formatTimeLog(
+            `[WATCHDOG] Chặng Làn 1 đứng yên quá 40s (${rt.currentScopeLabel}) -> Tự động bỏ qua chặng kẹt để tiếp tục tổ hợp kế tiếp.`
+          )
+        );
+        rt.lastActivityAtMs = Date.now();
+        activeComboController?.abort();
+      }
+    }, 10000);
+
     try {
       if (mode === 'FULL_PIPELINE' && batchId) {
         let tv247StoppedEarly = false;
@@ -751,116 +913,142 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
             continue;
           }
 
+          const comboController = new AbortController();
+          activeComboController = comboController;
+          const onMasterAbort = () => comboController.abort();
+          controller.signal.addEventListener('abort', onMasterAbort, { once: true });
+
+          rt.lastActivityAtMs = Date.now();
           rt.currentScopeLabel = `${combo.label} (${idx + 1}/${combos.length})`;
           appendTurboLog(
             rt,
             formatTimeLog(`[LÀN 1] Bắt đầu tổ hợp ${idx + 1}/${combos.length}: ${combo.label}`)
           );
 
-          if (combo.source === 'TRANGVANGVIETNAM') {
-            const resTvvn = await streamHarvestTrangVangVietNamForTurbo({
+          try {
+            if (combo.source === 'TRANGVANGVIETNAM') {
+              const resTvvn = await streamHarvestTrangVangVietNamForTurbo({
+                batchId,
+                provinceSlug: combo.provinceSlug,
+                categorySlug: combo.categorySlug,
+                keyword: input.keyword?.trim() || undefined,
+                directUrl: combo.directUrl,
+                maxPages,
+                deepFetchListingDetail: input.deepFetchTvvnDetail !== false,
+                tv247PaceMode,
+                useChrome9222: Boolean(input.useChrome9222),
+                signal: comboController.signal,
+                isPaused: isPausedFn,
+                onLog: (line) => {
+                  rt.lastActivityAtMs = Date.now();
+                  appendTurboLog(rt, line);
+                },
+                onPageDone: ({ page, totalPages, pageCompaniesSaved }) => {
+                  rt.lastActivityAtMs = Date.now();
+                  rt.lane1.pagesScanned += 1;
+                  rt.lane1.companiesSaved += pageCompaniesSaved ?? 0;
+                  rt.currentScopeLabel = `${combo.label} (Trang ${page}/${totalPages})`;
+                },
+                onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
+                onDirectEmailsSaved: pushDirectEmailsToLane3,
+              });
+              rt.completedCombinations = idx + 1;
+              appendTurboLog(
+                rt,
+                formatTimeLog(
+                  `[LÀN 1 XONG] ${combo.label}: ${resTvvn.pagesScanned} trang, +${resTvvn.companiesSaved} DN mới, +${resTvvn.websitesQueued} Web sang Làn 2, +${resTvvn.directGmailsSaved} Email trực tiếp.`
+                )
+              );
+              continue;
+            }
+
+            if (combo.source === 'CONGDONGDOANHNGHIEP') {
+              const resCddn = await streamHarvestCddnForTurbo({
+                batchId,
+                provinceSlug: combo.provinceSlug,
+                categorySlug: combo.categorySlug,
+                keyword: input.keyword?.trim() || undefined,
+                directUrl: combo.directUrl,
+                maxPages,
+                scanSitemap: Boolean(input.cddnScanSitemap),
+                gmailOnlyUnlock: Boolean(input.cddnGmailOnlyUnlock),
+                tv247PaceMode,
+                signal: comboController.signal,
+                isPaused: isPausedFn,
+                onLog: (line) => {
+                  rt.lastActivityAtMs = Date.now();
+                  appendTurboLog(rt, line);
+                },
+                onPageDone: ({ page, totalPages, pageCompaniesSaved }) => {
+                  rt.lastActivityAtMs = Date.now();
+                  rt.lane1.pagesScanned += 1;
+                  rt.lane1.companiesSaved += pageCompaniesSaved ?? 0;
+                  rt.currentScopeLabel = `${combo.label} (Trang ${page}/${totalPages})`;
+                },
+                onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
+                onDirectEmailsSaved: pushDirectEmailsToLane3,
+              });
+              rt.completedCombinations = idx + 1;
+              appendTurboLog(
+                rt,
+                formatTimeLog(
+                  `[LÀN 1 XONG] ${combo.label}: ${resCddn.pagesScanned} trang, +${resCddn.companiesSaved} DN mới, +${resCddn.websitesQueued} Web sang Làn 2, +${resCddn.directGmailsSaved} Email mở khóa.`
+                )
+              );
+              continue;
+            }
+
+            const res1 = await streamHarvestTrangVang247ForTurbo({
               batchId,
               provinceSlug: combo.provinceSlug,
               categorySlug: combo.categorySlug,
               keyword: input.keyword?.trim() || undefined,
               directUrl: combo.directUrl,
+              startPage: 1,
               maxPages,
-              deepFetchListingDetail: input.deepFetchTvvnDetail !== false,
               tv247PaceMode,
               useChrome9222: Boolean(input.useChrome9222),
-              signal: controller.signal,
+              signal: comboController.signal,
               isPaused: isPausedFn,
-              onLog: (line) => appendTurboLog(rt, line),
-              onPageDone: ({ page, totalPages }) => {
+              onLog: (line) => {
+                rt.lastActivityAtMs = Date.now();
+                appendTurboLog(rt, line);
+              },
+              onPageDone: ({ page, totalPages, pageCompaniesSaved }) => {
+                rt.lastActivityAtMs = Date.now();
+                rt.tv247CooldownActive = false;
+                rt.tv247CooldownMessage = null;
                 rt.lane1.pagesScanned += 1;
+                rt.lane1.companiesSaved += pageCompaniesSaved ?? 0;
                 rt.currentScopeLabel = `${combo.label} (Trang ${page}/${totalPages})`;
               },
-              onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
+              onSitesDiscovered: (sites) => {
+                pushUniqueSitesToLane2(sites);
+              },
+              onUpstreamCooldown: ({ cycle, maxCycles, page, status }) => {
+                rt.lastActivityAtMs = Date.now();
+                rt.tv247CooldownActive = true;
+                rt.tv247CooldownMessage = `TV247 trả HTTP ${status} ở trang ${page} - Đang nghỉ hồi phục (${cycle}/${maxCycles}). Làn 2 vẫn chạy ${profile.websiteConcurrency} luồng.`;
+                void backfillPendingSitesIntoLane2();
+              },
               onDirectEmailsSaved: pushDirectEmailsToLane3,
             });
-            rt.lane1.companiesSaved += resTvvn.companiesSaved;
+
             rt.completedCombinations = idx + 1;
             appendTurboLog(
               rt,
               formatTimeLog(
-                `[LÀN 1 XONG] ${combo.label}: ${resTvvn.pagesScanned} trang, +${resTvvn.companiesSaved} DN mới, +${resTvvn.websitesQueued} Web sang Làn 2, +${resTvvn.directGmailsSaved} Email trực tiếp.`
+                `[LÀN 1 XONG] ${combo.label}: ${res1.pagesScanned} trang, +${res1.companiesSaved} DN mới, +${res1.websitesQueued} Web đẩy sang Làn 2.`
               )
             );
-            continue;
-          }
-
-          if (combo.source === 'CONGDONGDOANHNGHIEP') {
-            const resCddn = await streamHarvestCddnForTurbo({
-              batchId,
-              provinceSlug: combo.provinceSlug,
-              categorySlug: combo.categorySlug,
-              keyword: input.keyword?.trim() || undefined,
-              directUrl: combo.directUrl,
-              maxPages,
-              scanSitemap: Boolean(input.cddnScanSitemap),
-              gmailOnlyUnlock: Boolean(input.cddnGmailOnlyUnlock),
-              tv247PaceMode,
-              signal: controller.signal,
-              isPaused: isPausedFn,
-              onLog: (line) => appendTurboLog(rt, line),
-              onPageDone: ({ page, totalPages }) => {
-                rt.lane1.pagesScanned += 1;
-                rt.currentScopeLabel = `${combo.label} (Trang ${page}/${totalPages})`;
-              },
-              onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
-              onDirectEmailsSaved: pushDirectEmailsToLane3,
-            });
-            rt.lane1.companiesSaved += resCddn.companiesSaved;
-            rt.completedCombinations = idx + 1;
-            appendTurboLog(
-              rt,
-              formatTimeLog(
-                `[LÀN 1 XONG] ${combo.label}: ${resCddn.pagesScanned} trang, +${resCddn.companiesSaved} DN mới, +${resCddn.websitesQueued} Web sang Làn 2, +${resCddn.directGmailsSaved} Email mở khóa.`
-              )
-            );
-            continue;
-          }
-
-          const res1 = await streamHarvestTrangVang247ForTurbo({
-            batchId,
-            provinceSlug: combo.provinceSlug,
-            categorySlug: combo.categorySlug,
-            keyword: input.keyword?.trim() || undefined,
-            directUrl: combo.directUrl,
-            startPage: 1,
-            maxPages,
-            tv247PaceMode,
-            useChrome9222: Boolean(input.useChrome9222),
-            signal: controller.signal,
-            isPaused: isPausedFn,
-            onLog: (line) => appendTurboLog(rt, line),
-            onPageDone: ({ page, totalPages }) => {
-              rt.tv247CooldownActive = false;
-              rt.tv247CooldownMessage = null;
-              rt.lane1.pagesScanned += 1;
-              rt.currentScopeLabel = `${combo.label} (Trang ${page}/${totalPages})`;
-            },
-            onSitesDiscovered: (sites) => {
-              pushUniqueSitesToLane2(sites);
-            },
-            onUpstreamCooldown: ({ cycle, maxCycles, page, status }) => {
-              rt.tv247CooldownActive = true;
-              rt.tv247CooldownMessage = `TV247 trả HTTP ${status} ở trang ${page} - Đang nghỉ hồi phục (${cycle}/${maxCycles}). Làn 2 vẫn chạy ${profile.websiteConcurrency} luồng.`;
-              void backfillPendingSitesIntoLane2();
-            },
-            onDirectEmailsSaved: pushDirectEmailsToLane3,
-          });
-
-          rt.lane1.companiesSaved += res1.companiesSaved;
-          rt.completedCombinations = idx + 1;
-          appendTurboLog(
-            rt,
-            formatTimeLog(
-              `[LÀN 1 XONG] ${combo.label}: ${res1.pagesScanned} trang, +${res1.companiesSaved} DN mới, +${res1.websitesQueued} Web đẩy sang Làn 2.`
-            )
-          );
-          if (res1.endedEarlyDueToUpstream502) {
-            tv247StoppedEarly = true;
+            if (res1.endedEarlyDueToUpstream502) {
+              tv247StoppedEarly = true;
+            }
+          } finally {
+            controller.signal.removeEventListener('abort', onMasterAbort);
+            if (activeComboController === comboController) {
+              activeComboController = null;
+            }
           }
         }
       } else {
@@ -902,11 +1090,19 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       rt.tv247CooldownActive = false;
       rt.tv247CooldownMessage = null;
       rt.lane1.active = false;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       lane2Queue.markProducerDone();
       await lane2Queue.waitIdle();
       await crawlWriter.flushAllAndUpdateBatches();
 
       if (verifierPool) {
+        if (lane3SweepTimer) {
+          clearInterval(lane3SweepTimer);
+          lane3SweepTimer = null;
+        }
         verifierPool.markProducerDone();
         await verifierPool.waitIdle();
       }
@@ -956,6 +1152,8 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
           .catch(() => {});
       }
     } finally {
+      if (lane3SweepTimer) clearInterval(lane3SweepTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       rt.lane1.active = false;
       crawlWriter.dispose();
       verifierPool?.dispose();

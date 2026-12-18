@@ -1077,7 +1077,12 @@ export async function streamHarvestCddnForTurbo(params: {
   signal?: AbortSignal;
   isPaused?: () => boolean;
   onLog?: (line: string) => void;
-  onPageDone?: (info: { page: number; totalPages: number; companiesSaved: number }) => void;
+  onPageDone?: (info: {
+    page: number;
+    totalPages: number;
+    companiesSaved: number;
+    pageCompaniesSaved?: number;
+  }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
 }): Promise<{
@@ -1123,9 +1128,12 @@ export async function streamHarvestCddnForTurbo(params: {
   let consecutiveLockedWithAuth = 0;
   let sessionExpiredMidRun = false;
 
-  const persistParsedProfiles = async (profiles: ParsedCddnProfile[]) => {
-    if (profiles.length === 0 || params.signal?.aborted) return;
+  const persistParsedProfiles = async (profiles: ParsedCddnProfile[]): Promise<number> => {
+    if (profiles.length === 0 || params.signal?.aborted) return 0;
+    let pageCompaniesSaved = 0;
     await new Promise<void>((resolveDone) => {
+      const onAbort = () => resolveDone();
+      params.signal?.addEventListener('abort', onAbort, { once: true });
       ramWriteQueue.push(async () => {
         try {
           const newWebsites: TurboDiscoveredWebsiteItem[] = [];
@@ -1174,6 +1182,7 @@ export async function streamHarvestCddnForTurbo(params: {
                   siteId = created.id;
                   siteIdByDedupeKey.set(dedupeKey, created.id);
                   companiesSaved += 1;
+                  pageCompaniesSaved += 1;
                   if (initialStatus === 'PENDING' && created.websiteUrl) {
                     websitesQueued += 1;
                     newWebsites.push({
@@ -1243,23 +1252,25 @@ export async function streamHarvestCddnForTurbo(params: {
           if (newWebsites.length > 0) params.onSitesDiscovered?.(newWebsites);
           if (newDirectEmails.length > 0) params.onDirectEmailsSaved?.(newDirectEmails);
         } finally {
+          params.signal?.removeEventListener('abort', onAbort);
           resolveDone();
         }
       });
     });
+    return pageCompaniesSaved;
   };
 
   const processProfileBatch = async (
     urls: string[],
     regionLabel: string,
     categoryLabel: string
-  ) => {
+  ): Promise<number> => {
     const uniqueFresh = urls.filter((u) => {
       if (seenProfileUrls.has(u)) return false;
       seenProfileUrls.add(u);
       return true;
     });
-    if (uniqueFresh.length === 0) return;
+    if (uniqueFresh.length === 0) return 0;
 
     const batchParsed: ParsedCddnProfile[] = [];
     for (const pUrl of uniqueFresh) {
@@ -1296,7 +1307,7 @@ export async function streamHarvestCddnForTurbo(params: {
       }
     }
 
-    await persistParsedProfiles(batchParsed);
+    return await persistParsedProfiles(batchParsed);
   };
 
   // Mode A: Full Sitemap VBC
@@ -1325,11 +1336,16 @@ export async function streamHarvestCddnForTurbo(params: {
       if (params.signal?.aborted || isGlobalStopRequested() || sessionExpiredMidRun) break;
       const slice = targets.slice(i, i + chunkSize);
       pagesScanned += 1;
-      await processProfileBatch(slice, firstEntry.regionLabel, firstEntry.categoryLabel);
+      const pageDelta = await processProfileBatch(
+        slice,
+        firstEntry.regionLabel,
+        firstEntry.categoryLabel
+      );
       params.onPageDone?.({
         page: pagesScanned,
         totalPages: Math.ceil(targets.length / chunkSize),
         companiesSaved,
+        pageCompaniesSaved: pageDelta,
       });
       if (pagesScanned >= maxPages) break;
     }
@@ -1337,7 +1353,13 @@ export async function streamHarvestCddnForTurbo(params: {
     const parsedUrl = parseCddnUrl(params.directUrl);
     if (parsedUrl.url) {
       pagesScanned = 1;
-      await processProfileBatch([parsedUrl.url], 'VBC', 'Hồ sơ đơn lẻ');
+      const pageDelta = await processProfileBatch([parsedUrl.url], 'VBC', 'Hồ sơ đơn lẻ');
+      params.onPageDone?.({
+        page: 1,
+        totalPages: 1,
+        companiesSaved,
+        pageCompaniesSaved: pageDelta,
+      });
     }
   } else {
     // Mode B: List pages (/doanh-nghiep-tai, /nganh-nghe, /ma-so-thue?kv=...) with ?trang=N pagination
@@ -1386,8 +1408,17 @@ export async function streamHarvestCddnForTurbo(params: {
       }
 
       if (targetProfiles.length === 0) break;
-      await processProfileBatch(targetProfiles, entry.regionLabel, entry.categoryLabel);
-      params.onPageDone?.({ page, totalPages: maxPages, companiesSaved });
+      const pageDelta = await processProfileBatch(
+        targetProfiles,
+        entry.regionLabel,
+        entry.categoryLabel
+      );
+      params.onPageDone?.({
+        page,
+        totalPages: maxPages,
+        companiesSaved,
+        pageCompaniesSaved: pageDelta,
+      });
       params.onLog?.(
         formatTimeLog(
           `[VBC] Trang ${page}: +${targetProfiles.length} hồ sơ, tích lũy ${companiesSaved} DN mới, +${directGmailsSaved} Email mở khóa.`
@@ -1398,6 +1429,7 @@ export async function streamHarvestCddnForTurbo(params: {
     }
   }
 
+  ramWriteQueue.markProducerDone();
   await ramWriteQueue.waitIdle();
   return {
     pagesScanned,

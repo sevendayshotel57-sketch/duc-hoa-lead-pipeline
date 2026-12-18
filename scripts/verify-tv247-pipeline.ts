@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ensureSqliteWalMode, prisma } from '../src/lib/prisma';
 import {
   DynamicWorkerQueue,
+  checkHostnameDnsWithTimeout,
   clearDnsAliveCache,
   fastFetchHtml,
   fetchDirectoryHtmlResilient,
@@ -13,10 +14,13 @@ import {
   fetchTv247Resilient,
   sleep,
   tv247OriginGate,
+  tvvnOriginGate,
+  withHardTimeout,
 } from '../src/lib/async-queue';
 import { getTempChromeStatus } from '../src/lib/chrome-temp-9222';
 import {
   buildIsolatedTurboCombos,
+  computeTurboRates,
   detectDirectUrlSource,
 } from '../src/services/turbo-engine.service';
 import {
@@ -1078,8 +1082,136 @@ async function main() {
     'Must NEVER emit TRANGVANG247 combo when TRANGVANG247 is unchecked'
   );
   assert.equal(isolatedPlan.combos[0].source, 'TRANGVANGVIETNAM');
-  assert.equal(isolatedPlan.combos[0].provinceSlug, 'TVVN_REGION_tp-ho-chi-minh');
+  assert.equal(isolatedPlan.combos[0].provinceSlug, undefined);
   assert.equal(isolatedPlan.combos[0].categorySlug, 'TVVN_CAT_psearch-email');
+
+  // Global /psearch/email.html deduplication test across 3 provinces + 1 local category
+  const globalDedupPlan = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['TRANGVANGVIETNAM'],
+    regionCodes: [
+      'TVVN_REGION_tp-ho-chi-minh',
+      'TVVN_REGION_ha-noi',
+      'TVVN_REGION_binh-duong',
+    ],
+    categoryCodes: ['TVVN_CAT_psearch-email', 'TVVN_CAT_xay-dung'],
+  });
+  assert.equal(globalDedupPlan.combos.length, 4, 'Phai tao dung 4 to hop (1 global + 3 tinh)');
+  assert.equal(globalDedupPlan.combos[0].provinceSlug, undefined);
+  assert.equal(globalDedupPlan.combos[0].categorySlug, 'TVVN_CAT_psearch-email');
+  assert.ok(
+    globalDedupPlan.combos.every((c) => c.source === 'TRANGVANGVIETNAM'),
+    'Khong duoc phat sinh to hop TRANGVANG247'
+  );
+
+  // Watchdog + Hanging stream hard timeout + OriginGate slot release test
+  let cleanedUpHang = false;
+  await assert.rejects(
+    () =>
+      withHardTimeout(
+        new Promise<void>(() => {}),
+        120,
+        () => {
+          cleanedUpHang = true;
+        }
+      ),
+    /HARD_TIMEOUT_120ms/
+  );
+  assert.equal(cleanedUpHang, true, 'withHardTimeout phai goi onTimeoutCleanup khi qua han');
+
+  const hangSockets = new Set<import('node:net').Socket>();
+  const hangServer = http.createServer((_req, _res) => {
+    // Deliberately keep connection open and never reply
+  });
+  hangServer.on('connection', (sock) => {
+    hangSockets.add(sock);
+    sock.on('close', () => hangSockets.delete(sock));
+  });
+  await new Promise<void>((resolve) => hangServer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = hangServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const t0 = Date.now();
+    const hangRes = await fetchDirectoryHtmlResilient(`http://127.0.0.1:${port}/listings/treo`, {
+      gate: tvvnOriginGate,
+      sourceTag: 'TVVN_TEST',
+      totalTimeoutMs: 450,
+      headerTimeoutMs: 350,
+      maxRetries: 0,
+      minGateDelayOverrideMs: 0,
+      maxGateDelayOverrideMs: 0,
+    });
+    const hangElapsed = Date.now() - t0;
+    assert.equal(hangRes.status, 0);
+    assert.ok(
+      hangRes.errorCode === 'HARD_WALL_TIMEOUT' || hangRes.errorCode === 'HEADER_TIMEOUT',
+      `Expected timeout errorCode, got ${hangRes.errorCode}`
+    );
+    assert.ok(hangElapsed < 1500, `Hard timeout phai cat < 1500ms (thuc te ${hangElapsed}ms)`);
+
+    // Confirm tvvnOriginGate slot was released cleanly in finally
+    let slotOk = false;
+    await tvvnOriginGate.schedule(
+      async () => {
+        slotOk = true;
+      },
+      { minDelayOverrideMs: 0, maxDelayOverrideMs: 0, hardTimeoutMs: 500 }
+    );
+    assert.equal(slotOk, true, 'tvvnOriginGate phai giai phong slot sau khi request treo bi cat');
+  } finally {
+    for (const sock of hangSockets) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+  }
+
+  // Mandatory DNS precheck before Chrome 9222 test
+  clearDnsAliveCache();
+  const deadDnsStart = Date.now();
+  const deadDnsRes = await crawlSiteWithEarlyExit('https://nonexistent-invalid-9999.vn', {
+    useChrome9222: true,
+  });
+  const deadDnsElapsed = Date.now() - deadDnsStart;
+  assert.equal(deadDnsRes.ok, false);
+  assert.equal(deadDnsRes.errorNote, 'DNS_NOT_RESOLVED');
+  assert.ok(deadDnsElapsed < 2500, `Dead DNS phai cat < 2.5s (thuc te ${deadDnsElapsed}ms)`);
+
+  const gocloudDns = await checkHostnameDnsWithTimeout('www.gocloud.vn', 2000);
+  if (!gocloudDns.ok) {
+    const gocloudStart = Date.now();
+    const gocloudRes = await crawlSiteWithEarlyExit('https://www.gocloud.vn', {
+      useChrome9222: true,
+    });
+    const gocloudElapsed = Date.now() - gocloudStart;
+    assert.equal(gocloudRes.ok, false);
+    assert.equal(gocloudRes.errorNote, 'DNS_NOT_RESOLVED');
+    assert.ok(gocloudElapsed < 2500, `gocloud dead DNS phai cat < 2.5s (${gocloudElapsed}ms)`);
+  }
+
+  // Independent Turbo speed gauge tests
+  const rateZeroVerify = computeTurboRates({
+    elapsedActiveMs: 465_000,
+    startedAtMs: 1,
+    websitesCompleted: 95,
+    totalEmailsFoundInRun: 95,
+    verifiedCompletedInRun: 0,
+  });
+  assert.equal(rateZeroVerify.websitesPerMin, 12.3);
+  assert.equal(rateZeroVerify.emailsPerMin, 12.3);
+  assert.equal(rateZeroVerify.verifiedPerMin, 0, 'Xac thuc/phut phai la 0 khi verifiedCompletedInRun=0');
+
+  const rateWithVerify = computeTurboRates({
+    elapsedActiveMs: 465_000,
+    startedAtMs: 1,
+    websitesCompleted: 95,
+    totalEmailsFoundInRun: 95,
+    verifiedCompletedInRun: 31,
+  });
+  assert.equal(rateWithVerify.verifiedPerMin, 4);
 
   assert.throws(
     () =>

@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
 import {
+  checkHostnameDnsWithTimeout,
   fastFetchHtml,
   formatTimeLog,
   isGlobalStopRequested,
@@ -137,15 +138,44 @@ export async function crawlSiteWithEarlyExit(
   const earlyExitOnEmail = options.earlyExitOnEmail !== false;
   const cleanDomain = extractCleanDomain(websiteUrl) || '';
 
+  let parsedHost = '';
+  try {
+    parsedHost = new URL(websiteUrl).hostname;
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      subpagesScanned: 0,
+      gmails: [],
+      workEmails: [],
+      allEmails: [],
+      errorNote: 'DNS_NOT_RESOLVED',
+    };
+  }
+
+  const dnsCheck = await checkHostnameDnsWithTimeout(parsedHost, 2000);
+  if (!dnsCheck.ok) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      subpagesScanned: 0,
+      gmails: [],
+      workEmails: [],
+      allEmails: [],
+      errorNote: 'DNS_NOT_RESOLVED',
+    };
+  }
+
   let homeRes = options.useChrome9222
     ? await fetchHtmlViaTempChrome(websiteUrl, {
-        timeoutMs: 10000,
+        timeoutMs: 8000,
         actionLabel: `Mở trang chủ: ${cleanDomain}`,
       })
     : await fastFetchHtml(websiteUrl, {
         dnsTimeoutMs: 1500,
         headerTimeoutMs: 3000,
         bodyTimeoutMs: 3500,
+        totalTimeoutMs: 7500,
         maxBytes: 220 * 1024,
         allowInsecureTls: true,
         signal: options.signal,
@@ -165,6 +195,7 @@ export async function crawlSiteWithEarlyExit(
       dnsTimeoutMs: 1200,
       headerTimeoutMs: 2800,
       bodyTimeoutMs: 3000,
+      totalTimeoutMs: 7500,
       maxBytes: 220 * 1024,
       allowInsecureTls: true,
       maxRedirects: 2,
@@ -240,6 +271,7 @@ export async function crawlSiteWithEarlyExit(
             dnsTimeoutMs: 1500,
             headerTimeoutMs: 2800,
             bodyTimeoutMs: 3000,
+            totalTimeoutMs: 7500,
             maxBytes: 220 * 1024,
             allowInsecureTls: true,
             signal: subController.signal,

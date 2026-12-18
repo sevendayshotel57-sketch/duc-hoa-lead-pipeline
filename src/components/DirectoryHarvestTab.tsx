@@ -1337,11 +1337,16 @@ export function DirectoryHarvestTab({
             <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-3">
               <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
                 <div className="font-semibold text-[#0F172A]">
-                  {UI_CONFIG.harvest.turbo.lane1Label}
+                  {turboStatus.activeSources && turboStatus.activeSources.length > 0
+                    ? `${UI_CONFIG.harvest.turbo.lane1DynamicPrefix} ${turboStatus.activeSources
+                        .map((s) => UI_CONFIG.companies.sourceDirectoryLabels[s] || s)
+                        .join(' + ')})`
+                    : UI_CONFIG.harvest.turbo.lane1Label}
                 </div>
                 <div className="mt-1 text-slate-600">
                   Trang: {turboStatus.lane1.pagesScanned} | DN mới: {turboStatus.lane1.companiesSaved} | Web đẩy:{' '}
-                  {turboStatus.lane1.websitesQueued}
+                  {turboStatus.lane1.websitesQueued} | {UI_CONFIG.harvest.turbo.lane1DirectEmailsLabel}:{' '}
+                  {turboStatus.lane1.directEmailsSaved}
                 </div>
                 {turboStatus.tv247CooldownActive && turboStatus.tv247CooldownMessage && (
                   <div className="mt-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-900">
@@ -1356,8 +1361,8 @@ export function DirectoryHarvestTab({
                 </div>
                 <div className="mt-1 text-slate-600">
                   Đang chạy: {turboStatus.lane2.active} | Chờ: {turboStatus.lane2.pending} | Xong:{' '}
-                  {turboStatus.lane2.completed} | Email mới:{' '}
-                  {turboStatus.lane2.newEmailsSaved + turboStatus.lane1.directEmailsSaved}
+                  {turboStatus.lane2.completed} | {UI_CONFIG.harvest.turbo.lane2WebEmailsLabel}:{' '}
+                  {turboStatus.lane2.newEmailsSaved}
                 </div>
               </div>
 
@@ -1367,7 +1372,8 @@ export function DirectoryHarvestTab({
                 </div>
                 {turboStatus.lane3.enabled ? (
                   <div className="mt-1 text-slate-600">
-                    Cty ({turboStatus.lane3.corpActive}/{turboStatus.lane3.corpPending}) | Gmail (
+                    {UI_CONFIG.harvest.turbo.lane3CheckedLabel}: {turboStatus.lane3.checkedCount} | Cty (
+                    {turboStatus.lane3.corpActive}/{turboStatus.lane3.corpPending}) | Gmail (
                     {turboStatus.lane3.gmailActive}/{turboStatus.lane3.gmailPending}) | 250 OK:{' '}
                     {turboStatus.lane3.liveCount}
                   </div>

@@ -24,6 +24,36 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export async function withHardTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeoutCleanup?: () => void,
+  fallbackValue?: T
+): Promise<T> {
+  promise.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      try {
+        onTimeoutCleanup?.();
+      } catch {
+        // ignore cleanup error
+      }
+      if (fallbackValue !== undefined) {
+        resolve(fallbackValue);
+      } else {
+        reject(new Error(`HARD_TIMEOUT_${ms}ms`));
+      }
+    }, Math.max(1, ms));
+  });
+
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function formatTimeLog(message: string): string {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, '0');
@@ -584,10 +614,12 @@ const keepAliveInsecureHttpsAgent = new https.Agent({
 });
 
 const dnsAliveCache = new Map<string, boolean>();
-const dnsPendingCache = new Map<string, Promise<boolean>>();
+const dnsErrorCache = new Map<string, string>();
+const dnsPendingCache = new Map<string, Promise<{ ok: boolean; errorCode?: string }>>();
 
 export function clearDnsAliveCache(): void {
   dnsAliveCache.clear();
+  dnsErrorCache.clear();
   dnsPendingCache.clear();
 }
 
@@ -605,20 +637,25 @@ export function isProtectedDirectoryHost(hostname: string): boolean {
   );
 }
 
-async function checkHostDnsAlive(hostname: string, dnsTimeoutMs: number): Promise<boolean> {
+export async function checkHostnameDnsWithTimeout(
+  hostname: string,
+  timeoutMs = 2000
+): Promise<{ ok: boolean; errorCode?: string }> {
   const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!cleanHost) return false;
-  if (
-    cleanHost === 'localhost' ||
-    net.isIP(cleanHost) !== 0 ||
-    isProtectedDirectoryHost(cleanHost)
-  ) {
-    return true;
+  if (!cleanHost) return { ok: false, errorCode: 'INVALID_HOST' };
+  if (cleanHost === 'localhost' || net.isIP(cleanHost) !== 0) {
+    return { ok: true };
   }
 
-  const cached = dnsAliveCache.get(cleanHost);
-  if (cached !== undefined) {
-    return cached;
+  const protectedDir = isProtectedDirectoryHost(cleanHost);
+  if (!protectedDir) {
+    const cached = dnsAliveCache.get(cleanHost);
+    if (cached !== undefined) {
+      return {
+        ok: cached,
+        errorCode: cached ? undefined : dnsErrorCache.get(cleanHost) || 'DNS_NOT_RESOLVED',
+      };
+    }
   }
 
   const inflight = dnsPendingCache.get(cleanHost);
@@ -626,29 +663,41 @@ async function checkHostDnsAlive(hostname: string, dnsTimeoutMs: number): Promis
     return inflight;
   }
 
-  const probe = new Promise<boolean>((resolve) => {
+  const probe = new Promise<{ ok: boolean; errorCode?: string }>((resolve) => {
     let settled = false;
-    const finish = (ok: boolean) => {
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (res: { ok: boolean; errorCode?: string }) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      dnsAliveCache.set(cleanHost, ok);
+      if (timer) clearTimeout(timer);
+      if (!protectedDir) {
+        dnsAliveCache.set(cleanHost, res.ok);
+        if (!res.ok && res.errorCode) dnsErrorCache.set(cleanHost, res.errorCode);
+      }
       dnsPendingCache.delete(cleanHost);
-      resolve(ok);
+      resolve(res);
     };
 
-    const timer = setTimeout(() => {
-      finish(false);
-    }, dnsTimeoutMs);
+    timer = setTimeout(() => {
+      finish({ ok: false, errorCode: 'DNS_TIMEOUT' });
+    }, Math.max(50, timeoutMs));
 
     dns.promises
       .lookup(cleanHost)
-      .then(() => finish(true))
-      .catch(() => finish(false));
+      .then(() => finish({ ok: true }))
+      .catch((err: NodeJS.ErrnoException) =>
+        finish({ ok: false, errorCode: err?.code || 'DNS_NOT_RESOLVED' })
+      );
   });
 
   dnsPendingCache.set(cleanHost, probe);
   return probe;
+}
+
+async function checkHostDnsAlive(hostname: string, dnsTimeoutMs: number): Promise<boolean> {
+  if (isProtectedDirectoryHost(hostname)) return true;
+  const res = await checkHostnameDnsWithTimeout(hostname, dnsTimeoutMs);
+  return res.ok;
 }
 
 function isAllowedHtmlContentType(contentType: string): boolean {
@@ -668,6 +717,7 @@ export interface FastFetchHtmlOptions {
   dnsTimeoutMs?: number;
   headerTimeoutMs?: number;
   bodyTimeoutMs?: number;
+  totalTimeoutMs?: number;
   maxBytes?: number;
   allowInsecureTls?: boolean;
   maxRedirects?: number;
@@ -689,6 +739,7 @@ function singleFastHttpRequest(
   opts: {
     headerTimeoutMs: number;
     bodyTimeoutMs: number;
+    totalTimeoutMs: number;
     maxBytes: number;
     allowInsecureTls: boolean;
     skipNonHtmlContentType: boolean;
@@ -744,13 +795,35 @@ function singleFastHttpRequest(
     let settled = false;
     let headerTimer: NodeJS.Timeout | undefined;
     let bodyTimer: NodeJS.Timeout | undefined;
+    let totalTimer: NodeJS.Timeout | undefined;
     let reqRef: http.ClientRequest | undefined;
+    let resRef: http.IncomingMessage | undefined;
+    let decoderRef: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
 
     const cleanup = () => {
       if (headerTimer) clearTimeout(headerTimer);
       if (bodyTimer) clearTimeout(bodyTimer);
+      if (totalTimer) clearTimeout(totalTimer);
       if (opts.signal) {
         opts.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const destroyAllHandles = (reason?: Error) => {
+      try {
+        reqRef?.destroy(reason);
+      } catch {
+        // ignore
+      }
+      try {
+        resRef?.destroy(reason);
+      } catch {
+        // ignore
+      }
+      try {
+        decoderRef?.destroy();
+      } catch {
+        // ignore
       }
     };
 
@@ -762,7 +835,7 @@ function singleFastHttpRequest(
     };
 
     const onAbort = () => {
-      reqRef?.destroy(new Error('ABORTED'));
+      destroyAllHandles(new Error('ABORTED'));
       finish({
         ok: false,
         status: 0,
@@ -780,6 +853,20 @@ function singleFastHttpRequest(
       opts.signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    totalTimer = setTimeout(() => {
+      destroyAllHandles(new Error(`HARD_WALL_TIMEOUT_${opts.totalTimeoutMs}ms`));
+      finish({
+        ok: false,
+        status: 0,
+        finalUrl: rawUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: `HARD_WALL_TIMEOUT sau ${opts.totalTimeoutMs}ms`,
+      });
+    }, Math.max(500, opts.totalTimeoutMs));
+
     const req = transport.request(
       parsed,
       {
@@ -793,6 +880,7 @@ function singleFastHttpRequest(
         ...(isHttps ? { rejectUnauthorized: !opts.allowInsecureTls } : {}),
       },
       (res) => {
+        resRef = res;
         if (headerTimer) {
           clearTimeout(headerTimer);
           headerTimer = undefined;
@@ -852,10 +940,17 @@ function singleFastHttpRequest(
         } else if (enc === 'br') {
           decoder = zlib.createBrotliDecompress();
         }
+        decoderRef = decoder;
 
         if (decoder) {
           decoder.on('data', (chunk: Buffer) => {
             decodedChunks.push(chunk);
+          });
+          decoder.on('close', () => {
+            if (!settled && assembling) return;
+            if (!settled && (rawChunks.length > 0 || decodedChunks.length > 0)) {
+              assemble();
+            }
           });
           decoder.on('error', () => {
             // Ignore partial stream decompression error when hitting maxBytes cutoff
@@ -948,6 +1043,22 @@ function singleFastHttpRequest(
 
         res.on('end', assemble);
         res.on('close', assemble);
+        res.on('aborted', () => {
+          if (rawChunks.length > 0 || decodedChunks.length > 0) {
+            assemble();
+            return;
+          }
+          finish({
+            ok: false,
+            status,
+            finalUrl: rawUrl,
+            contentType,
+            body: '',
+            bytesRead,
+            elapsedMs: Date.now() - startedAt,
+            error: 'RES_ABORTED',
+          });
+        });
         res.on('error', (err) => {
           if (rawChunks.length > 0 || decodedChunks.length > 0) {
             assemble();
@@ -1003,6 +1114,8 @@ export async function fastFetchHtml(
   const dnsTimeoutMs = options.dnsTimeoutMs ?? 1500;
   const headerTimeoutMs = options.headerTimeoutMs ?? 3000;
   const bodyTimeoutMs = options.bodyTimeoutMs ?? 3500;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 7500;
+  const wallDeadline = startedAt + totalTimeoutMs;
   const maxBytes = options.maxBytes ?? 220 * 1024;
   const allowInsecureTls = options.allowInsecureTls !== false;
   const maxRedirects = options.maxRedirects ?? 4;
@@ -1012,6 +1125,19 @@ export async function fastFetchHtml(
   let redirects = 0;
 
   while (redirects <= maxRedirects) {
+    const remainingBudgetMs = wallDeadline - Date.now();
+    if (remainingBudgetMs <= 50) {
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        contentType: '',
+        body: '',
+        bytesRead: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: `HARD_WALL_TIMEOUT sau ${totalTimeoutMs}ms`,
+      };
+    }
     if (options.signal?.aborted) {
       return {
         ok: false,
@@ -1042,7 +1168,7 @@ export async function fastFetchHtml(
       };
     }
 
-    const dnsOk = await checkHostDnsAlive(parsed.hostname, dnsTimeoutMs);
+    const dnsOk = await checkHostDnsAlive(parsed.hostname, Math.min(dnsTimeoutMs, remainingBudgetMs));
     if (!dnsOk) {
       return {
         ok: false,
@@ -1058,9 +1184,11 @@ export async function fastFetchHtml(
       };
     }
 
+    const hopBudget = Math.max(200, wallDeadline - Date.now());
     const res = await singleFastHttpRequest(currentUrl, {
-      headerTimeoutMs,
-      bodyTimeoutMs,
+      headerTimeoutMs: Math.min(headerTimeoutMs, hopBudget),
+      bodyTimeoutMs: Math.min(bodyTimeoutMs, hopBudget),
+      totalTimeoutMs: hopBudget,
       maxBytes,
       allowInsecureTls,
       skipNonHtmlContentType,
@@ -1209,7 +1337,13 @@ export class Tv247OriginGate {
 
   async schedule<T>(
     task: () => Promise<T>,
-    options: { signal?: AbortSignal; minDelayOverrideMs?: number; maxDelayOverrideMs?: number } = {}
+    options: {
+      signal?: AbortSignal;
+      minDelayOverrideMs?: number;
+      maxDelayOverrideMs?: number;
+      hardTimeoutMs?: number;
+      onWatchdogTimeout?: (msg: string) => void;
+    } = {}
   ): Promise<T> {
     while (this.active >= this.getEffectiveConcurrency()) {
       if (options.signal?.aborted) {
@@ -1226,6 +1360,7 @@ export class Tv247OriginGate {
       throw new Error('ABORTED');
     }
 
+    const hardTimeoutMs = Math.max(100, options.hardTimeoutMs ?? 25000);
     this.active += 1;
     try {
       const range = this.getEffectiveDelayRange();
@@ -1249,7 +1384,13 @@ export class Tv247OriginGate {
         throw new Error('ABORTED');
       }
 
-      return await task();
+      return await withHardTimeout(task(), hardTimeoutMs, () => {
+        options.onWatchdogTimeout?.(
+          formatTimeLog(
+            `[WATCHDOG] Bỏ qua 1 request quá hạn ${Math.max(1, Math.round(hardTimeoutMs / 1000))}s để tiếp tục luồng`
+          )
+        );
+      });
     } finally {
       this.active -= 1;
       const next = this.waiters.shift();
@@ -1271,7 +1412,7 @@ export const tv247OriginGate: Tv247OriginGate =
 export const tvvnOriginGate: Tv247OriginGate =
   globalForTv247Gate.__tvvnOriginGate ??
   (globalForTv247Gate.__tvvnOriginGate = new Tv247OriginGate({
-    SINGLE_MACHINE: { concurrency: 2, minDelayMs: 450, maxDelayMs: 850 },
+    SINGLE_MACHINE: { concurrency: 3, minDelayMs: 350, maxDelayMs: 700 },
     MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1700 },
   }));
 
@@ -1444,6 +1585,12 @@ function singleDirectoryHttpAttempt(
 
     let settled = false;
     let activeReq: http.ClientRequest | null = null;
+    let activeRes: http.IncomingMessage | null = null;
+    let activeDecompressStream: NodeJS.ReadableStream | null = null;
+    let activeStatus = 0;
+    let activeContentType = '';
+    let activeDecodedChunks: Buffer[] = [];
+    let activeDecodedBytes = 0;
     let headerTimer: NodeJS.Timeout | undefined;
     let totalTimer: NodeJS.Timeout | undefined;
     let activeCookie = opts.cookieHeader;
@@ -1464,6 +1611,25 @@ function singleDirectoryHttpAttempt(
       }
     };
 
+    const destroySocketHandles = () => {
+      try {
+        activeReq?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        activeRes?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        const s = activeDecompressStream as { destroy?: () => void } | null;
+        s?.destroy?.();
+      } catch {
+        // ignore
+      }
+    };
+
     const finish = (result: Tv247ResilientResult) => {
       if (settled) return;
       settled = true;
@@ -1472,16 +1638,12 @@ function singleDirectoryHttpAttempt(
     };
 
     const onAbort = () => {
-      try {
-        activeReq?.destroy();
-      } catch {
-        // ignore
-      }
+      destroySocketHandles();
       finish({
         ok: false,
         status: 0,
         finalUrl: currentUrl,
-        contentType: '',
+        contentType: activeContentType,
         body: '',
         bytesRead: 0,
         elapsedMs: Date.now() - startedAt,
@@ -1500,27 +1662,57 @@ function singleDirectoryHttpAttempt(
     }
 
     totalTimer = setTimeout(() => {
-      try {
-        activeReq?.destroy();
-      } catch {
-        // ignore
+      const hasPartialHtml = activeDecodedBytes > 2048;
+      let partialHtml = '';
+      if (hasPartialHtml && activeDecodedChunks.length > 0) {
+        try {
+          const buf = Buffer.concat(activeDecodedChunks);
+          const charsetIso = /charset=iso-8859-1|latin1/i.test(activeContentType);
+          partialHtml = buf.toString(charsetIso ? 'latin1' : 'utf8');
+        } catch {
+          partialHtml = '';
+        }
       }
+
+      destroySocketHandles();
+
+      if (
+        partialHtml.length > 2048 &&
+        /<\/(?:html|body|div|a|p|section|main|li)>/i.test(partialHtml)
+      ) {
+        finish({
+          ok: true,
+          status: activeStatus >= 200 && activeStatus < 400 ? activeStatus : 200,
+          finalUrl: currentUrl,
+          contentType: activeContentType,
+          body: partialHtml,
+          bytesRead: activeDecodedBytes,
+          elapsedMs: Date.now() - startedAt,
+          abortedEarly: true,
+          attempts: 1,
+          upstreamOverloaded: false,
+          usedConnectionClose: true,
+          setCookies: collectedSetCookies,
+        });
+        return;
+      }
+
       finish({
         ok: false,
         status: 0,
         finalUrl: currentUrl,
-        contentType: '',
+        contentType: activeContentType,
         body: '',
         bytesRead: 0,
         elapsedMs: Date.now() - startedAt,
         attempts: 1,
         upstreamOverloaded: false,
-        usedConnectionClose: opts.forceCloseConnection,
-        errorCode: 'TOTAL_TIMEOUT',
-        errorMessage: `Quá thời gian đọc trang ${opts.totalTimeoutMs}ms`,
-        error: `HTTP 0 [TOTAL_TIMEOUT:Quá thời gian đọc trang ${opts.totalTimeoutMs}ms]`,
+        usedConnectionClose: true,
+        errorCode: 'HARD_WALL_TIMEOUT',
+        errorMessage: `Quá thời gian thực ${opts.totalTimeoutMs}ms`,
+        error: `HTTP 0 [HARD_WALL_TIMEOUT:Quá thời gian thực ${opts.totalTimeoutMs}ms]`,
       });
-    }, opts.totalTimeoutMs);
+    }, Math.max(250, opts.totalTimeoutMs));
 
     const runHop = (targetUrl: string) => {
       if (settled) return;
@@ -1612,6 +1804,7 @@ function singleDirectoryHttpAttempt(
       }, opts.headerTimeoutMs);
 
       const req = transport.request(reqOptions, (res) => {
+        activeRes = res;
         if (headerTimer) {
           clearTimeout(headerTimer);
           headerTimer = undefined;
@@ -1619,6 +1812,8 @@ function singleDirectoryHttpAttempt(
 
         const status = res.statusCode ?? 0;
         const contentType = String(res.headers['content-type'] ?? '');
+        activeStatus = status;
+        activeContentType = contentType;
         const rawSetCookie = res.headers['set-cookie'];
         if (Array.isArray(rawSetCookie) && rawSetCookie.length > 0) {
           collectedSetCookies.push(...rawSetCookie);
@@ -1680,9 +1875,12 @@ function singleDirectoryHttpAttempt(
             zlib.createInflate({ finishFlush: zlib.constants.Z_SYNC_FLUSH })
           );
         }
+        activeDecompressStream = outputStream;
 
         const decodedChunks: Buffer[] = [];
+        activeDecodedChunks = decodedChunks;
         let decodedBytes = 0;
+        activeDecodedBytes = 0;
         let hitCap = false;
         let streamEnded = false;
 
@@ -1750,6 +1948,7 @@ function singleDirectoryHttpAttempt(
           const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
           decodedChunks.push(slice);
           decodedBytes += slice.length;
+          activeDecodedBytes = decodedBytes;
           if (decodedBytes >= opts.maxBytes) {
             hitCap = true;
             try {
@@ -1764,6 +1963,10 @@ function singleDirectoryHttpAttempt(
         outputStream.on('end', () => finalizeBody(undefined));
         outputStream.on('close', () => finalizeBody(undefined));
         outputStream.on('error', (err) => finalizeBody(err));
+        res.on('aborted', () => finalizeBody(new Error('RES_ABORTED')));
+        res.on('close', () => {
+          if (!res.complete) finalizeBody(undefined);
+        });
         res.on('error', (err) => finalizeBody(err));
       });
 
@@ -1804,9 +2007,14 @@ export async function fetchDirectoryHtmlResilient(
   url: string,
   options: FetchDirectoryHtmlOptions = {}
 ): Promise<Tv247ResilientResult> {
-  const maxRetries = Math.max(0, options.maxRetries ?? 3);
-  const headerTimeoutMs = options.headerTimeoutMs ?? 15000;
-  const totalTimeoutMs = options.totalTimeoutMs ?? 22000;
+  const fnStartedAt = Date.now();
+  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  const headerTimeoutMs = options.headerTimeoutMs ?? 12000;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 16000;
+  const gateHardTimeoutMs =
+    options.totalTimeoutMs !== undefined
+      ? Math.min(25000, Math.max(totalTimeoutMs + 2000, 1500))
+      : 25000;
   const maxBytes = options.maxBytes ?? Math.floor(3.5 * 1024 * 1024);
   const maxHops = options.maxHops ?? 6;
   const followRedirects = options.followRedirects !== false;
@@ -1860,10 +2068,13 @@ export async function fetchDirectoryHtmlResilient(
             signal: options.signal,
             minDelayOverrideMs: options.minGateDelayOverrideMs,
             maxDelayOverrideMs: options.maxGateDelayOverrideMs,
+            hardTimeoutMs: gateHardTimeoutMs,
+            onWatchdogTimeout: options.onRetryLog,
           })
         : await executeAttempt();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ABORTED';
+      const isWatchdog = msg.startsWith('HARD_TIMEOUT_');
       lastResult = {
         ok: false,
         status: 0,
@@ -1871,15 +2082,15 @@ export async function fetchDirectoryHtmlResilient(
         contentType: '',
         body: '',
         bytesRead: 0,
-        elapsedMs: 0,
+        elapsedMs: Date.now() - fnStartedAt,
         attempts,
         upstreamOverloaded,
         usedConnectionClose: true,
-        errorCode: 'GATE_ABORTED',
+        errorCode: isWatchdog ? 'GATE_WATCHDOG_TIMEOUT' : 'GATE_ABORTED',
         errorMessage: msg,
-        error: `HTTP 0 [GATE_ABORTED:${msg}]`,
+        error: `HTTP 0 [${isWatchdog ? 'GATE_WATCHDOG_TIMEOUT' : 'GATE_ABORTED'}:${msg}]`,
       };
-      break;
+      if (!isWatchdog) break;
     }
 
     const isRedirectSuccess =
@@ -1913,10 +2124,14 @@ export async function fetchDirectoryHtmlResilient(
     upstreamOverloaded = true;
     gate?.notifyUpstreamOverload();
 
-    if (attempt < maxRetries) {
+    // Keep total elapsed per URL bounded within ~35s unless test supplies explicit retryDelaysMs
+    if (
+      attempt < maxRetries &&
+      (options.retryDelaysMs !== undefined || Date.now() - fnStartedAt < 28000)
+    ) {
       const waitMs = options.retryDelaysMs
         ? options.retryDelaysMs[Math.min(attempt, options.retryDelaysMs.length - 1)] ?? 1200
-        : (DEFAULT_DIR_RETRY_DELAYS_MS[attempt] ?? 5000);
+        : (DEFAULT_DIR_RETRY_DELAYS_MS[attempt] ?? 2800);
 
       options.onRetryLog?.(
         formatTimeLog(
@@ -1925,6 +2140,8 @@ export async function fetchDirectoryHtmlResilient(
       );
 
       await sleepInterruptible(waitMs, options.signal);
+    } else if (attempt < maxRetries) {
+      break;
     }
   }
 
