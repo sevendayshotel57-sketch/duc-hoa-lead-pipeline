@@ -99,15 +99,35 @@ export async function getTempChromeStatus(): Promise<TempChromeStatus> {
   return { ...st.status, isOpen: open || Boolean(st.browser?.connected) };
 }
 
-export async function launchOrConnectTempChrome(): Promise<{
+export async function launchOrConnectTempChrome(preferredHostSuffix?: string): Promise<{
   browser: Browser;
   page: Page;
 }> {
   const st = getChromeState();
   if (st.launchLock) return st.launchLock;
 
+  const pickPreferredPage = (pages: Page[]): Page | undefined => {
+    if (pages.length === 0) return undefined;
+    if (preferredHostSuffix) {
+      const cleanSuffix = preferredHostSuffix.toLowerCase().replace(/^www\./, '');
+      const matched = pages.find((p) => {
+        try {
+          const host = new URL(p.url()).hostname.toLowerCase().replace(/^www\./, '');
+          return host === cleanSuffix || host.endsWith(`.${cleanSuffix}`);
+        } catch {
+          return false;
+        }
+      });
+      if (matched) return matched;
+    }
+    return pages[0];
+  };
+
   const start = async () => {
     if (st.browser && st.browser.connected && st.page && !st.page.isClosed()) {
+      const openPages = (await st.browser.pages().catch(() => [])).filter((p) => !p.isClosed());
+      const preferred = pickPreferredPage(openPages);
+      if (preferred) st.page = preferred;
       st.status.isOpen = true;
       return { browser: st.browser, page: st.page };
     }
@@ -169,7 +189,7 @@ export async function launchOrConnectTempChrome(): Promise<{
     });
 
     const pages = (await browser.pages()).filter((p) => !p.isClosed());
-    const page = pages[0] || (await browser.newPage());
+    const page = pickPreferredPage(pages) || (await browser.newPage());
 
     st.browser = browser;
     st.page = page;
@@ -183,6 +203,39 @@ export async function launchOrConnectTempChrome(): Promise<{
   });
 
   return st.launchLock;
+}
+
+export async function updateTempChromeHud(text: string): Promise<void> {
+  const st = getChromeState();
+  if (!st.page || st.page.isClosed()) return;
+  try {
+    await st.page.evaluate((label: string) => {
+      if (!document.body) return;
+      let box = document.getElementById('tv247-observer-hud');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'tv247-observer-hud';
+        box.style.position = 'fixed';
+        box.style.top = '12px';
+        box.style.right = '12px';
+        box.style.zIndex = '2147483647';
+        box.style.maxWidth = '360px';
+        box.style.padding = '8px 12px';
+        box.style.borderRadius = '8px';
+        box.style.background = '#FFFFFF';
+        box.style.color = '#0F172A';
+        box.style.border = '1px solid #1D4ED8';
+        box.style.boxShadow = '0 4px 12px rgba(15, 23, 42, 0.14)';
+        box.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+        box.style.fontSize = '12px';
+        box.style.fontWeight = '600';
+        document.body.appendChild(box);
+      }
+      box.textContent = label;
+    }, text);
+  } catch {
+    // Ignore transient frame detach errors
+  }
 }
 
 export async function closeAndCleanTempChrome(): Promise<TempChromeStatus> {
@@ -233,7 +286,7 @@ export async function closeTempChrome9222IfRunning(): Promise<boolean> {
 
 export async function fetchHtmlViaTempChrome(
   url: string,
-  options: { timeoutMs?: number; actionLabel?: string } = {}
+  options: { timeoutMs?: number; actionLabel?: string; preferredHostSuffix?: string } = {}
 ): Promise<{ ok: boolean; status: number; finalUrl: string; body: string; error?: string }> {
   const st = getChromeState();
   const prevLock = st.navLock || Promise.resolve();
@@ -245,7 +298,7 @@ export async function fetchHtmlViaTempChrome(
   await prevLock.catch(() => {});
 
   try {
-    const { page } = await launchOrConnectTempChrome();
+    const { page } = await launchOrConnectTempChrome(options.preferredHostSuffix);
     const navTimeout = Math.min(options.timeoutMs ?? 8000, 8000);
 
     st.status.currentUrl = url;
@@ -281,6 +334,7 @@ export async function fetchHtmlViaTempChrome(
               error: 'CHROME_ERROR_PAGE',
             };
           }
+          await updateTempChromeHud(options.actionLabel || finalUrl.slice(0, 70));
           const html = await page.content().catch(() => '');
           st.status.currentUrl = finalUrl;
           return {

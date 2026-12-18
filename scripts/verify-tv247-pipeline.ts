@@ -74,6 +74,7 @@ import {
   resolveValidGeminiApiKey,
 } from '../src/services/google-ai-audit.service';
 import {
+  buildTvvnEntryUrl,
   checkTvvnHealth,
   isTvvnCloudflareBlocked,
   parseTrangVangVietNamUrl,
@@ -81,6 +82,7 @@ import {
   parseTvvnListingCardsHtml,
 } from '../src/services/trangvangvietnam.service';
 import {
+  buildCddnOptimizedCombos,
   checkCddnHealth,
   normalizeCookieHeaderInput,
   parseCddnListHtml,
@@ -1383,6 +1385,48 @@ async function main() {
   assert.equal(mxSpfRes.verifyStatus, 'SYNTAX_MX_OK');
   assert.ok(mxSpfRes.verifyNote.includes('Google Workspace'));
   assert.ok(mxSpfRes.verifyNote.includes('MX + SPF'));
+
+  // 10c. Anti-Cartesian VBC compression, Round-Robin 3:1 priority, truncated ellipsis rejection & accented TVVN /srch/ URLs
+  const manyCddnRegions = Array.from({ length: 10 }, (_, i) => `CDDN_REGION_tinh-${i + 1}`);
+  const manyCddnCats = Array.from({ length: 15 }, (_, i) => `CDDN_CAT_nganh-${i + 1}`);
+  const compressedVbcCombos = buildCddnOptimizedCombos({
+    regionCodes: manyCddnRegions,
+    categoryCodes: manyCddnCats,
+  });
+  assert.equal(
+    compressedVbcCombos.length,
+    1,
+    `VBC 10x15 phai duoc nen thanh 1 luot toan quoc (thuc te ${compressedVbcCombos.length})`
+  );
+  assert.equal(compressedVbcCombos[0].categorySlug, 'CDDN_CAT_CDDN_FULL_SITEMAP');
+
+  const rrPlan = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['CONGDONGDOANHNGHIEP', 'TRANGVANGVIETNAM'],
+    regionCodes: ['CDDN_REGION_ho-chi-minh', 'TVVN_REGION_tp-ho-chi-minh'],
+    categoryCodes: ['CDDN_CAT_co-khi-che-tao', 'TVVN_CAT_psearch-email', 'TVVN_CAT_bao-bi'],
+  });
+  assert.equal(
+    rrPlan.combos[0].source,
+    'TRANGVANGVIETNAM',
+    'Round-Robin phai uu tien nguon san luong cao len dau'
+  );
+  assert.equal(rrPlan.combos[0].categorySlug, 'TVVN_CAT_psearch-email');
+  assert.equal(rrPlan.combos.length, 3);
+
+  const truncNorm = normalizeBusinessWebsiteUrl('http://www........vinhtien.com');
+  assert.equal(truncNorm.status, 'INVALID');
+  assert.equal(truncNorm.websiteUrl, null);
+  const truncSan = sanitizeOfficialCompanyWebsite('www........abc.vn');
+  assert.deepEqual(truncSan, { websiteUrl: null, cleanDomain: null });
+
+  const accentedSrch = buildTvvnEntryUrl({
+    provinceSlug: 'TVVN_REGION_tp-ho-chi-minh',
+    categorySlug: 'TVVN_CAT_bao-bi',
+    page: 1,
+  });
+  assert.ok(accentedSrch.url.includes('tp._h%E1%BB%93_ch%C3%AD_minh_(tphcm)'));
+  assert.ok(accentedSrch.url.includes('bao_b%C3%AC'));
 
   const [group10SitesCount, group10EmailsCount] = await Promise.all([
     prisma.businessSite.count(),

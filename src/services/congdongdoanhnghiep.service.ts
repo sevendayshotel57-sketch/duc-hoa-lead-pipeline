@@ -841,6 +841,79 @@ export async function getCddnTaxonomyGrouped(): Promise<{
   };
 }
 
+/**
+ * Eliminates empty M x N Cartesian combinations on congdongdoanhnghiep.vn:
+ * nationwide / multi-province selections collapse into a single sitemap pass.
+ */
+export function buildCddnOptimizedCombos(params: {
+  regionCodes: string[];
+  categoryCodes: string[];
+  keyword?: string;
+  scanSitemap?: boolean;
+}): Array<{ provinceSlug?: string; categorySlug?: string; label: string }> {
+  const srcRegions = Array.from(
+    new Set((params.regionCodes || []).filter((r) => r.startsWith(CDDN_REGION_PREFIX)))
+  );
+  const srcCats = Array.from(
+    new Set((params.categoryCodes || []).filter((c) => c.startsWith(CDDN_CAT_PREFIX)))
+  );
+  const hasSitemap =
+    Boolean(params.scanSitemap) || srcCats.includes(`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`);
+  const localCats = srcCats.filter((c) => c !== `${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`);
+  const trimmedKeyword = params.keyword?.trim() || '';
+
+  const result: Array<{ provinceSlug?: string; categorySlug?: string; label: string }> = [];
+
+  if (hasSitemap || srcRegions.length >= 3) {
+    result.push({
+      provinceSlug: undefined,
+      categorySlug: `${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`,
+      label: '[CONGDONGDOANHNGHIEP] Toàn quốc x CDDN_FULL_SITEMAP',
+    });
+    if (trimmedKeyword) {
+      const kwRegions =
+        srcRegions.length > 0 ? srcRegions.slice(0, 3) : [`${CDDN_REGION_PREFIX}ho-chi-minh`];
+      for (const r of kwRegions) {
+        result.push({
+          provinceSlug: r,
+          categorySlug: undefined,
+          label: `[CONGDONGDOANHNGHIEP] ${r} (${trimmedKeyword})`,
+        });
+      }
+    }
+    return result;
+  }
+
+  if (srcRegions.length > 0) {
+    for (const r of srcRegions) {
+      result.push({
+        provinceSlug: r,
+        categorySlug: undefined,
+        label: `[CONGDONGDOANHNGHIEP] ${r}`,
+      });
+    }
+    return result;
+  }
+
+  if (localCats.length > 0) {
+    for (const c of localCats) {
+      result.push({
+        provinceSlug: undefined,
+        categorySlug: c,
+        label: `[CONGDONGDOANHNGHIEP] Toàn quốc x ${c}`,
+      });
+    }
+    return result;
+  }
+
+  result.push({
+    provinceSlug: `${CDDN_REGION_PREFIX}ho-chi-minh`,
+    categorySlug: undefined,
+    label: `[CONGDONGDOANHNGHIEP] ${CDDN_REGION_PREFIX}ho-chi-minh`,
+  });
+  return result;
+}
+
 function buildCddnListEntryUrl(params: {
   provinceSlug?: string;
   categorySlug?: string;
@@ -1136,7 +1209,7 @@ export async function streamHarvestCddnForTurbo(params: {
   if (!hasCookie) {
     params.onLog?.(
       formatTimeLog(
-        '[VBC] Chưa có Cookie đăng nhập: sẽ trích xuất Website đẩy sang Làn 2 (Email bị che ****@).'
+        '[VBC CHƯA ĐĂNG NHẬP] Email trực tiếp trên VBC đang bị che -> Hệ thống chỉ lấy nhanh Website doanh nghiệp trên VBC đẩy sang Làn 2 cào Email và chuyển ngay sang nguồn tiếp theo.'
       )
     );
   }

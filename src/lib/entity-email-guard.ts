@@ -233,6 +233,7 @@ export function sanitizeOfficialCompanyWebsite(rawUrl?: string | null): {
   if (
     !candidate ||
     candidate === '-' ||
+    candidate.includes('..') ||
     candidate.startsWith('/go/') ||
     candidate.startsWith('/cdn-cgi/') ||
     /^(?:javascript:|mailto:|tel:)/i.test(candidate)
@@ -247,7 +248,15 @@ export function sanitizeOfficialCompanyWebsite(rawUrl?: string | null): {
   try {
     const u = new URL(candidate);
     const host = u.hostname.toLowerCase().replace(/^www\./, '');
-    if (!host || !host.includes('.') || host.length < 4) {
+    if (
+      !host ||
+      !host.includes('.') ||
+      host.includes('..') ||
+      host.startsWith('.') ||
+      host.endsWith('.') ||
+      host.length < 4 ||
+      !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host)
+    ) {
       return { websiteUrl: null, cleanDomain: null };
     }
     if (/\.(?:png|jpe?g|gif|webp|svg|pdf|docx?|xlsx?|zip|rar)$/i.test(u.pathname)) {

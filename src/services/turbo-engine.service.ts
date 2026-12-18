@@ -24,6 +24,7 @@ import {
 import {
   CDDN_CAT_PREFIX,
   CDDN_REGION_PREFIX,
+  buildCddnOptimizedCombos,
   streamHarvestCddnForTurbo,
 } from '@/services/congdongdoanhnghiep.service';
 import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
@@ -72,12 +73,11 @@ export function detectDirectUrlSource(rawUrl: string): DirectorySourceId {
 }
 
 const TVVN_GLOBAL_CATEGORIES = new Set<string>([`${TVVN_CAT_PREFIX}psearch-email`]);
-const CDDN_GLOBAL_CATEGORIES = new Set<string>([`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`]);
 
 /**
  * Strictly builds Lane-1 tasks ONLY for explicitly selected sources.
  * Never falls back to TRANGVANG247 when TRANGVANG247 is unchecked,
- * and deduplicates nationwide global categories so they run once instead of N provinces.
+ * eliminates empty VBC Cartesian products, and schedules high-yield sources 3:1 ahead of VBC.
  */
 export function buildIsolatedTurboCombos(input: TurboStartInput): {
   selectedSources: DirectorySourceId[];
@@ -122,16 +122,16 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     throw new Error('Vui lòng tích chọn ít nhất 1 nguồn danh bạ để bắt đầu.');
   }
 
-  const combos: TurboComboTask[] = [];
-  for (const src of explicitSources) {
-    let srcRegions: string[] = [];
-    let srcCats: string[] = [];
+  const tvvnCombos: TurboComboTask[] = [];
+  const tv247Combos: TurboComboTask[] = [];
+  const cddnCombos: TurboComboTask[] = [];
 
+  for (const src of explicitSources) {
     if (src === 'TRANGVANG247') {
-      srcRegions = regions.filter(
+      const srcRegions = regions.filter(
         (r) => !r.startsWith(TVVN_REGION_PREFIX) && !r.startsWith(CDDN_REGION_PREFIX)
       );
-      srcCats = categories.filter(
+      const srcCats = categories.filter(
         (c) => !c.startsWith(TVVN_CAT_PREFIX) && !c.startsWith(CDDN_CAT_PREFIX)
       );
       const regList = srcRegions.length > 0 ? srcRegions : [undefined];
@@ -139,7 +139,7 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       for (const r of regList) {
         for (const c of catList) {
           if (!r && !c && !input.keyword?.trim()) continue;
-          combos.push({
+          tv247Combos.push({
             source: src,
             provinceSlug: r,
             categorySlug: c,
@@ -151,8 +151,8 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
 
     if (src === 'TRANGVANGVIETNAM') {
-      srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
-      srcCats = categories.filter((c) => c.startsWith(TVVN_CAT_PREFIX));
+      const srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
+      let srcCats = categories.filter((c) => c.startsWith(TVVN_CAT_PREFIX));
       if (srcCats.length === 0 && !input.keyword?.trim()) {
         srcCats = [`${TVVN_CAT_PREFIX}psearch-email`];
       }
@@ -161,7 +161,7 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       const localCats = srcCats.filter((c) => !TVVN_GLOBAL_CATEGORIES.has(c));
 
       for (const gc of globalCats) {
-        combos.push({
+        tvvnCombos.push({
           source: src,
           provinceSlug: undefined,
           categorySlug: gc,
@@ -175,7 +175,7 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
         const effCats = localCats.length > 0 ? localCats : [undefined];
         for (const r of effRegions) {
           for (const c of effCats) {
-            combos.push({
+            tvvnCombos.push({
               source: src,
               provinceSlug: r,
               categorySlug: c,
@@ -188,48 +188,36 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
 
     if (src === 'CONGDONGDOANHNGHIEP') {
-      srcRegions = regions.filter((r) => r.startsWith(CDDN_REGION_PREFIX));
-      srcCats = categories.filter((c) => c.startsWith(CDDN_CAT_PREFIX));
-      if (input.cddnScanSitemap && !srcCats.includes(`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`)) {
-        srcCats = [`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`, ...srcCats];
-      }
-
-      const globalCats = srcCats.filter((c) => CDDN_GLOBAL_CATEGORIES.has(c));
-      const localCats = srcCats.filter((c) => !CDDN_GLOBAL_CATEGORIES.has(c));
-
-      for (const gc of globalCats) {
-        combos.push({
-          source: src,
-          provinceSlug: undefined,
-          categorySlug: gc,
-          label: `[${src}] Toàn quốc x ${gc}`,
+      const optCddn = buildCddnOptimizedCombos({
+        regionCodes: regions,
+        categoryCodes: categories,
+        keyword: input.keyword,
+        scanSitemap: input.cddnScanSitemap,
+      });
+      for (const item of optCddn) {
+        cddnCombos.push({
+          source: 'CONGDONGDOANHNGHIEP',
+          provinceSlug: item.provinceSlug,
+          categorySlug: item.categorySlug,
+          label: item.label,
         });
       }
+    }
+  }
 
-      if (
-        srcRegions.length > 0 ||
-        localCats.length > 0 ||
-        Boolean(input.keyword?.trim()) ||
-        globalCats.length === 0
-      ) {
-        const effRegions =
-          srcRegions.length > 0
-            ? srcRegions
-            : localCats.length === 0
-              ? [`${CDDN_REGION_PREFIX}ho-chi-minh`]
-              : [undefined];
-        const effCats = localCats.length > 0 ? localCats : [undefined];
-        for (const r of effRegions) {
-          for (const c of effCats) {
-            combos.push({
-              source: src,
-              provinceSlug: r,
-              categorySlug: c,
-              label: `[${src}] ${r || 'Toàn quốc'} x ${c || 'Tất cả'}`,
-            });
-          }
-        }
-      }
+  // Interleave high-yield sources (TVVN + TV247) and VBC 3:1 Round-Robin
+  const highYieldCombos: TurboComboTask[] = [...tvvnCombos, ...tv247Combos];
+  const combos: TurboComboTask[] = [];
+  let hyIdx = 0;
+  let cddnIdx = 0;
+  while (hyIdx < highYieldCombos.length || cddnIdx < cddnCombos.length) {
+    for (let k = 0; k < 3 && hyIdx < highYieldCombos.length; k += 1) {
+      combos.push(highYieldCombos[hyIdx]);
+      hyIdx += 1;
+    }
+    if (cddnIdx < cddnCombos.length) {
+      combos.push(cddnCombos[cddnIdx]);
+      cddnIdx += 1;
     }
   }
 

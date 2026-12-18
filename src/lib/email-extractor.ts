@@ -213,7 +213,12 @@ export function normalizeBusinessWebsiteUrl(rawUrl: string | null | undefined): 
     .replace(/[<>"'()]/g, '')
     .replace(/[.,;]+$/, '');
 
-  if (!candidate || candidate.startsWith('/go/') || candidate.startsWith('/cdn-cgi/')) {
+  if (
+    !candidate ||
+    candidate.includes('..') ||
+    candidate.startsWith('/go/') ||
+    candidate.startsWith('/cdn-cgi/')
+  ) {
     return { status: 'INVALID', websiteUrl: null, cleanDomain: null };
   }
 
@@ -228,7 +233,15 @@ export function normalizeBusinessWebsiteUrl(rawUrl: string | null | undefined): 
   try {
     const u = new URL(candidate);
     const host = u.hostname.toLowerCase().replace(/^www\./, '');
-    if (!host || !host.includes('.') || host.length < 4) {
+    if (
+      !host ||
+      !host.includes('.') ||
+      host.includes('..') ||
+      host.startsWith('.') ||
+      host.endsWith('.') ||
+      host.length < 4 ||
+      !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host)
+    ) {
       return { status: 'INVALID', websiteUrl: null, cleanDomain: null };
     }
 
