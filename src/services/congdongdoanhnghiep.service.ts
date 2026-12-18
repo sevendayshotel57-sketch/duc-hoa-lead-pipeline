@@ -707,6 +707,7 @@ export async function fetchCddnSitemapUrls(): Promise<{
   provinces: string[];
   industries: string[];
   profileUrls: string[];
+  extraSectionUrls: string[];
 }> {
   const res = await fetchCddnResilient(`${CDDN_ORIGIN}/sitemap.xml`, {
     maxRetries: 2,
@@ -716,13 +717,18 @@ export async function fetchCddnSitemapUrls(): Promise<{
     maxGateDelayOverrideMs: 0,
   });
   if (!res.ok) {
-    return { provinces: [], industries: [], profileUrls: [] };
+    return { provinces: [], industries: [], profileUrls: [], extraSectionUrls: [] };
   }
   const locs = Array.from(res.body.matchAll(/<loc>([^<]+)<\/loc>/g)).map((m) => m[1].trim());
   const provinces = locs.filter((u) => /^https:\/\/congdongdoanhnghiep\.vn\/doanh-nghiep-tai\/[^/]+$/i.test(u));
   const industries = locs.filter((u) => /^https:\/\/congdongdoanhnghiep\.vn\/nganh-nghe\/[^/]+$/i.test(u));
   const profileUrls = locs.filter((u) => /^https:\/\/congdongdoanhnghiep\.vn\/doanh-nghiep\/[^/]+$/i.test(u));
-  return { provinces, industries, profileUrls };
+  const extraSectionUrls = locs.filter((u) =>
+    /^https:\/\/congdongdoanhnghiep\.vn\/(?:tuyen-dung\/[^/]+|ket-noi-b2b\/[^/]+|bang-xep-hang(?:\/[^/]+)?|hiep-hoi(?:\/[^/]+)?)$/i.test(
+      u
+    )
+  );
+  return { provinces, industries, profileUrls, extraSectionUrls };
 }
 
 export async function syncCddnTaxonomy(): Promise<{
@@ -1230,6 +1236,8 @@ export async function streamHarvestCddnForTurbo(params: {
 
   let pagesScanned = 0;
   let companiesSaved = 0;
+  let alreadyInDbCount = 0;
+  let totalProcessed = 0;
   let websitesQueued = 0;
   let directGmailsSaved = 0;
   let consecutiveLockedWithAuth = 0;
@@ -1248,8 +1256,12 @@ export async function streamHarvestCddnForTurbo(params: {
 
           await prisma.$transaction(async (tx) => {
             for (const prof of profiles) {
+              totalProcessed += 1;
               const dedupeKey = prof.cleanDomain || prof.profileUrl;
               let siteId = siteIdByDedupeKey.get(dedupeKey);
+              if (siteId) {
+                alreadyInDbCount += 1;
+              }
 
               if (!siteId) {
                 const initialStatus =
@@ -1429,13 +1441,37 @@ export async function streamHarvestCddnForTurbo(params: {
   if (params.scanSitemap || firstEntry.isSitemap) {
     const sm = await fetchCddnSitemapUrls();
     const regionFilterLower = (params.provinceSlug || '').replace(CDDN_REGION_PREFIX, '').trim();
-    let targets = sm.profileUrls;
+    let filteredProfiles = sm.profileUrls;
     if (regionFilterLower && !['ho-chi-minh', 'toan-quoc'].includes(regionFilterLower)) {
-      const regFiltered = targets.filter((u) => u.toLowerCase().includes(regionFilterLower));
-      if (regFiltered.length > 0) targets = regFiltered;
+      const regFiltered = filteredProfiles.filter((u) =>
+        u.toLowerCase().includes(regionFilterLower)
+      );
+      if (regFiltered.length > 0) filteredProfiles = regFiltered;
     }
+
+    const extraDiscovered = new Set<string>(sm.extraSectionUrls);
+    for (const sectionPath of ['/tuyen-dung', '/ket-noi-b2b', '/bang-xep-hang', '/hiep-hoi']) {
+      if (params.signal?.aborted || isGlobalStopRequested()) break;
+      const secRes = await fetchCddnResilient(`${CDDN_ORIGIN}${sectionPath}`, {
+        cookieHeader: hasCookie ? session.cookieHeader : undefined,
+        userAgent: session.userAgent || undefined,
+        signal: params.signal,
+        maxRetries: 1,
+        headerTimeoutMs: 10000,
+      });
+      if (!secRes.ok) continue;
+      for (const m of secRes.body.matchAll(
+        /href=["'](\/(?:doanh-nghiep|tuyen-dung|ket-noi-b2b)\/[^"'?#]+)["']/gi
+      )) {
+        extraDiscovered.add(`${CDDN_ORIGIN}${m[1]}`);
+      }
+    }
+
+    const targets = Array.from(new Set([...filteredProfiles, ...extraDiscovered]));
     params.onLog?.(
-      formatTimeLog(`[VBC SITEMAP] Đọc được ${targets.length} hồ sơ /doanh-nghiep/ từ sitemap.xml.`)
+      formatTimeLog(
+        `[VBC SITEMAP] Phân khu /doanh-nghiep/ hiện có ${sm.profileUrls.length} hồ sơ xác minh (+${extraDiscovered.size} trang /tuyen-dung, /ket-noi-b2b, /hiep-hoi, /bang-xep-hang).`
+      )
     );
 
     const chunkSize = 15;
@@ -1545,6 +1581,11 @@ export async function streamHarvestCddnForTurbo(params: {
 
   ramWriteQueue.markProducerDone();
   await ramWriteQueue.waitIdle();
+  params.onLog?.(
+    formatTimeLog(
+      `[VBC TỔNG KẾT] Đọc ${totalProcessed} hồ sơ: ${alreadyInDbCount} đã có trong kho, +${companiesSaved} DN mới, +${websitesQueued} Web đẩy Làn 2.`
+    )
+  );
   return {
     pagesScanned,
     companiesSaved,

@@ -127,6 +127,7 @@ export interface CrawlSiteResult {
 
 const GENERIC_EMAIL_LOCALS = new Set([
   'info',
+  'infor',
   'contact',
   'admin',
   'support',
@@ -134,6 +135,7 @@ const GENERIC_EMAIL_LOCALS = new Set([
   'lienhe',
   'hello',
   'office',
+  'vanphong',
   'mail',
   'email',
 ]);

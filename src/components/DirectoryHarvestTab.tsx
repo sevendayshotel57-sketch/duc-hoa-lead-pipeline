@@ -234,21 +234,47 @@ export function DirectoryHarvestTab({
   );
 
   const toggleSourceSelected = (src: DirectorySourceId) => {
-    setSelectedSources((prev) => {
-      if (prev.includes(src)) {
-        return prev.filter((x) => x !== src);
-      }
-      return [...prev, src];
-    });
-    setActiveViewSource(src);
+    const isChecked = selectedSources.includes(src);
+    const next = isChecked
+      ? selectedSources.filter((x) => x !== src)
+      : [...selectedSources, src];
+    setSelectedSources(next);
+    if (!isChecked) {
+      setActiveViewSource(src);
+    } else if (activeViewSource === src && next.length > 0) {
+      setActiveViewSource(next[0]);
+    }
   };
 
-  const filterCodesBySelectedSources = (codes: string[], sources: DirectorySourceId[]): string[] =>
-    codes.filter((code) => {
-      if (code.startsWith('TVVN_')) return sources.includes('TRANGVANGVIETNAM');
-      if (code.startsWith('CDDN_')) return sources.includes('CONGDONGDOANHNGHIEP');
-      return sources.includes('TRANGVANG247');
-    });
+  const getSourceSelectedCounts = (src: DirectorySourceId) => {
+    const srcRegions =
+      taxonomyBySource?.[src]?.regions && taxonomyBySource[src].regions.length > 0
+        ? taxonomyBySource[src].regions
+        : src === 'TRANGVANG247'
+          ? regions
+          : [];
+    const srcCats =
+      taxonomyBySource?.[src]?.categories && taxonomyBySource[src].categories.length > 0
+        ? taxonomyBySource[src].categories
+        : src === 'TRANGVANG247'
+          ? categories
+          : [];
+    return {
+      regCount: srcRegions.filter((r) => selectedRegions.includes(r.code)).length,
+      catCount: srcCats.filter((c) => selectedCategories.includes(c.code)).length,
+    };
+  };
+
+  const handleSelectAll34Tvvn = () => {
+    const tvvnRegs = (taxonomyBySource?.TRANGVANGVIETNAM?.regions || []).map((r) => r.code);
+    const tvvnCats = (taxonomyBySource?.TRANGVANGVIETNAM?.categories || []).map((c) => c.code);
+    setSelectedRegions((prev) => Array.from(new Set([...prev, ...tvvnRegs])));
+    setSelectedCategories((prev) => Array.from(new Set([...prev, ...tvvnCats])));
+    if (!selectedSources.includes('TRANGVANGVIETNAM')) {
+      setSelectedSources((prev) => [...prev, 'TRANGVANGVIETNAM']);
+    }
+    setActiveViewSource('TRANGVANGVIETNAM');
+  };
 
   const handleCddnAuthAction = async (
     action:
@@ -468,9 +494,6 @@ export function DirectoryHarvestTab({
       return;
     }
 
-    const filteredRegionCodes = filterCodesBySelectedSources(selectedRegions, selectedSources);
-    const filteredCategoryCodes = filterCodesBySelectedSources(selectedCategories, selectedSources);
-
     if (
       directUrls.length === 0 &&
       selectedRegions.length === 0 &&
@@ -487,12 +510,12 @@ export function DirectoryHarvestTab({
     );
 
     const regionNames =
-      filteredRegionCodes
+      selectedRegions
         .map((c) => regions.find((r) => r.code === c)?.name || c)
         .slice(0, 3)
         .join(', ') || 'Mặc định theo nguồn';
     const catNames =
-      filteredCategoryCodes
+      selectedCategories
         .map((c) => categories.find((x) => x.code === c)?.name || c)
         .slice(0, 3)
         .join(', ') || 'Tất cả';
@@ -518,8 +541,8 @@ export function DirectoryHarvestTab({
           deepFetchTvvnDetail,
           cddnScanSitemap,
           cddnGmailOnlyUnlock,
-          regionCodes: filteredRegionCodes,
-          categoryCodes: filteredCategoryCodes,
+          regionCodes: selectedRegions,
+          categoryCodes: selectedCategories,
           regionLabel: regionNames,
           categoryLabel: catNames,
           keyword: keyword.trim() || undefined,
@@ -908,6 +931,49 @@ export function DirectoryHarvestTab({
                 <span>{UI_CONFIG.harvest.sources.cddnAuth.gmailOnlyUnlockLabel}</span>
               </label>
             </div>
+            <p className="text-[11px] font-medium text-slate-600">
+              {UI_CONFIG.harvest.sources.cddnAuth.scopeNote}
+            </p>
+          </div>
+        )}
+
+        {/* Active Source Taxonomy Switcher Bar (prevents selecting an unchecked source's tree) */}
+        {selectedSources.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-xs font-medium text-slate-700">
+                {UI_CONFIG.harvest.sources.configTabsTitle}
+              </span>
+              {selectedSources.map((srcId) => {
+                const counts = getSourceSelectedCounts(srcId);
+                const active = activeViewSource === srcId;
+                return (
+                  <button
+                    key={srcId}
+                    type="button"
+                    onClick={() => setActiveViewSource(srcId)}
+                    className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                      active
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-slate-300'
+                    }`}
+                  >
+                    {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}: {counts.regCount} tỉnh,{' '}
+                    {counts.catCount} mục
+                  </button>
+                );
+              })}
+            </div>
+            {activeViewSource === 'TRANGVANGVIETNAM' && (
+              <button
+                type="button"
+                disabled={running}
+                onClick={handleSelectAll34Tvvn}
+                className="min-h-[36px] rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+              >
+                {UI_CONFIG.harvest.sources.selectAll34TvvnBtn}
+              </button>
+            )}
           </div>
         )}
 

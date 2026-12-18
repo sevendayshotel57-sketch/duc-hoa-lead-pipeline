@@ -57,6 +57,20 @@ export const TVVN_PRIORITY_REGIONS: Array<{ code: string; name: string; slug: st
   { code: 'khanh-hoa', name: 'Khánh Hòa', slug: 'khánh_hòa' },
   { code: 'tien-giang', name: 'Tiền Giang', slug: 'tiền_giang' },
   { code: 'kien-giang', name: 'Kiên Giang', slug: 'kiên_giang' },
+  { code: 'phu-tho', name: 'Phú Thọ', slug: 'phú_thọ' },
+  { code: 'ninh-binh', name: 'Ninh Bình', slug: 'ninh_bình' },
+  { code: 'quang-ninh', name: 'Quảng Ninh', slug: 'quảng_ninh' },
+  { code: 'hue', name: 'Thừa Thiên Huế', slug: 'thừa_thiên_huế' },
+  { code: 'lam-dong', name: 'Lâm Đồng', slug: 'lâm_đồng' },
+  { code: 'dak-lak', name: 'Đắk Lắk', slug: 'đắk_lắk' },
+  { code: 'gia-lai', name: 'Gia Lai', slug: 'gia_lai' },
+  { code: 'an-giang', name: 'An Giang', slug: 'an_giang' },
+  { code: 'dong-thap', name: 'Đồng Tháp', slug: 'đồng_tháp' },
+  { code: 'vinh-long', name: 'Vĩnh Long', slug: 'vĩnh_long' },
+  { code: 'ca-mau', name: 'Cà Mau', slug: 'cà_mau' },
+  { code: 'quang-ngai', name: 'Quảng Ngãi', slug: 'quảng_ngãi' },
+  { code: 'quang-tri', name: 'Quảng Trị', slug: 'quảng_trị' },
+  { code: 'ha-tinh', name: 'Hà Tĩnh', slug: 'hà_tĩnh' },
 ];
 
 export const TVVN_DEFAULT_CATEGORIES: Array<{ code: string; name: string; keyword: string }> = [
@@ -458,6 +472,49 @@ export function parseTvvnListingCardsHtml(
   });
 
   return { items, hasNextPage, totalEstimate };
+}
+
+/**
+ * Extracts authentic directory category / province-category links
+ * (/categories/{id}/{slug}.html, /cateprovinces/..., /tagprovince/...) from TVVN HTML.
+ */
+export function extractTvvnCategoryLinksFromHtml(
+  html: string
+): Array<{ code: string; name: string; url: string }> {
+  if (!html) return [];
+  const $ = cheerio.load(html);
+  const byCode = new Map<string, { code: string; name: string; url: string }>();
+
+  $('a[href*="/categories/"], a[href*="/cateprovinces/"], a[href*="/tagprovince/"]').each(
+    (_, anchor) => {
+      const rawHref = ($(anchor).attr('href') || '').trim();
+      if (!rawHref) return;
+      let absUrl = '';
+      try {
+        absUrl = new URL(rawHref, TVVN_ORIGIN).toString().split('#')[0];
+      } catch {
+        return;
+      }
+
+      const m = absUrl.match(/\/(categories|cateprovinces|tagprovince)\/([^?#]+)/i);
+      if (!m?.[2]) return;
+      const cleanSlug = m[2]
+        .replace(/\.html$/i, '')
+        .replace(/\//g, '_')
+        .toLowerCase();
+      if (!cleanSlug) return;
+
+      const code = `${TVVN_CAT_PREFIX}${cleanSlug}`;
+      if (byCode.has(code)) return;
+
+      const textName = cleanTvvnText($(anchor).text());
+      const fallbackName = cleanSlug.replace(/[-_]+/g, ' ').trim();
+      const name = textName.length >= 2 ? textName : fallbackName;
+      byCode.set(code, { code, name, url: absUrl });
+    }
+  );
+
+  return Array.from(byCode.values());
 }
 
 /**
@@ -880,6 +937,8 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
     { concurrency: 1, signal: params.signal }
   );
 
+  let prevPageListingSig = '';
+
   for (let page = 1; page <= maxPages; page += 1) {
     if (params.signal?.aborted || isGlobalStopRequested()) break;
     while (params.isPaused?.() && !params.signal?.aborted) {
@@ -927,8 +986,18 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       entry.regionLabel,
       entry.categoryLabel
     );
-    pagesScanned += 1;
     if (parsed.items.length === 0) break;
+
+    const curListingSig = parsed.items
+      .map((x) => x.listingUrl)
+      .sort()
+      .join('|');
+    if (prevPageListingSig && curListingSig === prevPageListingSig) {
+      break;
+    }
+    prevPageListingSig = curListingSig;
+
+    pagesScanned += 1;
 
     let pageCompaniesSaved = 0;
     const STREAM_CHUNK_SIZE = 5;
@@ -1131,7 +1200,8 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       )
     );
 
-    if (cloudflareStoppedMidPage || !parsed.hasNextPage) break;
+    if (cloudflareStoppedMidPage || page >= maxPages) break;
+    if (parsed.items.length < 5 && !parsed.hasNextPage) break;
   }
 
   ramWriteQueue.markProducerDone();

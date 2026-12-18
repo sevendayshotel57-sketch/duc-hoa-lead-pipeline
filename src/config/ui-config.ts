@@ -136,6 +136,8 @@ export const UI_CONFIG = {
     sources: {
       sectionTitle: 'Nguồn danh bạ B2B thu thập (Có thể chọn 1 hoặc kết hợp nhiều nguồn):',
       viewingTreeHint: 'Đang xem cây Khu vực / Ngành nghề của:',
+      configTabsTitle: 'Chuyển nhanh cây Khu vực / Ngành nghề theo nguồn đang bật:',
+      selectAll34TvvnBtn: 'Chọn Toàn Bộ 34 Niên Giám Trang Vàng VN',
       items: [
         {
           id: 'TRANGVANG247',
@@ -179,6 +181,8 @@ export const UI_CONFIG = {
         scanSitemapLabel: 'Quét vét toàn bộ hồ sơ doanh nghiệp từ Sitemap VBC (/sitemap.xml)',
         gmailOnlyUnlockLabel:
           'Chỉ mở khóa & lưu các hồ sơ có đuôi @gmail.com (Website vẫn đẩy sang Làn 2)',
+        scopeNote:
+          'Lưu ý: Phân khu /doanh-nghiep/ của VBC hiện có khoảng 160-175 hồ sơ xác minh toàn quốc; hệ thống sẽ tự mở rộng quét thêm /tuyen-dung, /ket-noi-b2b, /hiep-hoi và /bang-xep-hang.',
       },
     },
     regionSearchPlaceholder: 'Tìm nhanh tỉnh / thành phố...',

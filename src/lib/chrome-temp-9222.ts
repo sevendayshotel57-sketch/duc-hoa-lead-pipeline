@@ -450,7 +450,33 @@ export async function captureCookiesFromTempChromeAndClose(
     userAgent = await page.evaluate(() => navigator.userAgent).catch(() => '');
   } finally {
     await cdp.detach().catch(() => {});
-    await closeAndCleanTempChrome();
+    const st = getChromeState();
+    let closedOnlyAuthTab = false;
+    if (st.browser && st.browser.connected) {
+      const openPages = (await st.browser.pages().catch(() => [])).filter((p) => !p.isClosed());
+      const suffix = hostSuffix.toLowerCase().replace(/^\./, '');
+      const otherPages = openPages.filter((p) => {
+        try {
+          const h = new URL(p.url()).hostname.toLowerCase().replace(/^www\./, '');
+          return h !== suffix && !h.endsWith(`.${suffix}`) && !p.url().startsWith('about:blank');
+        } catch {
+          return false;
+        }
+      });
+      if (otherPages.length > 0) {
+        const authPages = openPages.filter((p) => !otherPages.includes(p));
+        for (const ap of authPages) {
+          await ap.close().catch(() => {});
+        }
+        st.page = otherPages[0];
+        st.status.currentUrl = otherPages[0].url();
+        st.status.lastAction = 'Đã đóng tab VBC và giữ lại tab Chrome 9222 đang mở';
+        closedOnlyAuthTab = true;
+      }
+    }
+    if (!closedOnlyAuthTab) {
+      await closeAndCleanTempChrome();
+    }
   }
 
   return {

@@ -23,6 +23,7 @@ import {
   buildIsolatedTurboCombos,
   computeTurboRates,
   detectDirectUrlSource,
+  mapSelectedProvincesAcrossSources,
 } from '../src/services/turbo-engine.service';
 import {
   classifyAndNormalizeAnyEmail,
@@ -76,6 +77,7 @@ import {
 import {
   buildTvvnEntryUrl,
   checkTvvnHealth,
+  extractTvvnCategoryLinksFromHtml,
   isTvvnCloudflareBlocked,
   parseTrangVangVietNamUrl,
   parseTvvnDetailHtml,
@@ -476,6 +478,13 @@ async function main() {
       );
       return;
     }
+    if (req.url === '/home-infor-vanphong') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<html><body><a href="/lien-he-gmail">Lien he</a><p>infor@generic-only99.vn | vanphong@generic-only99.vn</p></body></html>'
+      );
+      return;
+    }
     if (req.url === '/lien-he-gmail') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<html><body><p>Giam doc: giamdoc.contactfirst99@gmail.com</p></body></html>');
@@ -526,6 +535,19 @@ async function main() {
     assert.ok(
       contactFirstFound.allEmails.some((e) => e.email === 'giamdoc.contactfirst99@gmail.com'),
       'Contact-First phai bat duoc @gmail.com tu trang /lien-he'
+    );
+
+    const genericInforFound = await crawlSiteWithEarlyExit(`${base}/home-infor-vanphong`, {
+      earlyExitOnEmail: true,
+      contactFirstCrawl: true,
+    });
+    assert.equal(genericInforFound.ok, true);
+    assert.ok(
+      genericInforFound.subpagesScanned >= 1,
+      'Trang chu chi co infor@/vanphong@ khong duoc dung o 0 trang con'
+    );
+    assert.ok(
+      genericInforFound.allEmails.some((e) => e.email === 'giamdoc.contactfirst99@gmail.com')
     );
 
     const subpageFound = await crawlSiteWithEarlyExit(`${base}/home-no-email`, {
@@ -1427,6 +1449,48 @@ async function main() {
   });
   assert.ok(accentedSrch.url.includes('tp._h%E1%BB%93_ch%C3%AD_minh_(tphcm)'));
   assert.ok(accentedSrch.url.includes('bao_b%C3%AC'));
+
+  // 10d. Cross-source province mapping + 34-category TVVN expansion + category tree link extractor
+  const tv247AllProvinces = Array.from({ length: 34 }, (_, i) => `tinh-${i + 1}`);
+  const mappedTvvn = mapSelectedProvincesAcrossSources(tv247AllProvinces, 'TRANGVANGVIETNAM');
+  assert.ok(mappedTvvn.length >= 34, `Phai anh xa du 34 tinh cho TVVN (thuc te ${mappedTvvn.length})`);
+  assert.ok(mappedTvvn.every((c) => c.startsWith('TVVN_REGION_')));
+
+  const massHarvestPlan = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['TRANGVANGVIETNAM', 'CONGDONGDOANHNGHIEP'],
+    regionCodes: ['ho-chi-minh', 'ha-noi', ...tv247AllProvinces.slice(2)],
+    categoryCodes: Array.from({ length: 10 }, (_, i) => `cat-${i + 1}`),
+  });
+  assert.ok(
+    massHarvestPlan.combos.length > 30,
+    `Chon 34 tinh + nhieu nganh o tab khac phai mo rong TVVN > 30 to hop (thuc te ${massHarvestPlan.combos.length})`
+  );
+  assert.equal(
+    massHarvestPlan.combos.filter((c) => c.source === 'TRANGVANG247').length,
+    0,
+    'Khong duoc phat sinh TRANGVANG247 khi TRANGVANG247 khong duoc chon'
+  );
+  assert.ok(
+    massHarvestPlan.combos.filter((c) => c.source === 'CONGDONGDOANHNGHIEP').length <= 3,
+    'VBC phai duoc nen gon khong nhan cheo 34x15'
+  );
+
+  const extractedCats = extractTvvnCategoryLinksFromHtml(
+    `<div>
+      <a href="/categories/205310/bao-ho-lao-dong.html">Bảo hộ lao động</a>
+      <a href="/cateprovinces/205310/bao-ho-lao-dong-o-tai-tphcm.html">Bảo hộ lao động tại TPHCM</a>
+    </div>`
+  );
+  assert.equal(extractedCats.length, 2);
+  assert.equal(
+    extractedCats[0].url,
+    'https://www.trangvangvietnam.com/categories/205310/bao-ho-lao-dong.html'
+  );
+  assert.equal(
+    extractedCats[1].url,
+    'https://www.trangvangvietnam.com/cateprovinces/205310/bao-ho-lao-dong-o-tai-tphcm.html'
+  );
 
   const [group10SitesCount, group10EmailsCount] = await Promise.all([
     prisma.businessSite.count(),

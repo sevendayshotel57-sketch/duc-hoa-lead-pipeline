@@ -18,11 +18,14 @@ import {
 } from '@/services/trangvang247.service';
 import {
   TVVN_CAT_PREFIX,
+  TVVN_DEFAULT_CATEGORIES,
+  TVVN_PRIORITY_REGIONS,
   TVVN_REGION_PREFIX,
   streamHarvestTrangVangVietNamForTurbo,
 } from '@/services/trangvangvietnam.service';
 import {
   CDDN_CAT_PREFIX,
+  CDDN_DEFAULT_REGIONS,
   CDDN_REGION_PREFIX,
   buildCddnOptimizedCombos,
   streamHarvestCddnForTurbo,
@@ -74,10 +77,98 @@ export function detectDirectUrlSource(rawUrl: string): DirectorySourceId {
 
 const TVVN_GLOBAL_CATEGORIES = new Set<string>([`${TVVN_CAT_PREFIX}psearch-email`]);
 
+const CROSS_SOURCE_PROVINCE_ALIASES: Record<string, string> = {
+  'tp-ho-chi-minh': 'ho-chi-minh',
+  tphcm: 'ho-chi-minh',
+  'bac-kan-thai-nguyen': 'thai-nguyen',
+  'ha-giang-tuyen-quang': 'tuyen-quang',
+  'thua-thien-hue': 'hue',
+};
+
+function normalizeCrossSourceProvinceKey(rawCode: string): string {
+  const bare = rawCode
+    .trim()
+    .toLowerCase()
+    .replace(/^tvvn_region_/i, '')
+    .replace(/^cddn_region_/i, '');
+  return CROSS_SOURCE_PROVINCE_ALIASES[bare] || bare;
+}
+
+/**
+ * Maps selected province codes across directory sources (TV247 <-> TVVN <-> VBC)
+ * so picking all/many provinces in one tab automatically activates matching provinces on enabled sources.
+ */
+export function mapSelectedProvincesAcrossSources(
+  selectedRegionCodes: string[],
+  targetSource: DirectorySourceId
+): string[] {
+  const cleaned = Array.from(
+    new Set((selectedRegionCodes || []).map((c) => c.trim()).filter(Boolean))
+  );
+  if (cleaned.length === 0) return [];
+
+  if (targetSource === 'TRANGVANGVIETNAM') {
+    if (cleaned.length >= 30) {
+      return TVVN_PRIORITY_REGIONS.map((r) => `${TVVN_REGION_PREFIX}${r.code}`);
+    }
+    const out = new Set<string>();
+    for (const raw of cleaned) {
+      if (raw.startsWith(TVVN_REGION_PREFIX)) {
+        out.add(raw);
+        continue;
+      }
+      const norm = normalizeCrossSourceProvinceKey(raw);
+      const matched = TVVN_PRIORITY_REGIONS.find(
+        (r) => r.code === norm || normalizeCrossSourceProvinceKey(r.code) === norm
+      );
+      if (matched) {
+        out.add(`${TVVN_REGION_PREFIX}${matched.code}`);
+      }
+    }
+    return Array.from(out);
+  }
+
+  if (targetSource === 'CONGDONGDOANHNGHIEP') {
+    if (cleaned.length >= 30) {
+      return CDDN_DEFAULT_REGIONS.map((r) => `${CDDN_REGION_PREFIX}${r.code}`);
+    }
+    const out = new Set<string>();
+    for (const raw of cleaned) {
+      if (raw.startsWith(CDDN_REGION_PREFIX)) {
+        out.add(raw);
+        continue;
+      }
+      const norm = normalizeCrossSourceProvinceKey(raw);
+      const matched = CDDN_DEFAULT_REGIONS.find(
+        (r) => r.code === norm || normalizeCrossSourceProvinceKey(r.code) === norm
+      );
+      if (matched) {
+        out.add(`${CDDN_REGION_PREFIX}${matched.code}`);
+      }
+    }
+    return Array.from(out);
+  }
+
+  // TRANGVANG247
+  const tv247Out = new Set<string>();
+  for (const raw of cleaned) {
+    if (!raw.startsWith(TVVN_REGION_PREFIX) && !raw.startsWith(CDDN_REGION_PREFIX)) {
+      tv247Out.add(raw);
+      continue;
+    }
+    const norm = normalizeCrossSourceProvinceKey(raw);
+    if (norm === 'thai-nguyen') tv247Out.add('bac-kan-thai-nguyen');
+    else if (norm === 'tuyen-quang') tv247Out.add('ha-giang-tuyen-quang');
+    else tv247Out.add(norm);
+  }
+  return Array.from(tv247Out);
+}
+
 /**
  * Strictly builds Lane-1 tasks ONLY for explicitly selected sources.
  * Never falls back to TRANGVANG247 when TRANGVANG247 is unchecked,
- * eliminates empty VBC Cartesian products, and schedules high-yield sources 3:1 ahead of VBC.
+ * maps selected provinces across sources automatically, eliminates empty VBC
+ * Cartesian products, and schedules high-yield sources 3:1 ahead of VBC.
  */
 export function buildIsolatedTurboCombos(input: TurboStartInput): {
   selectedSources: DirectorySourceId[];
@@ -128,9 +219,12 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
 
   for (const src of explicitSources) {
     if (src === 'TRANGVANG247') {
-      const srcRegions = regions.filter(
+      let srcRegions = regions.filter(
         (r) => !r.startsWith(TVVN_REGION_PREFIX) && !r.startsWith(CDDN_REGION_PREFIX)
       );
+      if (srcRegions.length === 0 && regions.length > 0) {
+        srcRegions = mapSelectedProvincesAcrossSources(regions, 'TRANGVANG247');
+      }
       const srcCats = categories.filter(
         (c) => !c.startsWith(TVVN_CAT_PREFIX) && !c.startsWith(CDDN_CAT_PREFIX)
       );
@@ -151,10 +245,18 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
 
     if (src === 'TRANGVANGVIETNAM') {
-      const srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
+      let srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
+      if (srcRegions.length === 0 && regions.length > 0) {
+        srcRegions = mapSelectedProvincesAcrossSources(regions, 'TRANGVANGVIETNAM');
+      }
+
       let srcCats = categories.filter((c) => c.startsWith(TVVN_CAT_PREFIX));
       if (srcCats.length === 0 && !input.keyword?.trim()) {
-        srcCats = [`${TVVN_CAT_PREFIX}psearch-email`];
+        if (regions.length >= 10 || categories.length >= 5) {
+          srcCats = TVVN_DEFAULT_CATEGORIES.map((c) => `${TVVN_CAT_PREFIX}${c.code}`);
+        } else {
+          srcCats = [`${TVVN_CAT_PREFIX}psearch-email`];
+        }
       }
 
       const globalCats = srcCats.filter((c) => TVVN_GLOBAL_CATEGORIES.has(c));
@@ -188,8 +290,14 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
 
     if (src === 'CONGDONGDOANHNGHIEP') {
+      const hasExplicitCddnRegions = regions.some((r) => r.startsWith(CDDN_REGION_PREFIX));
+      const effectiveCddnRegions =
+        hasExplicitCddnRegions || regions.length === 0
+          ? regions
+          : mapSelectedProvincesAcrossSources(regions, 'CONGDONGDOANHNGHIEP');
+
       const optCddn = buildCddnOptimizedCombos({
-        regionCodes: regions,
+        regionCodes: effectiveCddnRegions,
         categoryCodes: categories,
         keyword: input.keyword,
         scanSitemap: input.cddnScanSitemap,
