@@ -1,34 +1,12 @@
 import * as cheerio from 'cheerio';
+import {
+  NON_COMPANY_WEBSITE_DOMAINS,
+  isDomainEqualOrSubdomain,
+  isNonCompanyWebsiteDomain,
+  sanitizeOfficialCompanyWebsite,
+} from '@/lib/entity-email-guard';
 
-export const NON_COMPANY_WEBSITE_DOMAINS = [
-  'trangvang247.com',
-  'trangvang.asia',
-  'nganlink.com',
-  'facebook.com',
-  'fb.com',
-  'zalo.me',
-  'shopee.vn',
-  'lazada.vn',
-  'tiki.vn',
-  'sendo.vn',
-  'tiktok.com',
-  'youtube.com',
-  'youtu.be',
-  'google.com',
-  'goo.gl',
-  'maps.app.goo.gl',
-  'inet.vn',
-  'zozo.vn',
-  'online.gov.vn',
-  't.me',
-  'telegram.me',
-  'instagram.com',
-  'linkedin.com',
-  'licdn.com',
-  'twitter.com',
-  'x.com',
-  'wikipedia.org',
-];
+export { NON_COMPANY_WEBSITE_DOMAINS, sanitizeOfficialCompanyWebsite };
 
 const AGENCY_OR_JUNK_PREFIXES = [
   'thietkeweb',
@@ -109,10 +87,7 @@ export interface NormalizedEmailRecord {
 }
 
 export function isDomainMatchOrSubdomain(emailDomain: string, siteDomain?: string | null): boolean {
-  if (!siteDomain) return false;
-  const eDom = emailDomain.toLowerCase().replace(/^www\./, '');
-  const sDom = siteDomain.toLowerCase().replace(/^www\./, '');
-  return eDom === sDom || eDom.endsWith(`.${sDom}`) || sDom.endsWith(`.${eDom}`);
+  return isDomainEqualOrSubdomain(emailDomain, siteDomain);
 }
 
 export function stripDecorativeEmoji(input: string): string {
@@ -261,10 +236,7 @@ export function normalizeBusinessWebsiteUrl(rawUrl: string | null | undefined): 
       return { status: 'INVALID', websiteUrl: null, cleanDomain: null };
     }
 
-    const isNonCompany = NON_COMPANY_WEBSITE_DOMAINS.some(
-      (d) => host === d || host.endsWith(`.${d}`)
-    );
-    if (isNonCompany) {
+    if (isNonCompanyWebsiteDomain(host)) {
       return { status: 'SOCIAL_SKIPPED', websiteUrl: null, cleanDomain: host };
     }
 

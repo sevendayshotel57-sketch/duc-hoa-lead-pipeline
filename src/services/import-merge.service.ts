@@ -2,10 +2,15 @@ import * as XLSX from 'xlsx';
 import { prisma } from '@/lib/prisma';
 import {
   classifyAndNormalizeAnyEmail,
-  normalizeBusinessWebsiteUrl,
   stripDecorativeEmoji,
   type EmailType,
 } from '@/lib/email-extractor';
+import {
+  doesEmailMatchCompanyBrand,
+  evaluateEntityEmailCoherence,
+  sanitizeOfficialCompanyWebsite,
+  stripVietnameseAccentsLower,
+} from '@/lib/entity-email-guard';
 import type { VerifyStatusCode } from '@/services/gmail-verifier.service';
 
 export interface UploadedSpreadsheetFile {
@@ -42,6 +47,16 @@ export interface NormalizedImportRow {
   isCatchAll: boolean;
   verifyNote: string | null;
   sourceFileName: string;
+  hasValidCompanyName?: boolean;
+  coherenceWarning?: 'SUSPECT_MISMATCH' | null;
+}
+
+export interface BlockedImportMismatchRow {
+  email: string;
+  companyName: string;
+  foundOnUrl: string;
+  reason: string;
+  sourceFileName: string;
 }
 
 export interface ImportFileSummary {
@@ -63,6 +78,9 @@ export interface ImportPreviewReport {
   uniqueEmailsInUpload: number;
   intraFileMerged: number;
   invalidRowsSkipped: number;
+  blockedMismatchCount: number;
+  suspectMismatchCount: number;
+  blockedMismatchSamples: BlockedImportMismatchRow[];
   newTotal: number;
   newCorporate: number;
   newGmail: number;
@@ -81,6 +99,7 @@ export interface ImportCommitResult {
   sourceMachineName: string;
   filesCount: number;
   totalProcessed: number;
+  blockedMismatchCount: number;
   createdCount: number;
   createdCorporate: number;
   createdGmail: number;
@@ -283,8 +302,34 @@ function isPlaceholderMeta(val: string | null | undefined): boolean {
     norm === 'khong ro' ||
     norm === 'tong hop' ||
     norm === 'toan quoc' ||
-    norm === 'chua xac dinh'
+    norm === 'chua xac dinh' ||
+    norm === 'chua ro ten don vi nhap thieu cot ten cong ty' ||
+    norm === 'chua xac dinh doanh nghiep da tach gan nham'
   );
+}
+
+function isValidImportedCompanyName(raw: string | null | undefined): boolean {
+  if (!raw || isPlaceholderMeta(raw)) return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 3) return false;
+  if (trimmed.includes('@') || /^https?:\/\//i.test(trimmed) || /^www\./i.test(trimmed)) {
+    return false;
+  }
+  const norm = normalizeHeaderToken(trimmed);
+  if (
+    norm === 'live' ||
+    norm === 'dead' ||
+    norm === 'unverified' ||
+    norm === 'catch all' ||
+    norm === 'syntax mx ok' ||
+    norm === 'temp deferred' ||
+    norm === '250 ok' ||
+    norm === 'song 100' ||
+    norm === 'chet'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function parseDelimitedCsvText(rawText: string): string[][] {
@@ -444,14 +489,15 @@ function extractMatrixFromSheet(
     }
 
     const rawWeb = getCell(row, 'websiteUrl');
-    const normWeb = rawWeb ? normalizeBusinessWebsiteUrl(rawWeb) : null;
-    const websiteUrl = normWeb && normWeb.status === 'VALID' ? normWeb.websiteUrl : null;
-    const cleanDomain = normWeb && normWeb.status === 'VALID' ? normWeb.cleanDomain : null;
+    const cleanWeb = sanitizeOfficialCompanyWebsite(rawWeb);
+    const websiteUrl = cleanWeb.websiteUrl;
+    const cleanDomain = cleanWeb.cleanDomain;
 
     const rawCompany = getCell(row, 'companyName');
-    const companyName = !isPlaceholderMeta(rawCompany)
-      ? rawCompany
-      : cleanDomain || `Đơn vị (${normEmail.emailDomain})`;
+    const hasValidCompanyName = isValidImportedCompanyName(rawCompany);
+    const companyName = hasValidCompanyName
+      ? rawCompany.trim()
+      : 'Chưa rõ tên đơn vị (Nhập thiếu cột tên công ty)';
 
     const rawRegion = getCell(row, 'regionName');
     const regionName = !isPlaceholderMeta(rawRegion) ? rawRegion : 'Toàn quốc';
@@ -494,6 +540,8 @@ function extractMatrixFromSheet(
       isCatchAll,
       verifyNote,
       sourceFileName,
+      hasValidCompanyName,
+      coherenceWarning: null,
     });
   }
 
@@ -510,11 +558,15 @@ export function parseUploadedSpreadsheetFiles(files: UploadedSpreadsheetFile[]):
   totalRowsRead: number;
   intraFileMerged: number;
   invalidRowsSkipped: number;
+  blockedMismatchCount: number;
+  suspectMismatchCount: number;
+  blockedMismatchSamples: BlockedImportMismatchRow[];
   sheetsRead: number;
   detectedColumns: string[];
   fileSummaries: ImportFileSummary[];
 } {
   const mergedMap = new Map<string, NormalizedImportRow>();
+  const blockedMismatchRows: BlockedImportMismatchRow[] = [];
   const detectedColSet = new Set<string>();
   const fileSummaries: ImportFileSummary[] = [];
 
@@ -565,6 +617,28 @@ export function parseUploadedSpreadsheetFiles(files: UploadedSpreadsheetFile[]):
 
       for (const row of res.parsedRows) {
         totalRowsRead += 1;
+
+        const coherence = evaluateEntityEmailCoherence({
+          email: row.email,
+          emailType: row.emailType,
+          emailDomain: row.emailDomain,
+          companyName: row.companyName,
+          cleanCompanyDomain: row.cleanDomain,
+          foundOnUrl: row.foundOnUrl,
+          foundOrigin: 'MULTI_MACHINE_IMPORT',
+        });
+
+        if (coherence.severity === 'HARD_MISMATCH') {
+          blockedMismatchRows.push({
+            email: row.email,
+            companyName: row.companyName,
+            foundOnUrl: row.foundOnUrl,
+            reason: coherence.reason || 'Sai lệch Email - Tên doanh nghiệp',
+            sourceFileName: row.sourceFileName,
+          });
+          continue;
+        }
+
         fileRowsExtracted += 1;
         const existing = mergedMap.get(row.canonicalGmail);
         if (!existing) {
@@ -580,8 +654,9 @@ export function parseUploadedSpreadsheetFiles(files: UploadedSpreadsheetFile[]):
           } else if (!existing.verifyNote && row.verifyNote) {
             existing.verifyNote = row.verifyNote;
           }
-          if (isPlaceholderMeta(existing.companyName) && !isPlaceholderMeta(row.companyName)) {
+          if (!existing.hasValidCompanyName && row.hasValidCompanyName) {
             existing.companyName = row.companyName;
+            existing.hasValidCompanyName = true;
           }
           if (isPlaceholderMeta(existing.regionName) && !isPlaceholderMeta(row.regionName)) {
             existing.regionName = row.regionName;
@@ -608,11 +683,43 @@ export function parseUploadedSpreadsheetFiles(files: UploadedSpreadsheetFile[]):
     });
   }
 
+  const uniqueRows = Array.from(mergedMap.values());
+
+  // IMPORT_OVERCLUSTER_DETECTOR: detect >= 4 unrelated @gmail.com entries clustered under one company without an official domain
+  const gmailClusterMap = new Map<string, NormalizedImportRow[]>();
+  for (const row of uniqueRows) {
+    if (!row.cleanDomain && row.emailType === 'GMAIL' && row.hasValidCompanyName) {
+      const normComp = stripVietnameseAccentsLower(row.companyName);
+      if (!normComp) continue;
+      const list = gmailClusterMap.get(normComp);
+      if (list) list.push(row);
+      else gmailClusterMap.set(normComp, [row]);
+    }
+  }
+
+  let suspectMismatchCount = 0;
+  for (const clusterRows of gmailClusterMap.values()) {
+    if (clusterRows.length >= 4) {
+      const unrelated = clusterRows.filter(
+        (r) => !doesEmailMatchCompanyBrand(r.email, r.companyName)
+      );
+      if (unrelated.length >= 4) {
+        for (const r of unrelated) {
+          r.coherenceWarning = 'SUSPECT_MISMATCH';
+          suspectMismatchCount += 1;
+        }
+      }
+    }
+  }
+
   return {
-    uniqueRows: Array.from(mergedMap.values()),
+    uniqueRows,
     totalRowsRead,
     intraFileMerged,
     invalidRowsSkipped,
+    blockedMismatchCount: blockedMismatchRows.length,
+    suspectMismatchCount,
+    blockedMismatchSamples: blockedMismatchRows.slice(0, 15),
     sheetsRead,
     detectedColumns: Array.from(detectedColSet),
     fileSummaries,
@@ -621,8 +728,11 @@ export function parseUploadedSpreadsheetFiles(files: UploadedSpreadsheetFile[]):
 
 function buildBusinessSiteDedupeKey(row: NormalizedImportRow): string {
   if (row.cleanDomain) return row.cleanDomain;
-  const slug = stripVietnameseSlug(`${row.companyName}_${row.regionName}`);
-  return `import_company_${slug || stripVietnameseSlug(row.emailDomain) || 'unknown'}`;
+  if (row.hasValidCompanyName) {
+    const slug = stripVietnameseSlug(`${row.companyName}_${row.regionName}`);
+    if (slug) return `import_co_${slug}`;
+  }
+  return `import_single_${row.canonicalGmail}`;
 }
 
 export async function previewMultiMachineImport(
@@ -740,6 +850,9 @@ export async function previewMultiMachineImport(
     uniqueEmailsInUpload: parsed.uniqueRows.length,
     intraFileMerged: parsed.intraFileMerged,
     invalidRowsSkipped: parsed.invalidRowsSkipped,
+    blockedMismatchCount: parsed.blockedMismatchCount,
+    suspectMismatchCount: parsed.suspectMismatchCount,
+    blockedMismatchSamples: parsed.blockedMismatchSamples,
     newTotal,
     newCorporate,
     newGmail,
@@ -946,6 +1059,7 @@ export async function commitMultiMachineImport(
     sourceMachineName,
     filesCount: files.length,
     totalProcessed: parsed.uniqueRows.length,
+    blockedMismatchCount: parsed.blockedMismatchCount,
     createdCount,
     createdCorporate,
     createdGmail,

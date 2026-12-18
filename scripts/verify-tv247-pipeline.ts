@@ -41,9 +41,24 @@ import {
   executeBatchRollback,
 } from '../src/services/export-rollback.service';
 import {
+  evaluateEntityEmailCoherence,
+  sanitizeOfficialCompanyWebsite,
+} from '../src/lib/entity-email-guard';
+import {
   commitMultiMachineImport,
   previewMultiMachineImport,
 } from '../src/services/import-merge.service';
+import { scanDatabaseMismatches } from '../src/services/data-audit.service';
+import {
+  buildGeminiGeneratePayload,
+  extractJsonArrayRobust,
+  extractSuggestedModelFromError,
+  isRetiredOrUnsupportedModel,
+  isValidRawGeminiApiKey,
+  parseGeminiJsonSafely,
+  rankGeminiModelScore,
+  resolveValidGeminiApiKey,
+} from '../src/services/google-ai-audit.service';
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -601,7 +616,236 @@ async function main() {
     `8. PASS: TV247 Anti-502 (Single=${maxActive1}<=2, Multi=${maxActive2}==1, 502 Backoff + Connection: close + Adaptive Throttle + DB intact ${finalSitesCount}/${finalEmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 8 NHOM NGHIEM THU DA DAT 100% ===');
+  // 9. Entity-Email Coherence Guard, Multi-Machine Import Blocking & Live DB Dry-Run Audit
+  const c1 = evaluateEntityEmailCoherence({
+    email: 'toasoan.mtcsth@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH dệt nhuộm Thịnh Phát',
+  });
+  assert.equal(c1.severity, 'HARD_MISMATCH');
+
+  const c2 = evaluateEntityEmailCoherence({
+    email: 'banbientap.thvpl@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH dệt nhuộm Thịnh Phát',
+  });
+  assert.equal(c2.severity, 'HARD_MISMATCH');
+
+  const c3 = evaluateEntityEmailCoherence({
+    email: 'info@sikido.vn',
+    emailType: 'CORPORATE',
+    emailDomain: 'sikido.vn',
+    companyName: 'Công ty TNHH Bao Bì An Khang',
+    cleanCompanyDomain: 'baobiankhang.com',
+  });
+  assert.equal(c3.severity, 'HARD_MISMATCH');
+
+  const c4 = evaluateEntityEmailCoherence({
+    email: 'detnhuomthinhphat@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH dệt nhuộm Thịnh Phát',
+    foundOnUrl: 'https://trangvang247.com/doanh-nghiep/det-nhuom-thinh-phat',
+    foundOrigin: 'TV247_DIRECT',
+  });
+  assert.equal(c4.severity, 'OK');
+
+  const c5 = evaluateEntityEmailCoherence({
+    email: 'nguyenvanan1980@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH dệt nhuộm Thịnh Phát',
+    cleanCompanyDomain: 'detnhuomthinhphat.com',
+    foundOnUrl: 'https://detnhuomthinhphat.com/lien-he',
+    foundOrigin: 'COMPANY_WEBSITE',
+  });
+  assert.equal(c5.severity, 'OK');
+  assert.equal(c5.auditBucket, 'LOCAL_MATCH_OK');
+
+  // 6 real user examples verification
+  const real1 = evaluateEntityEmailCoherence({
+    email: 'mtvhoathao@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH MTV HOA THAO',
+    foundOnUrl: 'https://hosocongty.vn/cong-ty-tnhh-mtv-hoa-thao',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real1.auditBucket, 'LOCAL_MATCH_OK', 'mtvhoathao phai khop MTV HOA THAO');
+
+  const real2 = evaluateEntityEmailCoherence({
+    email: 'quocham@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH Quốc Hâm',
+    foundOnUrl: 'https://masothue.com/quoc-ham',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real2.auditBucket, 'LOCAL_MATCH_OK', 'quocham phai khop Quoc Ham');
+
+  const real3 = evaluateEntityEmailCoherence({
+    email: 'qcqatest.sieuviet@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Tuyển Nhân Viên Kho',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real3.auditBucket, 'CONFIRMED_JUNK', 'qcqatest.sieuviet phai vao CONFIRMED_JUNK');
+
+  const real4 = evaluateEntityEmailCoherence({
+    email: 'chenshijie2015@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH MTV HOA THAO',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real4.auditBucket, 'NEEDS_GOOGLE_CHECK', 'chenshijie2015 phai vao NEEDS_GOOGLE_CHECK');
+
+  const real5 = evaluateEntityEmailCoherence({
+    email: 'sonjonux.com@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công Ty TNHH Một Thành Viên Tường Danh Long An',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real5.auditBucket, 'NEEDS_GOOGLE_CHECK', 'sonjonux phai vao NEEDS_GOOGLE_CHECK');
+
+  const real6 = evaluateEntityEmailCoherence({
+    email: 'vkdthaisonduchoa@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'CÔNG TY TNHH TM SX DV SƠN ĐỨC',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real6.auditBucket, 'NEEDS_GOOGLE_CHECK', 'vkdthaisonduchoa phai vao NEEDS_GOOGLE_CHECK');
+
+  const real7 = evaluateEntityEmailCoherence({
+    email: 'quangthanh.namson@gmail.com',
+    emailType: 'GMAIL',
+    emailDomain: 'gmail.com',
+    companyName: 'Công ty TNHH Bảo hộ lao động Nam Sơn',
+    foundOrigin: 'MULTI_MACHINE_IMPORT',
+  });
+  assert.equal(real7.auditBucket, 'LOCAL_MATCH_OK', 'quangthanh.namson phai khop Nam Son');
+
+  assert.equal(isValidRawGeminiApiKey('••••••••••••••••'), false, 'Masked dots key phai bi tu choi');
+  assert.equal(
+    isValidRawGeminiApiKey('AIza...mask*12345678901234567890123456'),
+    false,
+    'Key chua dau sao hoac ngan/ky tu la phai bi tu choi'
+  );
+  assert.equal(
+    isValidRawGeminiApiKey('AIzaSyD123456789012345678901234567890'),
+    true,
+    'Key AIza hop le phai duoc chap nhan'
+  );
+  const resolvedMasked = await resolveValidGeminiApiKey('••••••••••••••••');
+  assert.ok(
+    ['DB', 'ENV', 'NONE'].includes(resolvedMasked.source),
+    'Khong duoc luu de chuoi masked len DB'
+  );
+
+  const searchPayload = buildGeminiGeneratePayload('test prompt', true) as {
+    tools?: unknown[];
+    generationConfig?: Record<string, unknown>;
+  };
+  assert.ok(Array.isArray(searchPayload.tools) && searchPayload.tools.length === 1);
+  assert.equal(
+    searchPayload.generationConfig?.responseMimeType,
+    undefined,
+    'Khong duoc gui responseMimeType khi bat google_search'
+  );
+
+  const semanticPayload = buildGeminiGeneratePayload('test prompt', false) as {
+    tools?: unknown[];
+    generationConfig?: Record<string, unknown>;
+  };
+  assert.equal(semanticPayload.tools, undefined);
+  assert.equal(semanticPayload.generationConfig?.responseMimeType, 'application/json');
+
+  const robustParsed = extractJsonArrayRobust<{ id: string; verdict: string; reason: string }>(
+    'Kết quả tìm kiếm [nguồn 1]:\n```json\n[{"id":"1","verdict":"VERIFIED_MATCH","reason":"ok"}]\n```'
+  );
+  assert.equal(robustParsed.length, 1);
+  assert.equal(robustParsed[0]?.verdict, 'VERIFIED_MATCH');
+
+  assert.equal(isRetiredOrUnsupportedModel('models/gemini-2.0-flash'), true);
+  assert.equal(isRetiredOrUnsupportedModel('gemini-1.5-pro'), true);
+  assert.equal(isRetiredOrUnsupportedModel('gemini-3.8-flash'), false);
+  assert.equal(isRetiredOrUnsupportedModel('gemini-2.5-flash'), false);
+  assert.ok(
+    rankGeminiModelScore('gemini-3.8-flash') > rankGeminiModelScore('gemini-2.5-flash'),
+    'gemini-3.8-flash phai xep hang cao hon gemini-2.5-flash'
+  );
+  assert.equal(
+    extractSuggestedModelFromError(
+      'This model models/gemini-2.0-flash is no longer available. Please update your code to use models/gemini-3.8-flash for the latest features and improvements.',
+      'gemini-2.0-flash'
+    ),
+    'gemini-3.8-flash'
+  );
+
+  const parsedFence = parseGeminiJsonSafely<{ results: Array<{ id: string; verdict: string }> }>({
+    candidates: [
+      {
+        content: {
+          parts: [
+            { text: 'Kết quả đối chiếu Google:\n```json\n{"results":[{"id":"1","verdict":"VERIFIED_MATCH"}]}\n```' },
+          ],
+        },
+      },
+    ],
+  });
+  assert.equal(parsedFence.results[0]?.verdict, 'VERIFIED_MATCH');
+
+  for (const nonComp of [
+    'https://gmail.com',
+    'https://thuvienphapluat.vn/doanh-nghiep',
+    'https://masothue.com/110011',
+    'https://vnexpress.net/tin-tuc',
+    'https://sikido.vn',
+    'https://dangkykinhdoanh.gov.vn',
+  ]) {
+    const san = sanitizeOfficialCompanyWebsite(nonComp);
+    assert.equal(san.cleanDomain, null, `${nonComp} khong duoc phep coi la website cong ty`);
+  }
+
+  const mismatchCsv = Buffer.from(
+    [
+      '\uFEFFĐịa chỉ Email,Tên doanh nghiệp,Website doanh nghiệp,Trang nguồn tìm thấy',
+      'toasoan.mtcsth@gmail.com,Công ty TNHH dệt nhuộm Thịnh Phát,gmail.com,https://moitruong.net.vn',
+      'banbientap.thvpl@gmail.com,Công ty TNHH dệt nhuộm Thịnh Phát,thuvienphapluat.vn,https://thuvienphapluat.vn',
+      'lienhe.thinhphat9999@gmail.com,Công ty TNHH dệt nhuộm Thịnh Phát,https://detnhuomthinhphat.com,https://detnhuomthinhphat.com/lien-he',
+    ].join('\r\n'),
+    'utf8'
+  );
+  const importAuditPreview = await previewMultiMachineImport([
+    { fileName: 'test_mismatch_block.csv', buffer: mismatchCsv },
+  ]);
+  assert.equal(importAuditPreview.blockedMismatchCount, 2, 'Phai chan dung 2 dong toasoan & banbientap');
+  assert.equal(importAuditPreview.newTotal, 1, 'Phai giu lai 1 dong Gmail hop le');
+
+  const auditScan = await scanDatabaseMismatches();
+  const [afterAuditSites, afterAuditEmails] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(afterAuditSites, sitesBefore);
+  assert.equal(afterAuditEmails, emailsBefore);
+
+  console.log(
+    `9. PASS: Entity-Email Guard & Google Audit Dry-Run (${auditScan.totalScanned} Email -> CONFIRMED_JUNK=${auditScan.confirmedJunkCount}, NEEDS_GOOGLE_CHECK=${auditScan.needsGoogleCheckCount}, GOOGLE_VERIFIED=${auditScan.googleVerifiedCount}, GOOGLE_RENAME=${auditScan.googleRenameCount}, DB intact ${afterAuditSites}/${afterAuditEmails}).`
+  );
+  for (const sample of auditScan.confirmedJunkItems.slice(0, 6)) {
+    console.log(`   -> [CONFIRMED_JUNK] ${sample.email} | ${sample.companyName} | ${sample.reason}`);
+  }
+  for (const sample of auditScan.needsGoogleCheckItems.slice(0, 6)) {
+    console.log(`   -> [NEEDS_GOOGLE_CHECK] ${sample.email} | ${sample.companyName} | ${sample.reason}`);
+  }
+
+  console.log('\n=== TAT CA 9 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

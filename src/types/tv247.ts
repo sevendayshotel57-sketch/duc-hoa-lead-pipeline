@@ -173,6 +173,14 @@ export interface ImportPreviewSampleRow extends NormalizedImportRow {
   mergeAction: 'NEW' | 'UPGRADE' | 'SKIP';
 }
 
+export interface BlockedImportMismatchRow {
+  email: string;
+  companyName: string;
+  foundOnUrl: string;
+  reason: string;
+  sourceFileName: string;
+}
+
 export interface ImportPreviewReport {
   filesCount: number;
   sheetsRead: number;
@@ -180,6 +188,9 @@ export interface ImportPreviewReport {
   uniqueEmailsInUpload: number;
   intraFileMerged: number;
   invalidRowsSkipped: number;
+  blockedMismatchCount: number;
+  suspectMismatchCount: number;
+  blockedMismatchSamples: BlockedImportMismatchRow[];
   newTotal: number;
   newCorporate: number;
   newGmail: number;
@@ -204,6 +215,7 @@ export interface ImportCommitResult {
   sourceMachineName: string;
   filesCount: number;
   totalProcessed: number;
+  blockedMismatchCount: number;
   createdCount: number;
   createdCorporate: number;
   createdGmail: number;
@@ -224,6 +236,95 @@ export interface Tv247HealthStatus {
   latencyMs: number;
   pendingWebsitesCount: number;
   recommendation: string;
+}
+
+export type AuditMismatchCategory =
+  | 'CONFIRMED_JUNK'
+  | 'NEEDS_GOOGLE_CHECK'
+  | 'GOOGLE_VERIFIED_OK'
+  | 'GOOGLE_SUGGEST_RENAME'
+  | 'HARD_MISMATCH'
+  | 'CROSS_COMPANY_DUPLICATE'
+  | 'SUSPECT_CLUSTER';
+
+export interface AuditMismatchItem {
+  id: string;
+  email: string;
+  canonicalGmail: string;
+  emailType: string;
+  emailDomain: string;
+  companyName: string;
+  cleanDomain: string | null;
+  foundOrigin: string;
+  foundOnUrl: string;
+  verifyStatus: string;
+  auditStatus: string;
+  auditNote: string | null;
+  suggestedCompany: string | null;
+  category: AuditMismatchCategory;
+  reason: string;
+  ruleCode: string;
+}
+
+export interface QuarantineFileInfo {
+  fileName: string;
+  createdAt: string;
+  action: string;
+  recordCount: number;
+}
+
+export interface AuditScanReport {
+  totalScanned: number;
+  confirmedJunkCount: number;
+  needsGoogleCheckCount: number;
+  googleVerifiedCount: number;
+  googleRenameCount: number;
+  confirmedJunkIds: string[];
+  needsGoogleCheckIds: string[];
+  confirmedJunkItems: AuditMismatchItem[];
+  needsGoogleCheckItems: AuditMismatchItem[];
+  googleVerifiedItems: AuditMismatchItem[];
+  googleRenameItems: AuditMismatchItem[];
+  hardMismatchCount: number;
+  crossCompanyDuplicateCount: number;
+  suspectClusterCount: number;
+  totalFlagged: number;
+  hardMismatchIds: string[];
+  items: AuditMismatchItem[];
+  quarantineFiles: QuarantineFileInfo[];
+}
+
+export interface GeminiConfigStatus {
+  hasSavedKey: boolean;
+  hasKey: boolean;
+  keyPreview: string | null;
+  maskedKey: string | null;
+  source: 'DB' | 'ENV' | 'NONE';
+  preferredModel: string;
+  availableModels: string[];
+}
+
+export interface GoogleVerifyBatchResult {
+  ok: boolean;
+  rateLimited: boolean;
+  retryAfterSeconds: number;
+  partialProcessed: number;
+  processedCount: number;
+  verifiedOkCount: number;
+  suggestRenameCount: number;
+  confirmedJunkCount: number;
+  remainingNeedsCheck: number;
+  usedModel: string;
+  usedGroundingFallback: boolean;
+  logs: string[];
+}
+
+export interface AuditCleanupResult {
+  action: string;
+  affectedCount: number;
+  quarantineFileName: string | null;
+  restoredFromFile?: string;
+  message: string;
 }
 
 export type TurboEngineRunState =

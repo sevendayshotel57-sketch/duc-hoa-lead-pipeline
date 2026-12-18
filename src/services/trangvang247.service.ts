@@ -23,6 +23,7 @@ import {
   stripDecorativeEmoji,
   validateGoogleAccountPolicy,
 } from '@/lib/email-extractor';
+import { evaluateEntityEmailCoherence } from '@/lib/entity-email-guard';
 import { APP_FEATURES, PRIORITY_REGION_CODES } from '@/config/ui-config';
 
 const TV247_ORIGIN = 'https://trangvang247.com';
@@ -949,6 +950,17 @@ async function persistResolvedBusinesses(
       const norm = classifyAndNormalizeAnyEmail(item.raw);
       if (!norm.valid) continue;
 
+      const coherence = evaluateEntityEmailCoherence({
+        email: norm.email,
+        emailType: norm.emailType,
+        emailDomain: norm.emailDomain,
+        companyName: biz.companyName,
+        cleanCompanyDomain: biz.cleanDomain,
+        foundOnUrl: biz.tv247ListingUrl,
+        foundOrigin: 'TV247_DIRECT',
+      });
+      if (coherence.severity === 'HARD_MISMATCH') continue;
+
       const existingGm = await prisma.businessGmail.findUnique({
         where: { canonicalGmail: norm.canonicalKey },
         select: { id: true },
@@ -1373,6 +1385,18 @@ export async function streamHarvestTrangVang247ForTurbo(
                   for (const rawEmail of allTokens) {
                     const norm = classifyAndNormalizeAnyEmail(rawEmail);
                     if (!norm.valid || knownCanonicalGmails.has(norm.canonicalKey)) continue;
+
+                    const coherence = evaluateEntityEmailCoherence({
+                      email: norm.email,
+                      emailType: norm.emailType,
+                      emailDomain: norm.emailDomain,
+                      companyName: savedSite.companyName,
+                      cleanCompanyDomain: savedSite.cleanDomain,
+                      foundOnUrl: savedSite.tv247ListingUrl,
+                      foundOrigin: 'TV247_DIRECT',
+                    });
+                    if (coherence.severity === 'HARD_MISMATCH') continue;
+
                     knownCanonicalGmails.add(norm.canonicalKey);
                     try {
                       const createdEmail = await tx.businessGmail.create({

@@ -16,6 +16,7 @@ import {
   isDomainMatchOrSubdomain,
   type EmailType,
 } from '@/lib/email-extractor';
+import { evaluateEntityEmailCoherence } from '@/lib/entity-email-guard';
 import { APP_FEATURES } from '@/config/ui-config';
 
 export interface WebsiteBatchResult {
@@ -374,10 +375,25 @@ export class BufferedCrawlWriter {
 
   filterAgencyAndDedupeEmails(
     candidates: CrawledEmailEntry[],
-    cleanDomain: string | null
+    cleanDomain: string | null,
+    companyName?: string | null
   ): CrawledEmailEntry[] {
     const accepted: CrawledEmailEntry[] = [];
     for (const em of candidates) {
+      const coherence = evaluateEntityEmailCoherence({
+        email: em.email,
+        emailType: em.emailType,
+        emailDomain: em.emailDomain,
+        companyName,
+        cleanCompanyDomain: cleanDomain,
+        foundOnUrl: em.foundOnUrl,
+        foundOrigin: 'COMPANY_WEBSITE',
+      });
+      if (coherence.severity === 'HARD_MISMATCH') {
+        this.totalAgencyFiltered += 1;
+        continue;
+      }
+
       if (em.emailType === 'GMAIL' || !isDomainMatchOrSubdomain(em.emailDomain, cleanDomain)) {
         let domSet = this.agencyDomainCache.get(em.canonicalKey);
         if (!domSet) {
@@ -604,7 +620,8 @@ export async function crawlPendingWebsitesBatch(params: {
 
         const validAllEmails = writer.filterAgencyAndDedupeEmails(
           result.allEmails,
-          site.cleanDomain
+          site.cleanDomain,
+          site.companyName
         );
 
         const validGmails = validAllEmails.filter((e) => e.emailType === 'GMAIL');

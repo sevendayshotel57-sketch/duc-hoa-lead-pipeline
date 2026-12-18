@@ -84,18 +84,29 @@ model BusinessGmail {
   websiteUrl     String?
   foundOnUrl     String
   foundOrigin    String
-  verifyStatus   String    @default("UNVERIFIED")
-  verifyNote     String?
-  verifiedAt     DateTime?
-  createdAt      DateTime  @default(now())
+  verifyStatus     String    @default("UNVERIFIED")
+  verifyNote       String?
+  verifiedAt       DateTime?
+  auditStatus      String    @default("UNCHECKED")
+  auditNote        String?
+  suggestedCompany String?
+  auditedAt        DateTime?
+  createdAt        DateTime  @default(now())
 
   business BusinessSite @relation(fields: [businessId], references: [id], onDelete: Cascade)
   batch    ScrapeBatch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
 
   @@index([batchId])
   @@index([verifyStatus])
+  @@index([auditStatus])
   @@index([regionName])
   @@index([categoryName])
   @@index([emailType])
   @@index([emailDomain])
+}
+
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
 }

@@ -468,7 +468,8 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
 
       const validAllEmails = crawlWriter.filterAgencyAndDedupeEmails(
         result.allEmails,
-        site.cleanDomain
+        site.cleanDomain,
+        site.companyName
       );
       const validGmails = validAllEmails.filter((e) => e.emailType === 'GMAIL');
       const validCorpOrOther = validAllEmails.filter((e) => e.emailType !== 'GMAIL');
