@@ -63,6 +63,20 @@ import {
   commitMultiMachineImport,
   previewMultiMachineImport,
 } from '../src/services/import-merge.service';
+import {
+  ALL_PRESET_PINTEREST_KEYWORDS,
+  PINTEREST_KEYWORD_GROUPS,
+} from '../src/config/pinterest-keywords';
+import {
+  computeBufferSha256,
+  matchesAspectFilter,
+  readImageDimensionsFromBuffer,
+} from '../src/lib/image-dimensions';
+import {
+  buildPinimgUpgradeCandidates,
+  extractPinHashFromUrl,
+  resolveSafeImagePath,
+} from '../src/services/pinterest-scraper.service';
 import { scanDatabaseMismatches } from '../src/services/data-audit.service';
 import {
   buildGeminiGeneratePayload,
@@ -1503,7 +1517,140 @@ async function main() {
     `10. PASS: Multi-Source B2B (TVVN health=${liveTvvnHealth.status}/${liveTvvnHealth.statusCode}, VBC health=${liveCddnHealth.status}, VBC live preview=${liveCddnPreview.items.length} ho so, 0 footer leak, DB intact ${group10SitesCount}/${group10EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 10 NHOM NGHIEM THU DA DAT 100% ===');
+  // 11. Pinterest HD Downloader (35 Preset Keywords + /originals/ Upgrade Chain + Pure TS Binary Header Parser + Path Safety)
+  assert.equal(PINTEREST_KEYWORD_GROUPS.length, 3, 'Phai co dung 3 nhom tu khoa Pinterest');
+  assert.equal(PINTEREST_KEYWORD_GROUPS[0].id, 'POSTER_SOCIAL');
+  assert.equal(PINTEREST_KEYWORD_GROUPS[0].keywords.length, 15);
+  assert.equal(PINTEREST_KEYWORD_GROUPS[1].id, 'WARM_BEDROOM_BG');
+  assert.equal(PINTEREST_KEYWORD_GROUPS[1].keywords.length, 15);
+  assert.equal(PINTEREST_KEYWORD_GROUPS[2].id, 'MINIMAL_LINE_ICONS');
+  assert.equal(PINTEREST_KEYWORD_GROUPS[2].keywords.length, 5);
+  assert.equal(ALL_PRESET_PINTEREST_KEYWORDS.length, 35);
+  assert.equal(
+    new Set(ALL_PRESET_PINTEREST_KEYWORDS.map((k) => k.toLowerCase())).size,
+    35,
+    '35 tu khoa Pinterest phai duy nhat'
+  );
+
+  const upgraded = buildPinimgUpgradeCandidates(
+    'https://i.pinimg.com/236x/ab/cd/ef/12345abcde.jpg'
+  );
+  assert.deepEqual(upgraded, [
+    'https://i.pinimg.com/originals/ab/cd/ef/12345abcde.jpg',
+    'https://i.pinimg.com/originals/ab/cd/ef/12345abcde.png',
+    'https://i.pinimg.com/originals/ab/cd/ef/12345abcde.webp',
+    'https://i.pinimg.com/1200x/ab/cd/ef/12345abcde.jpg',
+    'https://i.pinimg.com/736x/ab/cd/ef/12345abcde.jpg',
+  ]);
+  assert.deepEqual(
+    buildPinimgUpgradeCandidates('https://i.pinimg.com/75x75_RS/ab/cd/ef/avatar.jpg'),
+    [],
+    'Phai bo qua anh avatar 75x75_RS'
+  );
+  assert.equal(
+    extractPinHashFromUrl('https://i.pinimg.com/474x/ab/cd/ef/12345ABCDE.png'),
+    '12345abcde'
+  );
+
+  // Build minimal valid PNG header (1200x1600)
+  const pngHeader = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
+  pngHeader.writeUInt32BE(13, 8);
+  pngHeader.write('IHDR', 12, 'ascii');
+  pngHeader.writeUInt32BE(1200, 16);
+  pngHeader.writeUInt32BE(1600, 20);
+  assert.deepEqual(readImageDimensionsFromBuffer(pngHeader), {
+    width: 1200,
+    height: 1600,
+    format: 'png',
+  });
+
+  // Build minimal valid JPEG header (SOI + SOF0 segment, 1920x1080)
+  const jpgHeader = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x11, 0x08,
+    0x04, 0x38, // height = 1080
+    0x07, 0x80, // width = 1920
+    0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+  ]);
+  assert.deepEqual(readImageDimensionsFromBuffer(jpgHeader), {
+    width: 1920,
+    height: 1080,
+    format: 'jpg',
+  });
+
+  // Build minimal valid WebP VP8X header (1080x1080)
+  const webpVp8x = Buffer.alloc(30);
+  webpVp8x.write('RIFF', 0, 'ascii');
+  webpVp8x.writeUInt32LE(22, 4);
+  webpVp8x.write('WEBP', 8, 'ascii');
+  webpVp8x.write('VP8X', 12, 'ascii');
+  webpVp8x.writeUInt32LE(10, 16);
+  // width-1 = 1079 (0x0437), height-1 = 1079 (0x0437)
+  webpVp8x[24] = 1079 & 0xff;
+  webpVp8x[25] = (1079 >> 8) & 0xff;
+  webpVp8x[26] = (1079 >> 16) & 0xff;
+  webpVp8x[27] = 1079 & 0xff;
+  webpVp8x[28] = (1079 >> 8) & 0xff;
+  webpVp8x[29] = (1079 >> 16) & 0xff;
+  assert.deepEqual(readImageDimensionsFromBuffer(webpVp8x), {
+    width: 1080,
+    height: 1080,
+    format: 'webp',
+  });
+
+  // Build minimal valid WebP VP8L header (800x1000)
+  const webpVp8l = Buffer.alloc(30);
+  webpVp8l.write('RIFF', 0, 'ascii');
+  webpVp8l.writeUInt32LE(22, 4);
+  webpVp8l.write('WEBP', 8, 'ascii');
+  webpVp8l.write('VP8L', 12, 'ascii');
+  webpVp8l.writeUInt32LE(10, 16);
+  webpVp8l[20] = 0x2f;
+  const packedBits = (800 - 1) | ((1000 - 1) << 14);
+  webpVp8l.writeUInt32LE(packedBits, 21);
+  assert.deepEqual(readImageDimensionsFromBuffer(webpVp8l), {
+    width: 800,
+    height: 1000,
+    format: 'webp',
+  });
+
+  const sampleSha = computeBufferSha256(pngHeader);
+  assert.equal(sampleSha.length, 64);
+  assert.equal(matchesAspectFilter(1200, 1600, 'PORTRAIT'), true);
+  assert.equal(matchesAspectFilter(1920, 1080, 'LANDSCAPE'), true);
+  assert.equal(matchesAspectFilter(1080, 1080, 'SQUARE'), true);
+  assert.equal(matchesAspectFilter(1200, 1600, 'LANDSCAPE'), false);
+  assert.equal(matchesAspectFilter(1200, 1600, 'ALL'), true);
+
+  const testRoot = path.resolve(process.cwd(), 'tmp-test-root');
+  assert.equal(
+    resolveSafeImagePath(testRoot, '..\\..\\windows\\win.ini'),
+    null,
+    'Phai chan path traversal'
+  );
+  assert.equal(
+    resolveSafeImagePath(testRoot, '01-hotel-promo-posters/bad.exe'),
+    null,
+    'Phai chan duoi file khong phai anh'
+  );
+  assert.ok(
+    resolveSafeImagePath(testRoot, '01-hotel-promo-posters/sample.jpg') !== null,
+    'Phai chap nhan duong dan anh hop le'
+  );
+
+  const [group11SitesCount, group11EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group11SitesCount, sitesBefore);
+  assert.equal(group11EmailsCount, emailsBefore);
+
+  console.log(
+    `11. PASS: Pinterest HD Downloader (35 keywords, /originals/ upgrade chain, PNG/JPEG/WebP binary parser, SHA-256, path-traversal guard, DB intact ${group11SitesCount}/${group11EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 11 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

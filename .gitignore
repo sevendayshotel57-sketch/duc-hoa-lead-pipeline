@@ -10,3 +10,5 @@ prisma/*.db-shm
 next-env.d.ts
 .chrome-observer-profile/
 backups/
+pinterest-downloads/
+Pinterest-Hotel-HD/

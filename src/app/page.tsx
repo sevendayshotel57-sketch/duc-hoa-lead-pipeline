@@ -14,8 +14,9 @@ import { FunnelHeader } from '@/components/FunnelHeader';
 import { DirectoryHarvestTab } from '@/components/DirectoryHarvestTab';
 import { CompaniesWebsiteTab } from '@/components/CompaniesWebsiteTab';
 import { LiveGmailsExportTab } from '@/components/LiveGmailsExportTab';
+import { PinterestDownloaderTab } from '@/components/PinterestDownloaderTab';
 
-type TabKey = 'harvest' | 'companies' | 'gmails';
+type TabKey = 'harvest' | 'companies' | 'gmails' | 'pinterest';
 
 const EMPTY_FUNNEL = {
   totalCompanies: 0,
@@ -210,7 +211,7 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* 3 Minimal Light Tabs */}
+        {/* 4 Minimal Light Tabs */}
         <nav className="mb-4 flex flex-wrap gap-2 border-b border-[#E2E8F0] pb-3">
           {(
             [
@@ -222,6 +223,10 @@ export default function HomePage() {
               {
                 key: 'gmails',
                 label: `${UI_CONFIG.tabs.gmails} (${funnel.totalGmailsCount})`,
+              },
+              {
+                key: 'pinterest',
+                label: UI_CONFIG.tabs.pinterest,
               },
             ] as const
           ).map((t) => {
@@ -300,6 +305,10 @@ export default function HomePage() {
             onRefreshDashboard={loadDashboard}
             onNotify={showNotice}
           />
+        )}
+
+        {activeTab === 'pinterest' && (
+          <PinterestDownloaderTab onNotify={showNotice} />
         )}
       </main>
     </div>
