@@ -542,6 +542,48 @@ export const UI_CONFIG = {
     rowCancelBtn: 'Hủy',
     rowDeleteBtn: 'Xóa dòng này',
   },
+  pmsExport: {
+    toggleBtn: 'Xuất Excel Chuẩn PMS 7Days (.xlsx)',
+    panelTitle: 'Xuất File Excel Chuẩn Mẫu Import PMS 7Days (pms.hotel7days.com)',
+    summaryLine:
+      'Sheet: "Danh sách Email" | 4 cột: Email * - Họ tên - Số điện thoại - Loại trừ (false)',
+    nameModeLabel: 'Chế độ cột Họ tên:',
+    nameModeOptions: [
+      { code: 'COMPANY_FULL', label: 'Tên doanh nghiệp đầy đủ' },
+      { code: 'COMPANY_SHORT', label: 'Tên công ty rút gọn' },
+      { code: 'BLANK', label: 'Để trống' },
+    ],
+    safetyTierLabel: 'Mức lọc an toàn gửi mail:',
+    safetyTierOptions: [
+      {
+        code: 'LIVE_AND_VALID_MX',
+        label: 'Email Sống 250 OK + Tên miền MX hợp lệ (Khuyên dùng)',
+      },
+      { code: 'STRICT_LIVE_ONLY', label: 'Chỉ Email Sống 250 OK' },
+    ],
+    chunkSizeLabel: 'Kích thước chia lô gửi:',
+    chunkSizeOptions: [
+      { value: 0, label: 'Xuất tất cả 1 file' },
+      { value: 200, label: '200 email / lô' },
+      { value: 500, label: '500 email / lô' },
+      { value: 1000, label: '1.000 email / lô' },
+      { value: 2000, label: '2.000 email / lô' },
+    ],
+    onlySelectedLabel: 'Chỉ xuất các dòng đang tích chọn',
+    chunkPageLabel: 'Chọn lô tải về:',
+    eligibleCountLabel: 'Tổng email đủ điều kiện:',
+    totalChunksLabel: 'Số lô dự kiến:',
+    calculatingLabel: 'Đang tính số lượng...',
+    downloadBtn: 'Tải Excel Chuẩn PMS (.xlsx)',
+    downloadingBtn: 'Đang tạo file Excel...',
+    quickChunkPrefix: 'Tải lô',
+    selectAllVisibleBtn: 'Chọn tất cả đang xem',
+    clearSelectedBtn: 'Bỏ chọn',
+    selectedBadgePrefix: 'Đã tích chọn:',
+    selectColLabel: 'Chọn',
+    noEligibleWarning: 'Không có email nào đạt bộ lọc an toàn hiện tại để xuất file PMS.',
+    downloadDoneMessage: 'Đã tải xuống file Excel chuẩn PMS 7Days thành công.',
+  },
   errors: {
     missingInput:
       'Vui lòng chọn ít nhất 1 Khu vực / Danh mục hoặc dán tối thiểu 1 URL danh bạ hợp lệ.',

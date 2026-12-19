@@ -1,7 +1,9 @@
-node_modules
-.next
-out
+node_modules/
+.next/
+out/
 .env
+.env.local
+.env.*.local
 prisma/*.db
 prisma/*.db-journal
 prisma/*.db-wal
@@ -10,3 +12,5 @@ prisma/*.db-shm
 next-env.d.ts
 .chrome-observer-profile/
 backups/
+*.bak
+quarantine-*.json

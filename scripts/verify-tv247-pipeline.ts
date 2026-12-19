@@ -50,9 +50,14 @@ import {
   SmtpLineReader,
   verifyGmailLiveStatus,
 } from '../src/services/gmail-verifier.service';
+import * as XLSX from 'xlsx';
 import {
+  buildPmsMarketingWorkbookFromRows,
   buildSimpleXlsxBuffer,
   executeBatchRollback,
+  exportPmsMarketingExcelBuffer,
+  formatRecipientNameForPms,
+  normalizePrimaryPhoneForPms,
 } from '../src/services/export-rollback.service';
 import {
   evaluateEntityEmailCoherence,
@@ -1503,7 +1508,121 @@ async function main() {
     `10. PASS: Multi-Source B2B (TVVN health=${liveTvvnHealth.status}/${liveTvvnHealth.statusCode}, VBC health=${liveCddnHealth.status}, VBC live preview=${liveCddnPreview.items.length} ho so, 0 footer leak, DB intact ${group10SitesCount}/${group10EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 10 NHOM NGHIEM THU DA DAT 100% ===');
+  // 11. PMS 7Days Marketing Excel Export (Sheet Name, Exact 4 Headers, String Cells, Phone Normalize, Short Name, Dedupe & Chunking)
+  assert.equal(normalizePrimaryPhoneForPms('0272 377 8899 / +84 901.234.567'), '0901234567');
+  assert.equal(normalizePrimaryPhoneForPms('84912345678'), '0912345678');
+  assert.equal(normalizePrimaryPhoneForPms('(028) 3812-3456'), '02838123456');
+  assert.equal(normalizePrimaryPhoneForPms('1900 1234'), '19001234');
+  assert.equal(normalizePrimaryPhoneForPms('-'), '');
+
+  assert.equal(
+    formatRecipientNameForPms('Chưa rõ tên đơn vị...', null, 'COMPANY_FULL'),
+    ''
+  );
+  assert.equal(
+    formatRecipientNameForPms('Tuyển Nhân Viên Kho', null, 'COMPANY_FULL'),
+    ''
+  );
+  assert.equal(
+    formatRecipientNameForPms('Tên cũ', 'Công ty TNHH An Khang', 'COMPANY_FULL'),
+    'Công ty TNHH An Khang'
+  );
+  assert.equal(
+    formatRecipientNameForPms(
+      'CÔNG TY TNHH THƯƠNG MẠI DỊCH VỤ SẢN XUẤT AN KHANG',
+      null,
+      'COMPANY_SHORT'
+    ),
+    'Công ty An Khang'
+  );
+  assert.equal(
+    formatRecipientNameForPms('Công ty TNHH An Khang', null, 'BLANK'),
+    ''
+  );
+
+  const samplePmsRows = [
+    {
+      email: '  Sales@AnKhang.VN ',
+      companyName: 'CÔNG TY TNHH THƯƠNG MẠI DỊCH VỤ SẢN XUẤT AN KHANG',
+      suggestedCompany: null,
+      phone: '0272 377 8899 / +84 901.234.567',
+    },
+    {
+      email: 'sales@ankhang.vn',
+      companyName: 'Duplicate Email Row',
+      suggestedCompany: null,
+      phone: '0988776655',
+    },
+    {
+      email: 'hr@minhanh.com.vn',
+      companyName: 'Công ty TNHH Bao Bì Minh Anh',
+      suggestedCompany: null,
+      phone: '0912 345 678',
+    },
+  ];
+
+  const builtAll = buildPmsMarketingWorkbookFromRows(samplePmsRows, {
+    recipientNameMode: 'COMPANY_SHORT',
+  });
+  assert.equal(builtAll.totalEligible, 2, 'Phai khu trung lap email cung chu thuong');
+  assert.equal(builtAll.exportedRows, 2);
+
+  const wbAll = XLSX.read(builtAll.buffer, { type: 'buffer' });
+  assert.deepEqual(wbAll.SheetNames, ['Danh sách Email']);
+  const wsAll = wbAll.Sheets['Danh sách Email'];
+  assert.equal(wsAll['A1']?.v, 'Email *');
+  assert.equal(wsAll['B1']?.v, 'Họ tên');
+  assert.equal(wsAll['C1']?.v, 'Số điện thoại');
+  assert.equal(wsAll['D1']?.v, 'Loại trừ (true/false)');
+
+  assert.equal(wsAll['A2']?.t, 's');
+  assert.equal(wsAll['A2']?.v, 'sales@ankhang.vn');
+  assert.equal(wsAll['B2']?.v, 'Công ty An Khang');
+  assert.equal(wsAll['C2']?.t, 's');
+  assert.equal(wsAll['C2']?.v, '0901234567');
+  assert.equal(wsAll['D2']?.t, 's');
+  assert.equal(wsAll['D2']?.v, 'false');
+
+  const chunk1 = buildPmsMarketingWorkbookFromRows(samplePmsRows, {
+    chunkSize: 1,
+    chunkPage: 1,
+  });
+  const chunk2 = buildPmsMarketingWorkbookFromRows(samplePmsRows, {
+    chunkSize: 1,
+    chunkPage: 2,
+  });
+  assert.equal(chunk1.totalChunks, 2);
+  const wsC1 = XLSX.read(chunk1.buffer, { type: 'buffer' }).Sheets['Danh sách Email'];
+  const wsC2 = XLSX.read(chunk2.buffer, { type: 'buffer' }).Sheets['Danh sách Email'];
+  assert.equal(wsC1['A2']?.v, 'sales@ankhang.vn');
+  assert.equal(wsC2['A2']?.v, 'hr@minhanh.com.vn');
+
+  const livePmsExport = await exportPmsMarketingExcelBuffer(
+    {},
+    { pmsSafetyTier: 'LIVE_AND_VALID_MX', chunkSize: 200, chunkPage: 1 }
+  );
+  assert.ok(livePmsExport.filename.startsWith('pms-7days-emails-'));
+  assert.ok(livePmsExport.filename.endsWith('.xlsx'));
+  const liveWb = XLSX.read(livePmsExport.buffer, { type: 'buffer' });
+  assert.deepEqual(liveWb.SheetNames, ['Danh sách Email']);
+  const liveWs = liveWb.Sheets['Danh sách Email'];
+  assert.equal(liveWs['A1']?.v, 'Email *');
+  assert.equal(liveWs['B1']?.v, 'Họ tên');
+  assert.equal(liveWs['C1']?.v, 'Số điện thoại');
+  assert.equal(liveWs['D1']?.v, 'Loại trừ (true/false)');
+
+  const [group11SitesCount, group11EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group11SitesCount, sitesBefore);
+  assert.equal(group11EmailsCount, emailsBefore);
+
+  console.log(
+    `11. PASS: PMS 7Days Excel Export (sheet="Danh sách Email", 4 exact headers, string phone/false, dedupe/chunk OK, live eligible=${livePmsExport.totalEligible}, DB intact ${group11SitesCount}/${group11EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 11 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

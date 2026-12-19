@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { APP_FEATURES, UI_CONFIG } from '@/config/ui-config';
 import type {
   AuditCleanupResult,
@@ -14,6 +14,9 @@ import type {
   GoogleVerifyBatchResult,
   ImportCommitResult,
   ImportPreviewReport,
+  PmsExportPreviewSummary,
+  PmsRecipientNameMode,
+  PmsSafetyTier,
   ScrapeBatchData,
 } from '@/types/tv247';
 import {
@@ -135,6 +138,136 @@ export function LiveGmailsExportTab({
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
   const [editingCompanyName, setEditingCompanyName] = useState('');
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
+
+  // PMS 7Days Marketing Excel Export state
+  const [showPmsExportPanel, setShowPmsExportPanel] = useState(false);
+  const [pmsNameMode, setPmsNameMode] = useState<PmsRecipientNameMode>('COMPANY_FULL');
+  const [pmsSafetyTier, setPmsSafetyTier] = useState<PmsSafetyTier>('LIVE_AND_VALID_MX');
+  const [pmsChunkSize, setPmsChunkSize] = useState<number>(0);
+  const [pmsChunkPage, setPmsChunkPage] = useState<number>(1);
+  const [pmsOnlySelected, setPmsOnlySelected] = useState(false);
+  const [selectedEmailIds, setSelectedEmailIds] = useState<string[]>([]);
+  const [pmsPreview, setPmsPreview] = useState<PmsExportPreviewSummary | null>(null);
+  const [pmsPreviewLoading, setPmsPreviewLoading] = useState(false);
+  const [pmsExporting, setPmsExporting] = useState(false);
+
+  const fetchPmsPreview = useCallback(async () => {
+    setPmsPreviewLoading(true);
+    try {
+      const res = await fetch('/api/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: 'pms_xlsx',
+          preview: true,
+          emailType: emailTypeFilter,
+          regionName: regionFilter,
+          categoryName: categoryFilter,
+          statusMode,
+          origin: originFilter,
+          q: searchQuery,
+          recipientNameMode: pmsNameMode,
+          pmsSafetyTier,
+          chunkSize: pmsChunkSize,
+          selectedIds:
+            pmsOnlySelected && selectedEmailIds.length > 0 ? selectedEmailIds : undefined,
+        }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as PmsExportPreviewSummary;
+      setPmsPreview(data);
+      setPmsChunkPage((prev) => Math.min(Math.max(1, prev), Math.max(1, data.totalChunks)));
+    } catch {
+      // Ignore transient preview error
+    } finally {
+      setPmsPreviewLoading(false);
+    }
+  }, [
+    categoryFilter,
+    emailTypeFilter,
+    originFilter,
+    pmsChunkSize,
+    pmsNameMode,
+    pmsOnlySelected,
+    pmsSafetyTier,
+    regionFilter,
+    searchQuery,
+    selectedEmailIds,
+    statusMode,
+  ]);
+
+  useEffect(() => {
+    if (!showPmsExportPanel) return;
+    void fetchPmsPreview();
+  }, [showPmsExportPanel, fetchPmsPreview]);
+
+  const toggleEmailSelection = (id: string) => {
+    setSelectedEmailIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    const visibleIds = gmails.map((g) => g.id);
+    if (visibleIds.length === 0) return;
+    const allSelected = visibleIds.every((id) => selectedEmailIds.includes(id));
+    if (allSelected) {
+      setSelectedEmailIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+    } else {
+      setSelectedEmailIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    }
+  };
+
+  const handleDownloadPmsExcel = async (targetPage?: number) => {
+    setPmsExporting(true);
+    try {
+      const pageToUse = targetPage ?? pmsChunkPage;
+      const res = await fetch('/api/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: 'pms_xlsx',
+          preview: false,
+          emailType: emailTypeFilter,
+          regionName: regionFilter,
+          categoryName: categoryFilter,
+          statusMode,
+          origin: originFilter,
+          q: searchQuery,
+          recipientNameMode: pmsNameMode,
+          pmsSafetyTier,
+          chunkSize: pmsChunkSize,
+          chunkPage: pageToUse,
+          selectedIds:
+            pmsOnlySelected && selectedEmailIds.length > 0 ? selectedEmailIds : undefined,
+        }),
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || UI_CONFIG.errors.genericError);
+      }
+      const rowCount = Number(res.headers.get('X-Export-Row-Count') || '0');
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = disp.match(/filename="([^"]+)"/i);
+      const filename = fnMatch ? fnMatch[1] : `pms-7days-emails-lo${pageToUse}.xlsx`;
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      onNotify('success', `${UI_CONFIG.pmsExport.downloadDoneMessage} (${filename} | ${rowCount} dòng)`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setPmsExporting(false);
+    }
+  };
 
   const handleCopyAll = async () => {
     const list = gmails.map((g) => g.email).join('\n');
@@ -776,8 +909,201 @@ export function LiveGmailsExportTab({
               <DownloadIcon className="h-4 w-4" />
               <span>{UI_CONFIG.gmails.exportXlsxBtn}</span>
             </a>
+
+            <button
+              type="button"
+              onClick={() => setShowPmsExportPanel((v) => !v)}
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                showPmsExportPanel
+                  ? 'border-amber-700 bg-amber-700 text-white'
+                  : 'border-amber-500 bg-amber-50 text-amber-950 hover:bg-amber-100'
+              }`}
+            >
+              <DownloadIcon className="h-4 w-4" />
+              <span>{UI_CONFIG.pmsExport.toggleBtn}</span>
+            </button>
           </div>
         </div>
+
+        {/* Collapsible PMS 7Days Marketing Excel Export Panel */}
+        {showPmsExportPanel && (
+          <div className="mt-4 space-y-3 rounded-xl border border-amber-300 bg-amber-50/40 p-4">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <h3 className="text-sm font-bold text-[#0F172A]">
+                {UI_CONFIG.pmsExport.panelTitle}
+              </h3>
+              <span className="rounded-md border border-amber-300 bg-[#FDE68A]/70 px-2.5 py-1 text-[11px] font-semibold text-[#0F172A]">
+                {UI_CONFIG.pmsExport.summaryLine}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  {UI_CONFIG.pmsExport.nameModeLabel}
+                </label>
+                <select
+                  value={pmsNameMode}
+                  onChange={(e) => setPmsNameMode(e.target.value as PmsRecipientNameMode)}
+                  className="min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+                >
+                  {UI_CONFIG.pmsExport.nameModeOptions.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  {UI_CONFIG.pmsExport.safetyTierLabel}
+                </label>
+                <select
+                  value={pmsSafetyTier}
+                  onChange={(e) => setPmsSafetyTier(e.target.value as PmsSafetyTier)}
+                  className="min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+                >
+                  {UI_CONFIG.pmsExport.safetyTierOptions.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  {UI_CONFIG.pmsExport.chunkSizeLabel}
+                </label>
+                <select
+                  value={pmsChunkSize}
+                  onChange={(e) => {
+                    setPmsChunkSize(Number(e.target.value));
+                    setPmsChunkPage(1);
+                  }}
+                  className="min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+                >
+                  {UI_CONFIG.pmsExport.chunkSizeOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3 border-t border-amber-200 pt-3 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
+                <span>
+                  {UI_CONFIG.pmsExport.eligibleCountLabel}{' '}
+                  <strong className="text-[#0F172A]">
+                    {pmsPreviewLoading
+                      ? UI_CONFIG.pmsExport.calculatingLabel
+                      : pmsPreview?.totalEligible ?? 0}
+                  </strong>
+                </span>
+
+                {pmsChunkSize > 0 && (
+                  <span>
+                    {UI_CONFIG.pmsExport.totalChunksLabel}{' '}
+                    <strong className="text-[#1D4ED8]">{pmsPreview?.totalChunks ?? 1}</strong>
+                  </span>
+                )}
+
+                {selectedEmailIds.length > 0 && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[#0F172A]">
+                    <input
+                      type="checkbox"
+                      checked={pmsOnlySelected}
+                      onChange={(e) => setPmsOnlySelected(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-[#1D4ED8]"
+                    />
+                    <span>
+                      {UI_CONFIG.pmsExport.onlySelectedLabel} ({selectedEmailIds.length})
+                    </span>
+                  </label>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {pmsChunkSize > 0 && (pmsPreview?.totalChunks ?? 1) > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-semibold text-slate-700">
+                      {UI_CONFIG.pmsExport.chunkPageLabel}
+                    </span>
+                    <select
+                      value={pmsChunkPage}
+                      onChange={(e) => setPmsChunkPage(Number(e.target.value))}
+                      className="min-h-[42px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-base font-semibold text-[#0F172A] sm:text-xs"
+                    >
+                      {Array.from(
+                        { length: pmsPreview?.totalChunks ?? 1 },
+                        (_, idx) => idx + 1
+                      ).map((pageNum) => (
+                        <option key={pageNum} value={pageNum}>
+                          Lô {pageNum} / {pmsPreview?.totalChunks ?? 1}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={
+                    pmsExporting ||
+                    pmsPreviewLoading ||
+                    (pmsPreview !== null && pmsPreview.totalEligible === 0)
+                  }
+                  onClick={() => void handleDownloadPmsExcel()}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <DownloadIcon className="h-4 w-4" />
+                  <span>
+                    {pmsExporting
+                      ? UI_CONFIG.pmsExport.downloadingBtn
+                      : pmsChunkSize > 0
+                        ? `${UI_CONFIG.pmsExport.quickChunkPrefix} ${pmsChunkPage} (.xlsx)`
+                        : UI_CONFIG.pmsExport.downloadBtn}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {pmsPreview !== null && pmsPreview.totalEligible === 0 && (
+              <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
+                {UI_CONFIG.pmsExport.noEligibleWarning}
+              </p>
+            )}
+
+            {pmsChunkSize > 0 && (pmsPreview?.totalChunks ?? 1) > 1 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {Array.from(
+                  { length: Math.min(12, pmsPreview?.totalChunks ?? 1) },
+                  (_, idx) => idx + 1
+                ).map((chunkNum) => (
+                  <button
+                    key={chunkNum}
+                    type="button"
+                    disabled={pmsExporting}
+                    onClick={() => {
+                      setPmsChunkPage(chunkNum);
+                      void handleDownloadPmsExcel(chunkNum);
+                    }}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                      chunkNum === pmsChunkPage
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-slate-50'
+                    }`}
+                  >
+                    {`${UI_CONFIG.pmsExport.quickChunkPrefix} ${chunkNum}`}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Multi-Machine Excel / CSV Smart Merge Panel */}
         {showImportPanel && (
@@ -1679,15 +2005,57 @@ export function LiveGmailsExportTab({
         </div>
 
         {/* Unified Email Table */}
-        <div className="touch-scroll-x mt-4 overflow-x-auto">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={gmails.length === 0}
+              onClick={handleToggleSelectAllVisible}
+              className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 font-medium text-[#1D4ED8] hover:bg-slate-100 disabled:opacity-50"
+            >
+              {UI_CONFIG.pmsExport.selectAllVisibleBtn} ({gmails.length})
+            </button>
+            {selectedEmailIds.length > 0 && (
+              <>
+                <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-1 font-semibold text-[#1D4ED8]">
+                  {UI_CONFIG.pmsExport.selectedBadgePrefix} {selectedEmailIds.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedEmailIds([]);
+                    setPmsOnlySelected(false);
+                  }}
+                  className="rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  {UI_CONFIG.pmsExport.clearSelectedBtn}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="touch-scroll-x mt-2 overflow-x-auto">
           {gmails.length === 0 ? (
             <p className="rounded-lg border border-dashed border-[#E2E8F0] p-6 text-center text-sm text-slate-500">
               {UI_CONFIG.gmails.empty}
             </p>
           ) : (
-            <table className="w-full min-w-[860px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[900px] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
+                  <th className="w-10 px-2 py-2.5 font-semibold">
+                    <input
+                      type="checkbox"
+                      aria-label={UI_CONFIG.pmsExport.selectColLabel}
+                      checked={
+                        gmails.length > 0 &&
+                        gmails.every((g) => selectedEmailIds.includes(g.id))
+                      }
+                      onChange={handleToggleSelectAllVisible}
+                      className="h-4 w-4 rounded border-slate-300 text-[#1D4ED8]"
+                    />
+                  </th>
                   <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.gmail}</th>
                   <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.verify}</th>
                   <th className="px-3 py-2.5 font-semibold">{UI_CONFIG.gmails.cols.company}</th>
@@ -1717,6 +2085,14 @@ export function LiveGmailsExportTab({
 
                   return (
                     <tr key={g.id} className="align-top hover:bg-slate-50">
+                      <td className="px-2 py-3">
+                        <input
+                          type="checkbox"
+                          checked={selectedEmailIds.includes(g.id)}
+                          onChange={() => toggleEmailSelection(g.id)}
+                          className="h-4 w-4 rounded border-slate-300 text-[#1D4ED8]"
+                        />
+                      </td>
                       <td className="px-3 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span

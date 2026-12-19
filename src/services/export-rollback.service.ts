@@ -3,7 +3,13 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { UI_CONFIG } from '@/config/ui-config';
 
-import type { GmailFoundOriginFilter } from '@/types/tv247';
+import type {
+  GmailFoundOriginFilter,
+  PmsExportOptions,
+  PmsExportPreviewSummary,
+  PmsRecipientNameMode,
+  PmsSafetyTier,
+} from '@/types/tv247';
 
 export interface GmailExportFilter {
   emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
@@ -172,7 +178,22 @@ function buildMinimalZip(entries: Array<{ name: string; data: Buffer }>): Buffer
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
-export function buildSimpleXlsxBuffer(headers: string[], rows: string[][]): Buffer {
+export interface SimpleXlsxOptions {
+  sheetName?: string;
+  colWidths?: number[];
+  headerFillRgb?: string;
+  headerFontRgb?: string;
+}
+
+export function buildSimpleXlsxBuffer(
+  headers: string[],
+  rows: string[][],
+  options?: SimpleXlsxOptions
+): Buffer {
+  const sheetName = escapeXml(options?.sheetName || 'Gmail Doanh Nghiep');
+  const headerFillRgb = options?.headerFillRgb || 'FF1D4ED8';
+  const headerFontRgb = options?.headerFontRgb || 'FFFFFFFF';
+
   const allRows = [headers, ...rows];
   const sheetRowsXml = allRows
     .map((cells, rIdx) => {
@@ -189,23 +210,34 @@ export function buildSimpleXlsxBuffer(headers: string[], rows: string[][]): Buff
     })
     .join('');
 
+  const colsXml =
+    options?.colWidths && options.colWidths.length > 0
+      ? `<cols>${options.colWidths
+          .map(
+            (w, idx) =>
+              `<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"/>`
+          )
+          .join('')}</cols>`
+      : '';
+
   const sheetXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
     `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` +
+    colsXml +
     `<sheetData>${sheetRowsXml}</sheetData>` +
     `</worksheet>`;
 
   const workbookXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-    `<sheets><sheet name="Gmail Doanh Nghiep" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+    `<sheets><sheet name="${sheetName}" sheetId="1" r:id="rId1"/></sheets></workbook>`;
 
   const stylesXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-    `<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>` +
-    `<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1D4ED8"/></patternFill></fill></fills>` +
+    `<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="${headerFontRgb}"/><name val="Calibri"/></font></fonts>` +
+    `<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="${headerFillRgb}"/></patternFill></fill></fills>` +
     `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>` +
     `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
     `<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>` +
@@ -320,6 +352,362 @@ export async function generateGmailsExportBuffer(
     filename: `trangvang247-emails${typeTag}-${dateTag}.csv`,
     contentType: 'text/csv; charset=utf-8',
     totalRows: rows.length,
+  };
+}
+
+const PMS_EMAIL_SHEET_NAME = 'Danh sách Email';
+const PMS_EMAIL_HEADERS = ['Email *', 'Họ tên', 'Số điện thoại', 'Loại trừ (true/false)'];
+const PMS_EMAIL_COL_WIDTHS = [32, 26, 18, 22];
+const PMS_EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
+const PMS_MOBILE_REGEX = /^0(?:3|5|7|8|9)\d{8}$/;
+const PMS_HOTLINE_REGEX = /^1[89]00\d{4,6}$/;
+const PMS_LANDLINE_OR_PHONE_REGEX = /^0\d{8,10}$/;
+const PMS_JUNK_COMPANY_REGEX =
+  /^(?:chưa\s*rõ|chưa\s*xác\s*định|không\s*rõ|unknown|n\/a|tuyển\s*(?:dụng|nhân\s*viên|gấp|kỹ\s*sư|kế\s*toán|công\s*nhân))/i;
+
+const PMS_LEGAL_PREFIX_REGEX =
+  /^(?:công\s*ty\s*(?:trách\s*nhiệm\s*hữu\s*hạn\s*(?:một\s*thành\s*viên)?|tnhh\s*(?:một\s*thành\s*viên|mtv)?|cổ\s*phần|cp)|cty\s*(?:tnhh\s*(?:mtv)?|cp)|doanh\s*nghiệp\s*tư\s*nhân|dntn|tập\s*đoàn|tổng\s*công\s*ty|hợp\s*tác\s*xã)\s*/i;
+
+const PMS_ACTIVITY_TOKEN_REGEX =
+  /^(?:thương\s*mại|tm|dịch\s*vụ|dv|sản\s*xuất|sx|xuất\s*nhập\s*khẩu|xnk|đầu\s*tư|xây\s*dựng|xd|kỹ\s*thuật|công\s*nghệ|phát\s*triển|vận\s*tải|quốc\s*tế|tổng\s*hợp|một\s*thành\s*viên|mtv)[\s\-&/,.]*/i;
+
+function slugifyRegionForFilename(regionName?: string): string {
+  const clean = (regionName || '').trim();
+  if (!clean || clean === 'ALL') return 'all';
+  const slug = clean
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug ? slug.slice(0, 32).replace(/-+$/g, '') : 'all';
+}
+
+function formatLocalTimestampForFilename(date: Date = new Date()): string {
+  const yyyy = String(date.getFullYear());
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const min = String(date.getMinutes()).padStart(2, '0');
+  return `${yyyy}${mm}${dd}-${hh}${min}`;
+}
+
+export function normalizePrimaryPhoneForPms(rawPhone?: string | null): string {
+  const raw = String(rawPhone || '').trim();
+  if (!raw || raw === '-') return '';
+
+  const segments = raw.split(/\s*(?:\/|\||;|,|\s-\s|\bhoặc\b|\bhoac\b|\bor\b)\s*/i);
+  const validCandidates: string[] = [];
+
+  for (const seg of segments) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+
+    // Keep digits and leading + only
+    const stripped = trimmed.replace(/[^\d+]/g, '');
+    let digits = stripped;
+
+    if (stripped.startsWith('+84')) {
+      const rest = stripped.slice(3).replace(/\D/g, '');
+      if (rest.length >= 9 && rest.length <= 10) {
+        digits = `0${rest}`;
+      } else {
+        digits = rest;
+      }
+    } else {
+      const onlyDigits = stripped.replace(/\D/g, '');
+      if (
+        onlyDigits.startsWith('84') &&
+        !onlyDigits.startsWith('840') &&
+        (onlyDigits.length === 11 || onlyDigits.length === 12)
+      ) {
+        digits = `0${onlyDigits.slice(2)}`;
+      } else {
+        digits = onlyDigits;
+      }
+    }
+
+    digits = digits.replace(/\D/g, '');
+
+    if (PMS_HOTLINE_REGEX.test(digits) || PMS_LANDLINE_OR_PHONE_REGEX.test(digits)) {
+      validCandidates.push(digits);
+    }
+  }
+
+  if (validCandidates.length === 0) return '';
+  const mobile = validCandidates.find((num) => PMS_MOBILE_REGEX.test(num));
+  return mobile || validCandidates[0];
+}
+
+function toVietnameseTitleCase(input: string, originalWasAllCaps: boolean): string {
+  return input
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => {
+      const isShortAsciiAcronym =
+        !originalWasAllCaps && /^[A-Z]{2,4}$/.test(word);
+      if (isShortAsciiAcronym) return word;
+      const lower = word.toLocaleLowerCase('vi-VN');
+      return lower.charAt(0).toLocaleUpperCase('vi-VN') + lower.slice(1);
+    })
+    .join(' ');
+}
+
+function isJunkOrPlaceholderCompanyName(name: string): boolean {
+  const clean = name.trim();
+  if (!clean || clean === '-') return true;
+  return PMS_JUNK_COMPANY_REGEX.test(clean);
+}
+
+export function formatRecipientNameForPms(
+  companyName?: string | null,
+  suggestedCompany?: string | null,
+  mode: PmsRecipientNameMode = 'COMPANY_FULL',
+  fallbackName = ''
+): string {
+  if (mode === 'BLANK') return '';
+
+  const suggested = String(suggestedCompany || '').replace(/\s+/g, ' ').trim();
+  const primary = String(companyName || '').replace(/\s+/g, ' ').trim();
+  const fallback = String(fallbackName || '').replace(/\s+/g, ' ').trim();
+
+  let chosen = '';
+  if (suggested && !isJunkOrPlaceholderCompanyName(suggested)) {
+    chosen = suggested;
+  } else if (primary && !isJunkOrPlaceholderCompanyName(primary)) {
+    chosen = primary;
+  } else if (fallback) {
+    chosen = fallback;
+  }
+
+  if (!chosen) return '';
+  if (mode === 'COMPANY_FULL') return chosen;
+
+  const originalWasAllCaps = chosen === chosen.toLocaleUpperCase('vi-VN');
+  let core = chosen;
+
+  const matchedLegalPrefix = PMS_LEGAL_PREFIX_REGEX.test(core);
+  if (matchedLegalPrefix) {
+    core = core.replace(PMS_LEGAL_PREFIX_REGEX, '').trim();
+    // Strip chained business-activity descriptors right after legal prefix
+    let guard = 0;
+    while (guard < 8 && PMS_ACTIVITY_TOKEN_REGEX.test(core)) {
+      const next = core.replace(PMS_ACTIVITY_TOKEN_REGEX, '').trim();
+      if (next.length < 2) break;
+      core = next;
+      guard += 1;
+    }
+  }
+
+  core = core.replace(/^[\-&/,.:\s]+/, '').trim();
+  if (core.length < 2) {
+    return toVietnameseTitleCase(chosen, originalWasAllCaps);
+  }
+
+  const titled = toVietnameseTitleCase(core, originalWasAllCaps);
+  if (matchedLegalPrefix && !/^công\s*ty\b/i.test(titled)) {
+    return `Công ty ${titled}`;
+  }
+  return titled;
+}
+
+export function buildPmsExportWhereClause(
+  filter: GmailExportFilter,
+  pmsOptions: PmsExportOptions = {}
+): Prisma.BusinessGmailWhereInput {
+  const andConditions: Prisma.BusinessGmailWhereInput[] = [];
+
+  if (filter.emailType && filter.emailType !== 'ALL') {
+    andConditions.push({ emailType: filter.emailType });
+  }
+  if (filter.regionName && filter.regionName !== 'ALL') {
+    andConditions.push({ regionName: filter.regionName });
+  }
+  if (filter.categoryName && filter.categoryName !== 'ALL') {
+    andConditions.push({ categoryName: filter.categoryName });
+  }
+  if (filter.origin && filter.origin !== 'ALL') {
+    andConditions.push({ foundOrigin: filter.origin });
+  }
+
+  if (pmsOptions.selectedIds && pmsOptions.selectedIds.length > 0) {
+    andConditions.push({ id: { in: pmsOptions.selectedIds } });
+  }
+
+  // Always protect sending reputation: exclude confirmed dead / invalid / junk rows
+  andConditions.push({
+    verifyStatus: { notIn: ['DEAD', 'DEAD_550', 'INVALID_SYNTAX', 'NO_MX'] },
+  });
+  andConditions.push({ auditStatus: { not: 'CONFIRMED_JUNK' } });
+
+  const tier: PmsSafetyTier = pmsOptions.pmsSafetyTier || 'LIVE_AND_VALID_MX';
+  if (tier === 'STRICT_LIVE_ONLY') {
+    andConditions.push({ verifyStatus: 'LIVE' });
+  } else {
+    andConditions.push({
+      verifyStatus: { in: ['LIVE', 'SYNTAX_MX_OK', 'TEMP_DEFERRED', 'CATCH_ALL'] },
+    });
+  }
+
+  const q = filter.q?.trim();
+  if (q) {
+    andConditions.push({
+      OR: [
+        { email: { contains: q } },
+        { emailDomain: { contains: q } },
+        { companyName: { contains: q } },
+        { regionName: { contains: q } },
+        { categoryName: { contains: q } },
+        { phone: { contains: q } },
+        { address: { contains: q } },
+        { websiteUrl: { contains: q } },
+      ],
+    });
+  }
+
+  return andConditions.length > 0 ? { AND: andConditions } : {};
+}
+
+export interface PmsExportRowInput {
+  email: string;
+  companyName: string;
+  suggestedCompany?: string | null;
+  phone?: string | null;
+}
+
+export function buildPmsMarketingWorkbookFromRows(
+  records: PmsExportRowInput[],
+  pmsOptions: PmsExportOptions = {}
+): {
+  buffer: Buffer;
+  totalEligible: number;
+  totalChunks: number;
+  chunkPage: number;
+  exportedRows: number;
+} {
+  const mode: PmsRecipientNameMode = pmsOptions.recipientNameMode || 'COMPANY_FULL';
+  const fallbackName = pmsOptions.fallbackName || '';
+
+  const seenEmails = new Set<string>();
+  const dedupedRows: Array<[string, string, string, string]> = [];
+
+  for (const r of records) {
+    const normalizedEmail = String(r.email || '').trim().toLowerCase();
+    if (!PMS_EMAIL_REGEX.test(normalizedEmail)) continue;
+    if (seenEmails.has(normalizedEmail)) continue;
+    seenEmails.add(normalizedEmail);
+
+    const recipientName = formatRecipientNameForPms(
+      r.companyName,
+      r.suggestedCompany,
+      mode,
+      fallbackName
+    );
+    const normalizedPhone = normalizePrimaryPhoneForPms(r.phone);
+
+    // Column D MUST be exact lowercase string 'false'
+    dedupedRows.push([normalizedEmail, recipientName, normalizedPhone, 'false']);
+  }
+
+  const totalEligible = dedupedRows.length;
+  const rawChunkSize = Number(pmsOptions.chunkSize || 0);
+  const chunkSize = Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 0;
+  const totalChunks = chunkSize > 0 ? Math.max(1, Math.ceil(totalEligible / chunkSize)) : 1;
+  const rawPage = Number(pmsOptions.chunkPage || 1);
+  const chunkPage =
+    Number.isFinite(rawPage) && rawPage >= 1
+      ? Math.min(totalChunks, Math.floor(rawPage))
+      : 1;
+
+  const slicedRows =
+    chunkSize > 0
+      ? dedupedRows.slice((chunkPage - 1) * chunkSize, chunkPage * chunkSize)
+      : dedupedRows;
+
+  const buffer = buildSimpleXlsxBuffer(PMS_EMAIL_HEADERS, slicedRows, {
+    sheetName: PMS_EMAIL_SHEET_NAME,
+    colWidths: PMS_EMAIL_COL_WIDTHS,
+    headerFillRgb: 'FFFDE68A',
+    headerFontRgb: 'FF0F172A',
+  });
+
+  return {
+    buffer,
+    totalEligible,
+    totalChunks,
+    chunkPage,
+    exportedRows: slicedRows.length,
+  };
+}
+
+export async function previewPmsMarketingExportStats(
+  filter: GmailExportFilter,
+  pmsOptions: PmsExportOptions = {}
+): Promise<PmsExportPreviewSummary> {
+  const rows = await prisma.businessGmail.findMany({
+    where: buildPmsExportWhereClause(filter, pmsOptions),
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { email: true },
+  });
+
+  const seenEmails = new Set<string>();
+  for (const r of rows) {
+    const email = String(r.email || '').trim().toLowerCase();
+    if (!PMS_EMAIL_REGEX.test(email)) continue;
+    seenEmails.add(email);
+  }
+
+  const totalEligible = seenEmails.size;
+  const rawChunkSize = Number(pmsOptions.chunkSize || 0);
+  const chunkSize = Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 0;
+  const totalChunks = chunkSize > 0 ? Math.max(1, Math.ceil(totalEligible / chunkSize)) : 1;
+
+  return {
+    totalEligible,
+    totalChunks,
+    chunkSize,
+    regionSlug: slugifyRegionForFilename(filter.regionName),
+  };
+}
+
+export async function exportPmsMarketingExcelBuffer(
+  filter: GmailExportFilter,
+  pmsOptions: PmsExportOptions = {}
+): Promise<{
+  buffer: Buffer;
+  filename: string;
+  contentType: string;
+  totalRows: number;
+  totalEligible: number;
+  totalChunks: number;
+  chunkPage: number;
+}> {
+  const records = await prisma.businessGmail.findMany({
+    where: buildPmsExportWhereClause(filter, pmsOptions),
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: {
+      email: true,
+      companyName: true,
+      suggestedCompany: true,
+      phone: true,
+    },
+  });
+
+  const built = buildPmsMarketingWorkbookFromRows(records, pmsOptions);
+  const regionSlug = slugifyRegionForFilename(filter.regionName);
+  const stamp = formatLocalTimestampForFilename();
+
+  const filename = `pms-7days-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`;
+
+  return {
+    buffer: built.buffer,
+    filename,
+    contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    totalRows: built.exportedRows,
+    totalEligible: built.totalEligible,
+    totalChunks: built.totalChunks,
+    chunkPage: built.chunkPage,
   };
 }
 

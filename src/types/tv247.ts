@@ -424,3 +424,23 @@ export interface TurboEngineStatus {
   errorMessage: string | null;
   logs: string[];
 }
+
+export type PmsRecipientNameMode = 'COMPANY_FULL' | 'COMPANY_SHORT' | 'BLANK';
+
+export type PmsSafetyTier = 'LIVE_AND_VALID_MX' | 'STRICT_LIVE_ONLY';
+
+export interface PmsExportOptions {
+  recipientNameMode?: PmsRecipientNameMode;
+  pmsSafetyTier?: PmsSafetyTier;
+  chunkSize?: number;
+  chunkPage?: number;
+  selectedIds?: string[];
+  fallbackName?: string;
+}
+
+export interface PmsExportPreviewSummary {
+  totalEligible: number;
+  totalChunks: number;
+  chunkSize: number;
+  regionSlug: string;
+}
