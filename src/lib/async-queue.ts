@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import zlib from 'node:zlib';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
 
 if (!process.env.UV_THREADPOOL_SIZE) {
   process.env.UV_THREADPOOL_SIZE = '16';
@@ -651,6 +652,8 @@ const DIRECTORY_HOST_SUFFIXES = [
   'trangvang247.com',
   'trangvangvietnam.com',
   'congdongdoanhnghiep.vn',
+  'dichvucong.online.gov.vn',
+  'online.gov.vn',
 ] as const;
 
 export function isProtectedDirectoryHost(hostname: string): boolean {
@@ -1582,6 +1585,7 @@ const globalForTv247Gate = globalThis as unknown as {
   __tv247OriginGate?: Tv247OriginGate;
   __tvvnOriginGate?: Tv247OriginGate;
   __cddnAuthOriginGate?: Tv247OriginGate;
+  __onlineGovOriginGate?: Tv247OriginGate;
 };
 
 export const tv247OriginGate: Tv247OriginGate =
@@ -1600,6 +1604,13 @@ export const cddnAuthOriginGate: Tv247OriginGate =
   (globalForTv247Gate.__cddnAuthOriginGate = new Tv247OriginGate({
     SINGLE_MACHINE: { concurrency: 2, minDelayMs: 900, maxDelayMs: 1500 },
     MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1800 },
+  }));
+
+export const onlineGovOriginGate: Tv247OriginGate =
+  globalForTv247Gate.__onlineGovOriginGate ??
+  (globalForTv247Gate.__onlineGovOriginGate = new Tv247OriginGate({
+    SINGLE_MACHINE: { concurrency: 2, minDelayMs: 400, maxDelayMs: 800 },
+    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 900, maxDelayMs: 1500 },
   }));
 
 async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2276,6 +2287,31 @@ export async function fetchDirectoryHtmlResilient(
       !followRedirects && lastResult.status >= 300 && lastResult.status < 400;
 
     if (lastResult.ok || isRedirectSuccess) {
+      const metricSource =
+        sourceTag === 'TVVN'
+          ? 'TRANGVANGVIETNAM'
+          : sourceTag === 'VBC'
+            ? 'CONGDONGDOANHNGHIEP'
+            : sourceTag === 'TV247'
+              ? 'TRANGVANG247'
+              : sourceTag;
+      if (lastResult.elapsedMs > 8000) {
+        diagnosticLogger.log({
+          level: 'WARN',
+          lane: 'LANE1_DIR',
+          source: metricSource,
+          code: 'SLOW_REQUEST_WARN',
+          message: `Trang danh bạ phản hồi chậm (${Math.round(lastResult.elapsedMs / 100) / 10}s).`,
+          url,
+          httpStatus: lastResult.status,
+          latencyMs: lastResult.elapsedMs,
+        });
+      }
+      diagnosticLogger.recordRequestMetric(metricSource, {
+        ok: true,
+        httpStatus: lastResult.status,
+        latencyMs: lastResult.elapsedMs,
+      });
       return {
         ...lastResult,
         attempts,
@@ -2290,6 +2326,79 @@ export async function fetchDirectoryHtmlResilient(
       lastResult.errorCode !== 'ABORTED' &&
       lastResult.errorCode !== 'GATE_ABORTED';
     const retryableHttp = TV247_RETRYABLE_STATUSES.has(lastResult.status);
+
+    const metricSourceErr =
+      sourceTag === 'TVVN'
+        ? 'TRANGVANGVIETNAM'
+        : sourceTag === 'VBC'
+          ? 'CONGDONGDOANHNGHIEP'
+          : sourceTag === 'TV247'
+            ? 'TRANGVANG247'
+            : sourceTag;
+
+    if (lastResult.status === 403) {
+      diagnosticLogger.log({
+        level: 'WARN',
+        lane: 'LANE1_DIR',
+        source: metricSourceErr,
+        code: 'CF_403_BLOCKED',
+        message: `Máy chủ trả HTTP 403 (${url.slice(0, 90)}).`,
+        url,
+        httpStatus: 403,
+        latencyMs: lastResult.elapsedMs,
+        autoAction:
+          metricSourceErr === 'TRANGVANGVIETNAM'
+            ? 'Sẽ tự động chuyển sang Cầu nối Chrome 9222 để vượt Cloudflare 403.'
+            : 'Kiểm tra lại IP hoặc tạm nghỉ vài phút.',
+      });
+      diagnosticLogger.recordRequestMetric(metricSourceErr, {
+        ok: false,
+        httpStatus: 403,
+        latencyMs: lastResult.elapsedMs,
+        errorKind: '403',
+      });
+    } else if (lastResult.errorCode?.includes('TIMEOUT')) {
+      diagnosticLogger.log({
+        level: 'ERROR',
+        lane: 'LANE1_DIR',
+        source: metricSourceErr,
+        code: 'HARD_TIMEOUT_CUT',
+        message: `Watchdog cắt request treo sau ${Math.round(lastResult.elapsedMs / 100) / 10}s.`,
+        url,
+        httpStatus: lastResult.status,
+        latencyMs: lastResult.elapsedMs,
+      });
+      diagnosticLogger.recordRequestMetric(metricSourceErr, {
+        ok: false,
+        latencyMs: lastResult.elapsedMs,
+        errorKind: 'TIMEOUT',
+      });
+    } else if (lastResult.status === 429 || lastResult.status >= 500) {
+      diagnosticLogger.log({
+        level: 'WARN',
+        lane: 'LANE1_DIR',
+        source: metricSourceErr,
+        code: 'HTTP_UPSTREAM_ERROR',
+        message: `Lỗi máy chủ HTTP ${lastResult.status} (lần thử ${attempt + 1}/${maxRetries + 1}).`,
+        url,
+        httpStatus: lastResult.status,
+        latencyMs: lastResult.elapsedMs,
+        autoAction: 'Tự động chờ Exponential Backoff và thử lại với socket mới.',
+      });
+      diagnosticLogger.recordRequestMetric(metricSourceErr, {
+        ok: false,
+        httpStatus: lastResult.status,
+        latencyMs: lastResult.elapsedMs,
+        errorKind: lastResult.status === 429 ? '429' : '5XX',
+      });
+    } else {
+      diagnosticLogger.recordRequestMetric(metricSourceErr, {
+        ok: false,
+        httpStatus: lastResult.status,
+        latencyMs: lastResult.elapsedMs,
+        errorKind: 'OTHER',
+      });
+    }
 
     if (!retryableNet && !retryableHttp) {
       return {
@@ -2367,6 +2476,298 @@ export async function fetchCddnResilient(
     gate: cddnAuthOriginGate,
     sourceTag: 'VBC',
   });
+}
+
+export class OnlineGovCookieJar {
+  private readonly cookies = new Map<string, string>();
+
+  capture(setCookieHeader?: string | string[]): number {
+    if (!setCookieHeader) return 0;
+    const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+    let added = 0;
+    for (const raw of list) {
+      const pair = String(raw).split(';')[0]?.trim() || '';
+      const eq = pair.indexOf('=');
+      if (eq > 0) {
+        const name = pair.slice(0, eq).trim();
+        const val = pair.slice(eq + 1).trim();
+        if (name) {
+          this.cookies.set(name, val);
+          added += 1;
+        }
+      }
+    }
+    return added;
+  }
+
+  toHeader(): string {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+
+  hasSession(): boolean {
+    return this.cookies.has('ASP.NET_SessionId') || this.cookies.size > 0;
+  }
+
+  size(): number {
+    return this.cookies.size;
+  }
+}
+
+export interface FetchOnlineGovOptions {
+  method?: 'GET' | 'POST';
+  body?: string;
+  referer?: string;
+  cookieJar: OnlineGovCookieJar;
+  timeoutMs?: number;
+  maxRetries?: number;
+  signal?: AbortSignal;
+  onRetryLog?: (msg: string) => void;
+}
+
+export async function fetchOnlineGovResilient(
+  url: string,
+  options: FetchOnlineGovOptions
+): Promise<{
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  body: string;
+  elapsedMs: number;
+  redirectedForCookie: boolean;
+  error?: string;
+}> {
+  const timeoutMs = Math.max(4000, Math.min(25000, options.timeoutMs ?? 18000));
+  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  const startedAt = Date.now();
+  let redirectedForCookie = false;
+
+  const performSingleHop = (
+    targetUrl: string,
+    method: 'GET' | 'POST',
+    bodyStr: string | undefined,
+    hopsLeft: number
+  ): Promise<{ ok: boolean; status: number; finalUrl: string; body: string; error?: string }> =>
+    new Promise((resolve) => {
+      if (options.signal?.aborted) {
+        resolve({ ok: false, status: 0, finalUrl: targetUrl, body: '', error: 'ABORTED' });
+        return;
+      }
+
+      let u: URL;
+      try {
+        u = new URL(targetUrl);
+      } catch {
+        resolve({ ok: false, status: 0, finalUrl: targetUrl, body: '', error: 'INVALID_URL' });
+        return;
+      }
+
+      const lib = u.protocol === 'http:' ? http : https;
+      const headers: Record<string, string | number> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8',
+        Connection: 'close',
+      };
+      const ck = options.cookieJar.toHeader();
+      if (ck) headers.Cookie = ck;
+      if (options.referer) headers.Referer = options.referer;
+      if (method === 'POST' && bodyStr !== undefined) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+        headers['Content-Length'] = Buffer.byteLength(bodyStr);
+        headers['X-Requested-With'] = 'XMLHttpRequest';
+      }
+
+      let settled = false;
+      const finish = (val: {
+        ok: boolean;
+        status: number;
+        finalUrl: string;
+        body: string;
+        error?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+
+      const req = lib.request(
+        u,
+        {
+          method,
+          headers,
+          rejectUnauthorized: false,
+          servername: u.hostname,
+          family: 4,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          options.cookieJar.capture(res.headers['set-cookie']);
+          const status = res.statusCode || 0;
+
+          if (
+            [301, 302, 303, 307, 308].includes(status) &&
+            res.headers.location &&
+            hopsLeft > 0
+          ) {
+            res.resume();
+            const nextUrl = new URL(res.headers.location, u).toString();
+            if (nextUrl.includes('AspxAutoDetectCookieSupport')) {
+              redirectedForCookie = true;
+            }
+            void performSingleHop(nextUrl, 'GET', undefined, hopsLeft - 1).then(finish);
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          const MAX_BYTES = 2 * 1024 * 1024;
+          res.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes <= MAX_BYTES) {
+              chunks.push(chunk);
+            }
+          });
+          res.on('end', () => {
+            const body = Buffer.concat(chunks).toString('utf8');
+            finish({
+              ok: status >= 200 && status < 300,
+              status,
+              finalUrl: u.toString(),
+              body,
+            });
+          });
+          res.on('error', (err) => {
+            finish({
+              ok: false,
+              status: 0,
+              finalUrl: u.toString(),
+              body: '',
+              error: err.message,
+            });
+          });
+        }
+      );
+
+      const onAbort = () => {
+        req.destroy(new Error('ABORTED'));
+      };
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      req.on('timeout', () => {
+        req.destroy(new Error('HARD_TIMEOUT'));
+      });
+      req.on('error', (err) => {
+        finish({
+          ok: false,
+          status: 0,
+          finalUrl: u.toString(),
+          body: '',
+          error: err.message,
+        });
+      });
+      req.on('close', () => {
+        options.signal?.removeEventListener('abort', onAbort);
+      });
+
+      if (method === 'POST' && bodyStr !== undefined) {
+        req.write(bodyStr);
+      }
+      req.end();
+    });
+
+  let lastRes: {
+    ok: boolean;
+    status: number;
+    finalUrl: string;
+    body: string;
+    error?: string;
+  } = { ok: false, status: 0, finalUrl: url, body: '', error: 'NOT_STARTED' };
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (options.signal?.aborted || isGlobalStopRequested()) break;
+    const hopStart = Date.now();
+    lastRes = await onlineGovOriginGate.schedule(
+      () => performSingleHop(url, options.method || 'GET', options.body, 6),
+      { hardTimeoutMs: timeoutMs + 3000, onWatchdogTimeout: options.onRetryLog }
+    );
+    const hopElapsed = Date.now() - hopStart;
+
+    if (lastRes.ok) {
+      if (redirectedForCookie) {
+        diagnosticLogger.log({
+          level: 'INFO',
+          lane: 'LANE1_DIR',
+          source: 'ONLINEGOV',
+          code: 'ONLINEGOV_COOKIE_REDIRECT',
+          message: `Đã khởi tạo phiên ASP.NET_SessionId (${options.cookieJar.size()} cookie).`,
+          url: lastRes.finalUrl,
+          httpStatus: lastRes.status,
+          latencyMs: hopElapsed,
+        });
+      }
+      if (hopElapsed > 8000) {
+        diagnosticLogger.log({
+          level: 'WARN',
+          lane: 'LANE1_DIR',
+          source: 'ONLINEGOV',
+          code: 'SLOW_REQUEST_WARN',
+          message: `Cổng Bộ Công Thương phản hồi chậm (${Math.round(hopElapsed / 100) / 10}s).`,
+          url,
+          httpStatus: lastRes.status,
+          latencyMs: hopElapsed,
+        });
+      }
+      diagnosticLogger.recordRequestMetric('ONLINEGOV', {
+        ok: true,
+        httpStatus: lastRes.status,
+        latencyMs: hopElapsed,
+      });
+      return {
+        ...lastRes,
+        elapsedMs: Date.now() - startedAt,
+        redirectedForCookie,
+      };
+    }
+
+    const isTimeout = Boolean(lastRes.error && /TIMEOUT/i.test(lastRes.error));
+    const retryable = isTimeout || lastRes.status === 0 || TV247_RETRYABLE_STATUSES.has(lastRes.status);
+
+    diagnosticLogger.log({
+      level: isTimeout ? 'ERROR' : 'WARN',
+      lane: 'LANE1_DIR',
+      source: 'ONLINEGOV',
+      code: isTimeout ? 'HARD_TIMEOUT_CUT' : 'HTTP_UPSTREAM_ERROR',
+      message: isTimeout
+        ? `Quá hạn thời gian chờ phản hồi từ dichvucong.online.gov.vn (${Math.round(hopElapsed / 100) / 10}s).`
+        : `ONLINEGOV HTTP ${lastRes.status} (${lastRes.error || 'NET_ERR'}) lần ${attempt + 1}/${maxRetries + 1}.`,
+      url,
+      httpStatus: lastRes.status,
+      latencyMs: hopElapsed,
+      autoAction: retryable && attempt < maxRetries ? 'Chờ Backoff rồi thử lại tự động.' : undefined,
+    });
+    diagnosticLogger.recordRequestMetric('ONLINEGOV', {
+      ok: false,
+      httpStatus: lastRes.status,
+      latencyMs: hopElapsed,
+      errorKind: isTimeout ? 'TIMEOUT' : lastRes.status >= 500 ? '5XX' : 'OTHER',
+    });
+
+    if (!retryable || attempt >= maxRetries) break;
+    const waitMs = DEFAULT_DIR_RETRY_DELAYS_MS[attempt] ?? 2000;
+    options.onRetryLog?.(
+      formatTimeLog(`[ONLINEGOV HTTP ${lastRes.status}] Thử lại lần ${attempt + 1}/${maxRetries} sau ${Math.round(waitMs / 100) / 10}s.`)
+    );
+    await sleepInterruptible(waitMs, options.signal);
+  }
+
+  return {
+    ...lastRes,
+    elapsedMs: Date.now() - startedAt,
+    redirectedForCookie,
+  };
 }
 
 export async function fetchTv247JsonResilient<T>(

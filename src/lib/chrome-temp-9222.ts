@@ -3,9 +3,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import puppeteer, { type Browser, type Page } from 'puppeteer-core';
-import { withHardTimeout } from '@/lib/async-queue';
+import { sleep, withHardTimeout } from '@/lib/async-queue';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
 
-const TEMP_CHROME_PROFILE_DIR = path.join(os.tmpdir(), 'tv247-light-chrome');
+export const TVVN_PERSISTENT_PROFILE_DIR = path.join(
+  os.tmpdir(),
+  'duc-hoa-tvvn-cf-persistent-9222'
+);
+const TEMP_CHROME_PROFILE_DIR = TVVN_PERSISTENT_PROFILE_DIR;
+
+export function isCloudflareChallengeHtml(status: number, html: string): boolean {
+  const text = html || '';
+  if (
+    /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-error-details|Enable JavaScript and cookies to continue|Just a moment\.\.\.|cf-turnstile|challenges\.cloudflare\.com|checking your browser/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+  return status === 403 && /cloudflare|__cf_chl/i.test(text);
+}
 
 export interface TempChromeStatus {
   isOpen: boolean;
@@ -146,17 +163,11 @@ export async function launchOrConnectTempChrome(preferredHostSuffix?: string): P
         exePath,
         [
           '--remote-debugging-port=9222',
-          `--user-data-dir=${TEMP_CHROME_PROFILE_DIR}`,
+          `--user-data-dir=${TVVN_PERSISTENT_PROFILE_DIR}`,
           '--disk-cache-size=1',
           '--media-cache-size=1',
-          '--disable-component-update',
-          '--disable-background-networking',
-          '--disable-sync',
-          '--disable-extensions',
-          '--test-type',
           '--no-first-run',
           '--no-default-browser-check',
-          '--ignore-certificate-errors',
           '--start-maximized',
           'about:blank',
         ],
@@ -258,19 +269,17 @@ export async function closeAndCleanTempChrome(): Promise<TempChromeStatus> {
   st.page = null;
   st.childPid = null;
 
-  await new Promise((r) => setTimeout(r, 400));
-  for (let i = 0; i < 3; i += 1) {
-    try {
-      fs.rmSync(TEMP_CHROME_PROFILE_DIR, { recursive: true, force: true });
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 300));
-    }
-  }
-
+  // Preserve TVVN_PERSISTENT_PROFILE_DIR in os.tmpdir() so cf_clearance survives restarts
   st.status.isOpen = false;
   st.status.currentUrl = '';
-  st.status.lastAction = 'Đã đóng Chrome 9222 và xóa sạch thư mục tạm os.tmpdir()';
+  st.status.lastAction = 'Đã đóng Chrome 9222 (giữ lại hồ sơ cookie cf_clearance tại os.tmpdir())';
+  diagnosticLogger.log({
+    level: 'INFO',
+    lane: 'CHROME_9222',
+    source: 'CHROME_9222',
+    code: 'CHROME_CLOSED',
+    message: 'Đã đóng cửa sổ Chrome 9222 (bảo toàn hồ sơ cookie cf_clearance tại os.tmpdir()).',
+  });
   return { ...st.status };
 }
 
@@ -510,5 +519,307 @@ export async function highlightGmailsOnTempChrome(emails: string[]): Promise<voi
     }, targets);
   } catch {
     // Ignore transient DOM detachment
+  }
+}
+
+export async function isTvvnChromeBridgeReady(): Promise<{
+  open: boolean;
+  hasTvvnTab: boolean;
+  currentUrl: string;
+  profileDir: string;
+}> {
+  const open = await isPort9222Open();
+  if (!open) {
+    return {
+      open: false,
+      hasTvvnTab: false,
+      currentUrl: '',
+      profileDir: TVVN_PERSISTENT_PROFILE_DIR,
+    };
+  }
+  try {
+    const res = await fetch('http://127.0.0.1:9222/json/list', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return {
+        open: true,
+        hasTvvnTab: false,
+        currentUrl: '',
+        profileDir: TVVN_PERSISTENT_PROFILE_DIR,
+      };
+    }
+    const tabs = (await res.json()) as Array<{ type?: string; url?: string }>;
+    const tvvnTab = tabs.find(
+      (t) =>
+        t.type === 'page' &&
+        typeof t.url === 'string' &&
+        /(?:trangvangvietnam\.com|yellowpages\.vn)/i.test(t.url)
+    );
+    return {
+      open: true,
+      hasTvvnTab: Boolean(tvvnTab),
+      currentUrl: tvvnTab?.url || '',
+      profileDir: TVVN_PERSISTENT_PROFILE_DIR,
+    };
+  } catch {
+    return {
+      open: true,
+      hasTvvnTab: false,
+      currentUrl: '',
+      profileDir: TVVN_PERSISTENT_PROFILE_DIR,
+    };
+  }
+}
+
+export async function openTvvnCloudflareBridge(
+  targetUrl = 'https://www.trangvangvietnam.com/'
+): Promise<TempChromeStatus> {
+  const st = getChromeState();
+  const { page } = await launchOrConnectTempChrome('trangvangvietnam.com');
+  st.status.currentUrl = targetUrl;
+  st.status.lastAction = 'Đang mở Cầu nối Chrome 9222 cho Trang Vàng Việt Nam';
+  diagnosticLogger.log({
+    level: 'INFO',
+    lane: 'CHROME_9222',
+    source: 'TRANGVANGVIETNAM',
+    code: 'CF_BRIDGE_OPEN',
+    message: `Đã mở/kết nối Cầu nối Chrome 9222 (profile bền tại os.tmpdir()) tới ${targetUrl}`,
+    url: targetUrl,
+  });
+  try {
+    await page.bringToFront().catch(() => {});
+    const curHost = (() => {
+      try {
+        return new URL(page.url()).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    })();
+    if (
+      !curHost.includes('trangvangvietnam.com') &&
+      !curHost.includes('yellowpages.vn')
+    ) {
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    }
+    st.status.currentUrl = page.url();
+  } catch {
+    st.status.currentUrl = page.url() || targetUrl;
+  }
+  return { ...st.status, isOpen: true };
+}
+
+function normalizeUrlToTabOrigin(targetUrl: string, tabUrl: string): string {
+  try {
+    const t = new URL(targetUrl);
+    if (!tabUrl || !/^https?:/i.test(tabUrl)) return t.toString();
+    const cur = new URL(tabUrl);
+    if (
+      cur.hostname.includes('trangvangvietnam.com') &&
+      t.hostname.includes('trangvangvietnam.com')
+    ) {
+      return `${cur.origin}${t.pathname}${t.search}`;
+    }
+    if (cur.hostname.includes('yellowpages.vn') && t.hostname.includes('yellowpages.vn')) {
+      return `${cur.origin}${t.pathname}${t.search}`;
+    }
+    return t.toString();
+  } catch {
+    return targetUrl;
+  }
+}
+
+export async function fetchTvvnViaChromeBridge(
+  url: string,
+  options: {
+    mode: 'LIST_NAV' | 'DETAIL_FETCH';
+    actionLabel?: string;
+    waitChallengeMs?: number;
+  }
+): Promise<{
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  body: string;
+  challengeBlocked?: boolean;
+  error?: string;
+}> {
+  const st = getChromeState();
+  const prevLock = st.navLock || Promise.resolve();
+  let releaseLock!: () => void;
+  st.navLock = new Promise<void>((res) => {
+    releaseLock = res;
+  });
+  await prevLock.catch(() => {});
+
+  const startedAt = Date.now();
+  try {
+    const { page } = await launchOrConnectTempChrome('trangvangvietnam.com');
+    const waitChallengeMs = options.waitChallengeMs ?? 45_000;
+    const targetUrl = normalizeUrlToTabOrigin(url, page.url());
+
+    // Helper: passively wait if Cloudflare challenge/Turnstile screen is active
+    const waitForChallengeClear = async (
+      initialStatus: number,
+      initialHtml: string
+    ): Promise<{ status: number; html: string; cleared: boolean }> => {
+      if (!isCloudflareChallengeHtml(initialStatus, initialHtml)) {
+        return { status: initialStatus, html: initialHtml, cleared: true };
+      }
+
+      diagnosticLogger.log({
+        level: 'WARN',
+        lane: 'CHROME_9222',
+        source: 'TRANGVANGVIETNAM',
+        code: 'CF_TURNSTILE_CHALLENGE',
+        message:
+          'Cloudflare đang kiểm tra phiên trên cửa sổ Chrome 9222. Hệ thống đang tạm đợi (nếu thấy ô xác nhận trên cửa sổ Chrome, hãy nhấp 1 lần).',
+        url: targetUrl,
+        httpStatus: initialStatus || 403,
+        autoAction: `Tự động kiểm tra mỗi 1 giây trong tối đa ${Math.round(waitChallengeMs / 1000)}s.`,
+      });
+      await page.bringToFront().catch(() => {});
+
+      const deadline = Date.now() + waitChallengeMs;
+      while (Date.now() < deadline) {
+        await sleep(1000);
+        const htmlNow = await page.content().catch(() => '');
+        if (!isCloudflareChallengeHtml(200, htmlNow) && htmlNow.length > 2000) {
+          diagnosticLogger.resolveIssue(
+            'TRANGVANGVIETNAM',
+            'CF_403_BLOCKED',
+            'Đã vượt Cloudflare thành công trên Chrome 9222 -> Tiếp tục quét bình thường.'
+          );
+          diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'CF_TURNSTILE_CHALLENGE');
+          return { status: 200, html: htmlNow, cleared: true };
+        }
+      }
+      return { status: 403, html: initialHtml, cleared: false };
+    };
+
+    // DETAIL_FETCH uses in-page same-origin fetch sequentially (jitter 350-750ms)
+    if (options.mode === 'DETAIL_FETCH') {
+      const curUrl = page.url();
+      let sameOrigin = false;
+      let relPath = '';
+      try {
+        const cur = new URL(curUrl);
+        const tgt = new URL(targetUrl);
+        if (cur.origin === tgt.origin) {
+          sameOrigin = true;
+          relPath = `${tgt.pathname}${tgt.search}`;
+        }
+      } catch {
+        sameOrigin = false;
+      }
+
+      if (sameOrigin && relPath) {
+        await sleep(350 + Math.floor(Math.random() * 400));
+        const fetched = await page
+          .evaluate(async (p: string) => {
+            try {
+              const r = await window.fetch(p, {
+                credentials: 'include',
+                headers: { Accept: 'text/html,application/xhtml+xml' },
+              });
+              const text = await r.text();
+              return { status: r.status, text };
+            } catch (e) {
+              return { status: 0, text: String(e) };
+            }
+          }, relPath)
+          .catch(() => ({ status: 0, text: '' }));
+
+        if (
+          fetched.status >= 200 &&
+          fetched.status < 300 &&
+          fetched.text.length > 500 &&
+          !isCloudflareChallengeHtml(fetched.status, fetched.text)
+        ) {
+          diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
+            ok: true,
+            httpStatus: fetched.status,
+            latencyMs: Date.now() - startedAt,
+            statusLabel: 'BRIDGE 200',
+          });
+          return {
+            ok: true,
+            status: fetched.status,
+            finalUrl: targetUrl,
+            body: fetched.text,
+          };
+        }
+      }
+    }
+
+    // LIST_NAV (or DETAIL_FETCH fallback): navigate directly with natural pacing
+    await sleep(1200 + Math.floor(Math.random() * 1000));
+    st.status.currentUrl = targetUrl;
+    st.status.lastAction = options.actionLabel || `[Chrome 9222] ${targetUrl.slice(0, 70)}`;
+
+    const navRes = await page.goto(targetUrl, {
+      waitUntil: 'domcontentloaded',
+      timeout: 20000,
+    });
+    const status = navRes?.status() ?? 200;
+    let html = await page.content().catch(() => '');
+    const challengeRes = await waitForChallengeClear(status, html);
+    html = challengeRes.html;
+    const finalUrl = page.url() || targetUrl;
+    st.status.currentUrl = finalUrl;
+
+    if (!challengeRes.cleared) {
+      diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
+        ok: false,
+        httpStatus: 403,
+        latencyMs: Date.now() - startedAt,
+        errorKind: '403',
+        statusLabel: 'CF CHALLENGE',
+      });
+      return {
+        ok: false,
+        status: 403,
+        finalUrl,
+        body: html,
+        challengeBlocked: true,
+        error: 'Cloudflare chưa hoàn tất xác nhận trong thời gian chờ 45s.',
+      };
+    }
+
+    diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'CF_403_BLOCKED');
+    diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
+      ok: true,
+      httpStatus: 200,
+      latencyMs: Date.now() - startedAt,
+      statusLabel: 'BRIDGE 200',
+    });
+    await updateTempChromeHud(options.actionLabel || finalUrl.slice(0, 70));
+
+    return {
+      ok: html.length > 500,
+      status: status >= 200 && status < 400 ? status : 200,
+      finalUrl,
+      body: html,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Lỗi Cầu nối Chrome 9222';
+    diagnosticLogger.log({
+      level: 'ERROR',
+      lane: 'CHROME_9222',
+      source: 'CHROME_9222',
+      code: 'CHROME_BRIDGE_ERROR',
+      message: `Lỗi kết nối/tải trên Cầu nối Chrome 9222: ${msg}`,
+      url,
+    });
+    return {
+      ok: false,
+      status: 0,
+      finalUrl: url,
+      body: '',
+      error: msg,
+    };
+  } finally {
+    releaseLock();
   }
 }

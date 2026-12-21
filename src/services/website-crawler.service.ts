@@ -23,6 +23,7 @@ import {
   isHijackedOrParkedWebsite,
 } from '@/lib/entity-email-guard';
 import { APP_FEATURES } from '@/config/ui-config';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
 
 export interface WebsiteBatchResult {
   processedCount: number;
@@ -54,17 +55,27 @@ function scoreSubpageCandidate(absUrl: string, anchorText: string, cleanDomain: 
   if (pathPart === '/' || pathPart === '') return 0;
 
   let score = 0;
-  if (/lien-he|contact|chi-nhanh|he-thong/.test(pathPart) || /liên hệ|contact|chi nhánh/.test(txt)) {
+  if (
+    /lien-he|contact|thong-tin-lien-he|chi-nhanh|he-thong/.test(pathPart) ||
+    /liên hệ|contact|chi nhánh|thông tin liên hệ/.test(txt)
+  ) {
     score = Math.max(score, 100);
   }
   if (
-    /chinh-sach-bao-mat|bao-mat|privacy|dieu-khoan|bao-hanh|doi-tra|quy-che/.test(pathPart) ||
-    /chính sách bảo mật|bảo mật|privacy|điều khoản|bảo hành|đổi trả/.test(txt)
+    /chinh-sach-bao-mat|bao-mat-thong-tin|bao-mat|privacy|dieu-khoan|thong-tin-chu-so-huu|chinh-sach-chung|bao-hanh|doi-tra|quy-che/.test(
+      pathPart
+    ) ||
+    /chính sách bảo mật|bảo mật thông tin|bảo mật|privacy|điều khoản|thông tin chủ sở hữu|chính sách chung|bảo hành|đổi trả/.test(
+      txt
+    )
   ) {
-    score = Math.max(score, 90);
+    score = Math.max(score, 95);
   }
-  if (/gioi-thieu|about|ho-so-nang-luc/.test(pathPart) || /giới thiệu|về chúng tôi/.test(txt)) {
-    score = Math.max(score, 75);
+  if (
+    /gioi-thieu|ve-chung-toi|about|ho-so-nang-luc/.test(pathPart) ||
+    /giới thiệu|về chúng tôi/.test(txt)
+  ) {
+    score = Math.max(score, 80);
   }
   if (/tuyen-dung|career|viec-lam/.test(pathPart) || /tuyển dụng|việc làm/.test(txt)) {
     score = Math.max(score, 70);
@@ -161,6 +172,12 @@ export async function crawlSiteWithEarlyExit(
 
   const resolved = await resolveReachableWebsiteUrl(websiteUrl, 2000);
   if (!resolved.ok) {
+    const errNote = resolved.errorCode === 'DNS_TIMEOUT' ? 'DNS_TIMEOUT' : 'DNS_NOT_RESOLVED';
+    diagnosticLogger.recordRequestMetric('WEBSITE_CRAWLER', {
+      ok: false,
+      errorKind: 'DNS',
+      statusLabel: errNote,
+    });
     return {
       ok: false,
       httpStatus: 0,
@@ -168,12 +185,24 @@ export async function crawlSiteWithEarlyExit(
       gmails: [],
       workEmails: [],
       allEmails: [],
-      errorNote: resolved.errorCode === 'DNS_TIMEOUT' ? 'DNS_TIMEOUT' : 'DNS_NOT_RESOLVED',
+      errorNote: errNote,
     };
+  }
+
+  if (resolved.switchedWww) {
+    diagnosticLogger.log({
+      level: 'INFO',
+      lane: 'LANE2_WEB',
+      source: 'WEBSITE_CRAWLER',
+      code: 'DNS_WWW_RESCUED',
+      message: `Cứu sống tên miền nhờ tự đổi biến thể www.: ${cleanDomain} -> ${resolved.resolvedUrl}`,
+      url: resolved.resolvedUrl,
+    });
   }
 
   const effectiveUrl = resolved.resolvedUrl;
   const effectiveCleanDomain = extractCleanDomain(effectiveUrl) || cleanDomain;
+  const fetchStartMs = Date.now();
 
   let homeRes = options.useChrome9222
     ? await fetchHtmlViaTempChrome(effectiveUrl, {
@@ -210,9 +239,26 @@ export async function crawlSiteWithEarlyExit(
       maxRedirects: 2,
       signal: options.signal,
     });
+    if (homeRes.ok) {
+      diagnosticLogger.log({
+        level: 'INFO',
+        lane: 'LANE2_WEB',
+        source: 'WEBSITE_CRAWLER',
+        code: 'SSL_DOWNGRADE_HTTP',
+        message: `Lỗi SSL cổng 443 -> Tự hạ xuống HTTP cổng 80 thành công (${effectiveCleanDomain}).`,
+        url: httpFallbackUrl,
+        httpStatus: homeRes.status || 200,
+      });
+    }
   }
 
   if (!homeRes.ok || !homeRes.body) {
+    diagnosticLogger.recordRequestMetric('WEBSITE_CRAWLER', {
+      ok: false,
+      httpStatus: homeRes.status || 0,
+      latencyMs: Date.now() - fetchStartMs,
+      errorKind: homeRes.status >= 500 ? '5XX' : 'OTHER',
+    });
     return {
       ok: false,
       httpStatus: homeRes.status,
@@ -224,8 +270,22 @@ export async function crawlSiteWithEarlyExit(
     };
   }
 
+  diagnosticLogger.recordRequestMetric('WEBSITE_CRAWLER', {
+    ok: true,
+    httpStatus: homeRes.status || 200,
+    latencyMs: Date.now() - fetchStartMs,
+  });
+
   const parkedCheck = isHijackedOrParkedWebsite(homeRes.body, effectiveCleanDomain);
   if (parkedCheck.isBad) {
+    diagnosticLogger.log({
+      level: 'WARN',
+      lane: 'LANE2_WEB',
+      source: 'WEBSITE_CRAWLER',
+      code: 'PARKED_OR_HIJACKED_SKIPPED',
+      message: `Bỏ qua tên miền hết hạn bị đỗ/chiếm dụng (${effectiveCleanDomain}).`,
+      url: effectiveUrl,
+    });
     return {
       ok: false,
       httpStatus: homeRes.status || 200,

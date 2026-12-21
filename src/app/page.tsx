@@ -48,6 +48,7 @@ export default function HomePage() {
     TRANGVANG247: { regions: [], categories: [] },
     TRANGVANGVIETNAM: { regions: [], categories: [] },
     CONGDONGDOANHNGHIEP: { regions: [], categories: [] },
+    ONLINEGOV: { regions: [], categories: [] },
   });
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);

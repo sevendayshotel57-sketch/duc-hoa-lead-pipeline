@@ -27,6 +27,7 @@ import {
   RefreshIcon,
   StopIcon,
 } from '@/components/Icons';
+import { RealTimeDiagnosticConsole } from '@/components/RealTimeDiagnosticConsole';
 
 interface DirectoryHarvestTabProps {
   regions: TaxonomyItemData[];
@@ -87,6 +88,7 @@ export function DirectoryHarvestTab({
   const [turboActiveMode, setTurboActiveMode] = useState(false);
 
   const [checkingHealth, setCheckingHealth] = useState(false);
+  const [openingTvvnBridge, setOpeningTvvnBridge] = useState(false);
   const [multiHealth, setMultiHealth] = useState<MultiSourceHealthStatus | null>(null);
 
   const [syncingTax, setSyncingTax] = useState(false);
@@ -539,6 +541,7 @@ export function DirectoryHarvestTab({
           contactFirstCrawl,
           skipVerification,
           deepFetchTvvnDetail,
+          allowTvvnCfBridge: true,
           cddnScanSitemap,
           cddnGmailOnlyUnlock,
           regionCodes: selectedRegions,
@@ -670,31 +673,70 @@ export function DirectoryHarvestTab({
         {multiHealth && (
           <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F172A]">
-              <span>Trạng thái kết nối 3 nguồn danh bạ B2B:</span>
+              <span>Trạng thái kết nối 4 nguồn danh bạ B2B:</span>
               <span>Website PENDING trong kho: {multiHealth.pendingWebsitesCount}</span>
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {(['TRANGVANG247', 'TRANGVANGVIETNAM', 'CONGDONGDOANHNGHIEP'] as const).map(
-                (srcId) => {
-                  const h = multiHealth.sources[srcId];
-                  const cls =
-                    h.status === 'ONLINE'
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                      : h.status === 'SLOW'
-                        ? 'border-amber-200 bg-amber-50 text-amber-900'
-                        : 'border-rose-200 bg-rose-50 text-rose-900';
-                  return (
-                    <div key={srcId} className={`rounded-lg border px-2.5 py-2 ${cls}`}>
-                      <div className="font-semibold">
-                        {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}:{' '}
-                        {UI_CONFIG.harvest.tv247Health.statusLabels[h.status] || h.status} (HTTP{' '}
-                        {h.statusCode} - {h.latencyMs}ms)
-                      </div>
-                      <p className="mt-0.5 text-[11px] opacity-90">{h.recommendation}</p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {(
+                ['ONLINEGOV', 'TRANGVANG247', 'TRANGVANGVIETNAM', 'CONGDONGDOANHNGHIEP'] as const
+              ).map((srcId) => {
+                const h = multiHealth.sources[srcId];
+                if (!h) return null;
+                const cls =
+                  h.status === 'ONLINE'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : h.status === 'SLOW'
+                      ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : 'border-rose-200 bg-rose-50 text-rose-900';
+                return (
+                  <div key={srcId} className={`rounded-lg border px-2.5 py-2 ${cls}`}>
+                    <div className="font-semibold">
+                      {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}:{' '}
+                      {UI_CONFIG.harvest.tv247Health.statusLabels[h.status] || h.status} (HTTP{' '}
+                      {h.statusCode} - {h.latencyMs}ms)
                     </div>
-                  );
-                }
-              )}
+                    <p className="mt-0.5 text-[11px] opacity-90">{h.recommendation}</p>
+                    {srcId === 'TRANGVANGVIETNAM' && h.status === 'CLOUDFLARE_BLOCKED' && (
+                      <button
+                        type="button"
+                        disabled={openingTvvnBridge}
+                        onClick={() => {
+                          void (async () => {
+                            setOpeningTvvnBridge(true);
+                            try {
+                              const r = await fetch('/api/auth/tvvn-cf', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ url: 'https://www.trangvangvietnam.com/' }),
+                              });
+                              const d = (await r.json()) as { ok?: boolean; error?: string };
+                              if (!r.ok || !d.ok) {
+                                throw new Error(d.error || UI_CONFIG.errors.genericError);
+                              }
+                              onNotify(
+                                'success',
+                                'Đã mở Cầu nối Chrome 9222 cho Trang Vàng VN. Nếu thấy ô xác nhận Cloudflare trên cửa sổ Chrome, hãy nhấp 1 lần rồi bấm Kiểm tra lại.'
+                              );
+                            } catch (err) {
+                              onNotify(
+                                'error',
+                                err instanceof Error ? err.message : UI_CONFIG.errors.networkError
+                              );
+                            } finally {
+                              setOpeningTvvnBridge(false);
+                            }
+                          })();
+                        }}
+                        className="mt-2 inline-flex min-h-[32px] w-full items-center justify-center rounded-md border border-[#1D4ED8] bg-[#1D4ED8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        {openingTvvnBridge
+                          ? UI_CONFIG.harvest.sources.tvvnCfBridgeOpeningBtn
+                          : UI_CONFIG.harvest.sources.tvvnCfBridgeBtn}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1591,21 +1633,8 @@ export function DirectoryHarvestTab({
         </section>
       )}
 
-      {/* Live Execution Log */}
-      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
-        <h3 className="text-sm font-semibold text-[#0F172A]">{UI_CONFIG.harvest.logsTitle}</h3>
-        <div className="mt-2.5 max-h-64 overflow-y-auto rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 font-mono text-xs text-slate-700">
-          {logs.length === 0 ? (
-            <p className="font-sans text-slate-500">{UI_CONFIG.harvest.logsEmpty}</p>
-          ) : (
-            <ul className="space-y-1">
-              {logs.map((line, i) => (
-                <li key={i}>{line}</li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </section>
+      {/* Real-Time SSE Diagnostic Console */}
+      <RealTimeDiagnosticConsole fallbackLogs={logs} onNotify={onNotify} />
     </div>
   );
 }

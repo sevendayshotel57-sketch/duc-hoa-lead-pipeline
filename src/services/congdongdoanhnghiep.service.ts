@@ -20,6 +20,7 @@ import {
   evaluateEntityEmailCoherence,
   sanitizeOfficialCompanyWebsite,
 } from '@/lib/entity-email-guard';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
 import type {
   CddnAuthStatus,
   DirectorySourceHealthItem,
@@ -1029,6 +1030,16 @@ export async function previewCddn(params: {
         throw new Error(`Không tải được hồ sơ VBC (HTTP ${pRes.status}).`);
       }
       const prof = parseCddnProfileHtml(pRes.body, parsed.url);
+      if (prof.isEmailLocked) {
+        diagnosticLogger.log({
+          level: 'WARN',
+          lane: 'AUTH',
+          source: 'CONGDONGDOANHNGHIEP',
+          code: 'AUTH_SESSION_MASKED',
+          message: `VBC vẫn đang che email (****@${prof.maskedEmailDomain || 'gmail.com'}). Phiên Cookie có thể chưa cấu hình hoặc đã hết hạn.`,
+          url: parsed.url,
+        });
+      }
       return {
         totalEstimate: 1,
         pageUrl: parsed.url,

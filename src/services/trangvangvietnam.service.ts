@@ -11,7 +11,12 @@ import {
   withHardTimeout,
   type Tv247PaceMode,
 } from '@/lib/async-queue';
-import { fetchHtmlViaTempChrome } from '@/lib/chrome-temp-9222';
+import {
+  fetchTvvnViaChromeBridge,
+  isCloudflareChallengeHtml,
+  isTvvnChromeBridgeReady,
+} from '@/lib/chrome-temp-9222';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
 import {
   classifyAndNormalizeAnyEmail,
   extractEmailsFromHtml,
@@ -137,10 +142,7 @@ export interface TvvnParsedCompanyCard {
 }
 
 export function isTvvnCloudflareBlocked(status: number, html: string): boolean {
-  if (status !== 403 && status !== 503) return false;
-  return /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-error-details|Enable JavaScript and cookies to continue/i.test(
-    html || ''
-  );
+  return isCloudflareChallengeHtml(status, html);
 }
 
 function cleanTvvnText(raw: string): string {
@@ -720,28 +722,47 @@ export async function previewTrangVangVietNam(params: {
   keyword?: string;
   directUrl?: string;
   useChrome9222?: boolean;
+  allowTvvnCfBridge?: boolean;
 }): Promise<{
   totalEstimate: number | null;
   pageUrl: string;
   items: PreviewBusinessItem[];
   warningNote?: string;
 }> {
+  const allowBridge = params.allowTvvnCfBridge !== false;
+
   if (params.directUrl?.trim()) {
     const parsed = parseTrangVangVietNamUrl(params.directUrl);
     if (parsed.kind === 'DETAIL' && parsed.detailUrl) {
-      const detRes =
+      let detRes =
         params.useChrome9222 === true
-          ? await fetchHtmlViaTempChrome(parsed.detailUrl, {
-              actionLabel: `[Chrome 9222] Xem hồ sơ TrangVangVN`,
+          ? await fetchTvvnViaChromeBridge(parsed.detailUrl, {
+              mode: 'LIST_NAV',
+              actionLabel: '[Chrome 9222] Xem hồ sơ TrangVangVN',
             })
           : await fetchTvvnResilient(parsed.detailUrl, { maxRetries: 1 });
+      if (isTvvnCloudflareBlocked(detRes.status, detRes.body) && allowBridge && params.useChrome9222 !== true) {
+        diagnosticLogger.log({
+          level: 'WARN',
+          lane: 'CHROME_9222',
+          source: 'TRANGVANGVIETNAM',
+          code: 'CF_403_BLOCKED',
+          message: '[CHROME_9222] Phát hiện Cloudflare HTTP 403 -> Đang tự động chuyển sang Cầu nối Chrome 9222...',
+          url: parsed.detailUrl,
+          httpStatus: 403,
+        });
+        detRes = await fetchTvvnViaChromeBridge(parsed.detailUrl, {
+          mode: 'LIST_NAV',
+          actionLabel: '[Chrome 9222] Vượt CF hồ sơ TrangVangVN',
+        });
+      }
       if (isTvvnCloudflareBlocked(detRes.status, detRes.body)) {
         return {
           totalEstimate: 0,
           pageUrl: parsed.detailUrl,
           items: [],
           warningNote:
-            'www.trangvangvietnam.com đang chặn truy cập HTTP tự động (Cloudflare 403). Vui lòng dùng TrangVang247 hoặc Cộng Đồng Doanh Nghiệp (VBC), hoặc bật Chrome 9222 để mở trực tiếp.',
+            'www.trangvangvietnam.com đang yêu cầu xác nhận Cloudflare trên Chrome 9222. Hãy bấm "Mở Cầu Nối Vượt Cloudflare 403 Ngay" và xác nhận 1 lần.',
         };
       }
       if (!detRes.ok) {
@@ -776,12 +797,30 @@ export async function previewTrangVangVietNam(params: {
   }
 
   const entry = buildTvvnEntryUrl({ ...params, page: 1 });
-  const res =
+  let res =
     params.useChrome9222 === true
-      ? await fetchHtmlViaTempChrome(entry.url, {
+      ? await fetchTvvnViaChromeBridge(entry.url, {
+          mode: 'LIST_NAV',
           actionLabel: `[Chrome 9222] Xem thử Trang Vàng VN: ${entry.categoryLabel}`,
         })
       : await fetchTvvnResilient(entry.url, { maxRetries: 1 });
+
+  if (isTvvnCloudflareBlocked(res.status, res.body) && allowBridge && params.useChrome9222 !== true) {
+    diagnosticLogger.log({
+      level: 'WARN',
+      lane: 'CHROME_9222',
+      source: 'TRANGVANGVIETNAM',
+      code: 'CF_403_BLOCKED',
+      message:
+        '[CHROME_9222] Phát hiện Cloudflare HTTP 403 trên Trang Vàng VN -> Đang tự động chuyển sang Cầu nối Chrome 9222 để vượt tường lửa...',
+      url: entry.url,
+      httpStatus: 403,
+    });
+    res = await fetchTvvnViaChromeBridge(entry.url, {
+      mode: 'LIST_NAV',
+      actionLabel: `[Chrome 9222] Vượt CF Trang Vàng VN: ${entry.categoryLabel}`,
+    });
+  }
 
   if (isTvvnCloudflareBlocked(res.status, res.body)) {
     return {
@@ -789,7 +828,7 @@ export async function previewTrangVangVietNam(params: {
       pageUrl: entry.url,
       items: [],
       warningNote:
-        'www.trangvangvietnam.com đang trả về Cloudflare 403 cho truy cập HTTP tự động từ IP hiện tại. Bạn có thể chuyển sang TrangVang247 hoặc Cộng Đồng Doanh Nghiệp (VBC).',
+        'www.trangvangvietnam.com đang yêu cầu xác nhận Cloudflare. Hãy bấm "Mở Cầu Nối Vượt Cloudflare 403 Ngay" và xác nhận 1 lần trên cửa sổ Chrome 9222.',
     };
   }
 
@@ -831,6 +870,25 @@ export async function previewTrangVangVietNam(params: {
 export async function checkTvvnHealth(): Promise<DirectorySourceHealthItem> {
   const startedAt = Date.now();
   try {
+    const bridge = await isTvvnChromeBridgeReady();
+    if (bridge.open && bridge.hasTvvnTab) {
+      const bridgeRes = await fetchTvvnViaChromeBridge(`${TVVN_ORIGIN}/psearch/email.html?page=1`, {
+        mode: 'DETAIL_FETCH',
+        waitChallengeMs: 3000,
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (bridgeRes.ok && !isTvvnCloudflareBlocked(bridgeRes.status, bridgeRes.body)) {
+        diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'CF_403_BLOCKED');
+        return {
+          source: 'TRANGVANGVIETNAM',
+          status: 'ONLINE',
+          statusCode: bridgeRes.status || 200,
+          latencyMs,
+          recommendation: 'Trang Vàng VN: Đã thông suốt qua Cầu nối Chrome 9222 (HTTP 200).',
+        };
+      }
+    }
+
     const res = await fetchTvvnResilient(`${TVVN_ORIGIN}/`, {
       headerTimeoutMs: 7000,
       bodyTimeoutMs: 6000,
@@ -847,7 +905,7 @@ export async function checkTvvnHealth(): Promise<DirectorySourceHealthItem> {
         statusCode: res.status || 403,
         latencyMs,
         recommendation:
-          'trangvangvietnam.com đang bật Cloudflare 403 với HTTP client tự động; khuyến nghị ưu tiên TrangVang247 và Cộng Đồng Doanh Nghiệp (VBC).',
+          'Cloudflare 403 đang bật trên HTTP trần. Bấm "Mở Cầu Nối Vượt Cloudflare 403 Ngay" để mở Chrome 9222 (lưu bền cookie cf_clearance).',
       };
     }
 
@@ -897,6 +955,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   deepFetchListingDetail?: boolean;
   tv247PaceMode?: Tv247PaceMode;
   useChrome9222?: boolean;
+  allowTvvnCfBridge?: boolean;
   signal?: AbortSignal;
   isPaused?: () => boolean;
   onLog?: (line: string) => void;
@@ -919,6 +978,11 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
   const maxPages = Math.max(1, params.maxPages ?? 50);
   const deepFetchDetail = params.deepFetchListingDetail !== false;
+  const allowBridge = params.allowTvvnCfBridge !== false;
+  const initialBridge = allowBridge ? await isTvvnChromeBridgeReady() : { open: false, hasTvvnTab: false };
+  let usingCfBridge = Boolean(
+    params.useChrome9222 === true || (allowBridge && initialBridge.open && initialBridge.hasTvvnTab)
+  );
   let pagesScanned = 0;
   let companiesSaved = 0;
   let websitesQueued = 0;
@@ -953,21 +1017,40 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       page,
     });
 
-    const listRes =
-      params.useChrome9222 === true
-        ? await fetchHtmlViaTempChrome(entry.url, {
-            preferredHostSuffix: 'trangvangvietnam.com',
-            actionLabel: `[TVVN] Trang ${page}: ${entry.categoryLabel}`,
-          })
-        : await fetchTvvnResilient(entry.url, {
-            signal: params.signal,
-            onRetryLog: params.onLog,
-          });
+    let listRes = usingCfBridge
+      ? await fetchTvvnViaChromeBridge(entry.url, {
+          mode: 'LIST_NAV',
+          actionLabel: `[TVVN] Trang ${page}: ${entry.categoryLabel}`,
+        })
+      : await fetchTvvnResilient(entry.url, {
+          signal: params.signal,
+          onRetryLog: params.onLog,
+        });
+
+    if (isTvvnCloudflareBlocked(listRes.status, listRes.body) && allowBridge && !usingCfBridge) {
+      usingCfBridge = true;
+      const bridgeMsg =
+        '[CHROME_9222] Phát hiện Cloudflare HTTP 403 trên Trang Vàng VN -> Đang tự động chuyển sang Cầu nối Chrome 9222 để vượt tường lửa...';
+      params.onLog?.(formatTimeLog(bridgeMsg));
+      diagnosticLogger.log({
+        level: 'WARN',
+        lane: 'CHROME_9222',
+        source: 'TRANGVANGVIETNAM',
+        code: 'CF_403_BLOCKED',
+        message: bridgeMsg,
+        url: entry.url,
+        httpStatus: 403,
+      });
+      listRes = await fetchTvvnViaChromeBridge(entry.url, {
+        mode: 'LIST_NAV',
+        actionLabel: `[TVVN] Vượt CF Trang ${page}: ${entry.categoryLabel}`,
+      });
+    }
 
     if (isTvvnCloudflareBlocked(listRes.status, listRes.body)) {
       params.onLog?.(
         formatTimeLog(
-          `[TVVN CLOUDFLARE 403] Máy chủ trangvangvietnam.com đang chặn truy cập tự động tại trang ${page}. Dừng nhánh TVVN an toàn.`
+          `[TVVN CLOUDFLARE 403] Máy chủ trangvangvietnam.com chưa vượt được xác nhận Cloudflare tại trang ${page}. Dừng nhánh TVVN an toàn.`
         )
       );
       break;
@@ -986,7 +1069,18 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       entry.regionLabel,
       entry.categoryLabel
     );
-    if (parsed.items.length === 0) break;
+    if (parsed.items.length === 0) {
+      diagnosticLogger.log({
+        level: 'WARN',
+        lane: 'LANE1_DIR',
+        source: 'TRANGVANGVIETNAM',
+        code: 'ZERO_COMPANIES_ON_PAGE',
+        message: `Trang Vàng VN trang ${page} trả HTTP ${listRes.status} nhưng bóc được 0 doanh nghiệp (${listRes.body.length} bytes).`,
+        url: entry.url,
+        httpStatus: listRes.status,
+      });
+      break;
+    }
 
     const curListingSig = parsed.items
       .map((x) => x.listingUrl)
@@ -1016,24 +1110,22 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
               if (params.signal?.aborted || isGlobalStopRequested() || cloudflareStoppedMidPage) {
                 return;
               }
-              const detRes =
-                params.useChrome9222 === true
-                  ? await fetchHtmlViaTempChrome(card.listingUrl, {
-                      preferredHostSuffix: 'trangvangvietnam.com',
-                      timeoutMs: 8000,
-                      actionLabel: `[TVVN] Đọc hồ sơ: ${card.companyName.slice(0, 40)}`,
-                    })
-                  : await withHardTimeout(
-                      fetchTvvnResilient(card.listingUrl, {
-                        maxRetries: 1,
-                        totalTimeoutMs: 14000,
-                        signal: params.signal,
-                        onRetryLog: params.onLog,
-                      }),
-                      18000,
-                      undefined,
-                      null as unknown as Awaited<ReturnType<typeof fetchTvvnResilient>>
-                    ).catch(() => null);
+              const detRes = usingCfBridge
+                ? await fetchTvvnViaChromeBridge(card.listingUrl, {
+                    mode: 'DETAIL_FETCH',
+                    actionLabel: `[TVVN] Đọc hồ sơ: ${card.companyName.slice(0, 40)}`,
+                  })
+                : await withHardTimeout(
+                    fetchTvvnResilient(card.listingUrl, {
+                      maxRetries: 1,
+                      totalTimeoutMs: 14000,
+                      signal: params.signal,
+                      onRetryLog: params.onLog,
+                    }),
+                    18000,
+                    undefined,
+                    null as unknown as Awaited<ReturnType<typeof fetchTvvnResilient>>
+                  ).catch(() => null);
               if (!detRes) return;
               if (isTvvnCloudflareBlocked(detRes.status, detRes.body)) {
                 cloudflareStoppedMidPage = true;
@@ -1056,7 +1148,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
               if (!card.address && det.address) card.address = det.address;
               if (!card.phone && det.phone) card.phone = det.phone;
             },
-            { concurrency: params.useChrome9222 === true ? 1 : 3, minDelayMs: 30, maxDelayMs: 90 }
+            { concurrency: usingCfBridge ? 1 : 3, minDelayMs: usingCfBridge ? 350 : 30, maxDelayMs: usingCfBridge ? 750 : 90 }
           );
         }
       }

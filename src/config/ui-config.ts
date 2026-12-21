@@ -160,7 +160,16 @@ export const UI_CONFIG = {
           badge: 'Mở khóa Email',
           description: 'Hỗ trợ đăng nhập mở khóa Email ****@gmail.com từ Tỉnh, Ngành, MST & Sitemap.',
         },
+        {
+          id: 'ONLINEGOV',
+          name: 'Bộ Công Thương (dichvucong.online.gov.vn)',
+          shortName: 'Online.gov.vn',
+          badge: 'Web thật 100%',
+          description: 'Thu thập Website TMĐT đã đăng ký/thông báo hợp pháp 34 tỉnh thành đẩy sang Làn 2.',
+        },
       ],
+      tvvnCfBridgeBtn: 'Mở Cầu Nối Vượt Cloudflare 403 Ngay',
+      tvvnCfBridgeOpeningBtn: 'Đang mở Chrome 9222...',
       tvvnDeepDetailLabel:
         'Trang Vàng VN: Quét sâu trang chi tiết /listings/ khi thẻ danh sách thiếu Email hoặc Website',
       cddnAuth: {
@@ -195,9 +204,9 @@ export const UI_CONFIG = {
     keywordLabel: 'Lọc từ khóa Quận/Huyện/KCN hoặc tên công ty (tùy chọn - param q)',
     keywordPlaceholder: 'Ví dụ: Đức Hòa, Bình Chánh, Quận 1, KCN Tân Đức...',
     directUrlLabel:
-      'Hoặc dán trực tiếp URL từ trangvang247.com, trangvangvietnam.com hoặc congdongdoanhnghiep.vn (mỗi dòng 1 URL)',
+      'Hoặc dán trực tiếp URL từ trangvang247.com, trangvangvietnam.com, congdongdoanhnghiep.vn hoặc dichvucong.online.gov.vn (mỗi dòng 1 URL)',
     directUrlPlaceholder:
-      'Ví dụ:\nhttps://trangvang247.com/ho-chi-minh/xay-dung\nhttps://trangvangvietnam.com/psearch/email.html?page=1\nhttps://congdongdoanhnghiep.vn/doanh-nghiep-tai/ho-chi-minh',
+      'Ví dụ:\nhttps://dichvucong.online.gov.vn/website-banhang-79\nhttps://trangvang247.com/ho-chi-minh/xay-dung\nhttps://trangvangvietnam.com/psearch/email.html?page=1\nhttps://congdongdoanhnghiep.vn/doanh-nghiep-tai/ho-chi-minh',
     maxPagesLabel: 'Số trang tối đa mỗi tổ hợp:',
     chromeSectionLabel:
       'Mở cửa sổ Chrome cổng 9222 để quan sát trực tiếp nguồn đang chọn (Mặc định TẮT - Chạy ngầm HTTP tốc độ cao)',
@@ -260,14 +269,54 @@ export const UI_CONFIG = {
       } as Record<string, string>,
     },
     tv247Health: {
-      checkBtn: 'Kiểm tra kết nối 3 nguồn danh bạ',
-      checkingBtn: 'Đang kiểm tra 3 nguồn...',
+      checkBtn: 'Kiểm tra kết nối 4 nguồn danh bạ',
+      checkingBtn: 'Đang kiểm tra 4 nguồn...',
       statusLabels: {
         ONLINE: 'Ổn định',
         SLOW: 'Phản hồi chậm',
         UPSTREAM_502: 'Lỗi Gateway 502',
         CLOUDFLARE_BLOCKED: 'Cloudflare chặn HTTP (403)',
         OFFLINE: 'Không kết nối được',
+      } as Record<string, string>,
+    },
+    diagnosticConsole: {
+      title: 'Console Chẩn Đoán Thời Gian Thực (SSE Live Diagnostics)',
+      liveBadge: 'TRỰC TIẾP SSE',
+      pollBadge: 'DỰ PHÒNG POLLING',
+      connectingBadge: 'ĐANG KẾT NỐI',
+      totalEventsLabel: 'Sự kiện',
+      warnLabel: 'Cảnh báo',
+      errorLabel: 'Lỗi',
+      pinnedTitle: 'Vấn Đề & Cảnh Báo Đang Phát Sinh Trong Quá Trình Chạy',
+      healthyBanner:
+        'Hệ thống đang vận hành trơn tru - Chưa phát hiện sự cố nghẽn hay chặn tường lửa.',
+      markResolvedBtn: 'Đánh dấu đã xem',
+      occurrencesPrefix: 'Lần xảy ra:',
+      autoActionPrefix: 'Tự xử lý:',
+      searchPlaceholder: 'Tìm tên miền, mã lỗi, URL...',
+      pauseScrollBtn: 'Tạm dừng tự cuộn',
+      resumeScrollBtn: 'Tiếp tục tự cuộn',
+      copyReportBtn: 'Sao chép báo cáo',
+      exportTxtBtn: 'Xuất .txt',
+      clearBtn: 'Xóa log',
+      emptyLogs:
+        'Chưa có sự kiện chẩn đoán nào. Hệ thống sẽ đẩy tức thì mọi cảnh báo, độ trễ, mã HTTP và lỗi khi bắt đầu chạy.',
+      filters: [
+        { code: 'ALL', label: 'Tất cả (Live)' },
+        { code: 'ISSUES', label: 'Chỉ Lỗi & Cảnh Báo' },
+        { code: 'LANE1_DIR', label: 'Làn 1: Danh Bạ' },
+        { code: 'LANE2_WEB', label: 'Làn 2: Website' },
+        { code: 'LANE3_SMTP', label: 'Làn 3: SMTP' },
+        { code: 'CHROME_9222', label: 'Chrome 9222' },
+      ],
+      metricSourceLabels: {
+        ONLINEGOV: 'Online.gov.vn',
+        TRANGVANGVIETNAM: 'Trang Vàng VN',
+        TRANGVANG247: 'TrangVang247',
+        CONGDONGDOANHNGHIEP: 'VBC',
+        WEBSITE_CRAWLER: 'Làn 2 Web',
+        SMTP_VERIFIER: 'Cổng SMTP 25',
+        CHROME_9222: 'Chrome 9222',
       } as Record<string, string>,
     },
   },
@@ -279,11 +328,13 @@ export const UI_CONFIG = {
     filterSource: 'Nguồn danh bạ',
     sourceOptions: [
       { code: 'ALL', label: 'Tất cả nguồn danh bạ' },
+      { code: 'ONLINEGOV', label: 'Bộ Công Thương (Online.gov.vn)' },
       { code: 'TRANGVANG247', label: 'TrangVang247' },
       { code: 'TRANGVANGVIETNAM', label: 'Trang Vàng VN' },
       { code: 'CONGDONGDOANHNGHIEP', label: 'Cộng Đồng DN (VBC)' },
     ],
     sourceDirectoryLabels: {
+      ONLINEGOV: 'Online.gov.vn',
       TRANGVANG247: 'TrangVang247',
       TRANGVANGVIETNAM: 'Trang Vàng VN',
       CONGDONGDOANHNGHIEP: 'Cộng Đồng DN (VBC)',
@@ -331,6 +382,7 @@ export const UI_CONFIG = {
     originOptions: [
       { code: 'ALL', label: 'Tất cả nguồn' },
       { code: 'COMPANY_WEBSITE', label: 'Từ Website doanh nghiệp' },
+      { code: 'ONLINEGOV_DIRECT', label: 'Bộ Công Thương (Trực tiếp)' },
       { code: 'TV247_DIRECT', label: 'TrangVang247 (Trực tiếp)' },
       { code: 'TVVN_DIRECT', label: 'Trang Vàng VN (Trực tiếp)' },
       { code: 'CDDN_AUTH_DIRECT', label: 'Cộng Đồng DN VBC (Mở khóa)' },
@@ -398,6 +450,7 @@ export const UI_CONFIG = {
     } as Record<string, string>,
     foundOrigin: {
       COMPANY_WEBSITE: 'Website công ty',
+      ONLINEGOV_DIRECT: 'Bộ Công Thương (Online.gov.vn)',
       TV247_DIRECT: 'TrangVang247 trực tiếp',
       TVVN_DIRECT: 'Trang Vàng VN',
       CDDN_AUTH_DIRECT: 'Cộng Đồng DN (VBC)',

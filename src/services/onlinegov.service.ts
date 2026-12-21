@@ -1,0 +1,1140 @@
+import * as cheerio from 'cheerio';
+import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
+import {
+  DynamicWorkerQueue,
+  OnlineGovCookieJar,
+  fetchOnlineGovResilient,
+  formatTimeLog,
+  isGlobalStopRequested,
+  onlineGovOriginGate,
+  runConcurrent,
+  sleep,
+  type Tv247PaceMode,
+} from '@/lib/async-queue';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
+import {
+  classifyAndNormalizeAnyEmail,
+  extractEmailsFromHtml,
+  stripDecorativeEmoji,
+} from '@/lib/email-extractor';
+import {
+  evaluateEntityEmailCoherence,
+  sanitizeOfficialCompanyWebsite,
+} from '@/lib/entity-email-guard';
+import type {
+  DirectorySourceHealthItem,
+  PreviewBusinessItem,
+  TaxonomyItemData,
+} from '@/types/tv247';
+import type {
+  TurboDiscoveredDirectEmail,
+  TurboDiscoveredWebsiteItem,
+} from '@/services/trangvang247.service';
+
+export const ONLINEGOV_ORIGIN = 'https://dichvucong.online.gov.vn';
+export const OGOV_REGION_PREFIX = 'OGOV_REGION_';
+export const OGOV_CAT_PREFIX = 'OGOV_CAT_';
+
+export const ONLINEGOV_PRIORITY_PROVINCES: Array<{ id: string; code: string; name: string }> = [
+  { id: '79', code: '79', name: 'Hồ Chí Minh' },
+  { id: '80', code: '80', name: 'Tây Ninh' },
+  { id: '01', code: '01', name: 'Hà Nội' },
+  { id: '75', code: '75', name: 'Đồng Nai' },
+  { id: '24', code: '24', name: 'Bắc Ninh' },
+  { id: '31', code: '31', name: 'Hải Phòng' },
+  { id: '48', code: '48', name: 'Đà Nẵng' },
+  { id: '92', code: '92', name: 'Cần Thơ' },
+  { id: '33', code: '33', name: 'Hưng Yên' },
+  { id: '19', code: '19', name: 'Thái Nguyên' },
+  { id: '38', code: '38', name: 'Thanh Hóa' },
+  { id: '40', code: '40', name: 'Nghệ An' },
+  { id: '56', code: '56', name: 'Khánh Hòa' },
+  { id: '25', code: '25', name: 'Phú Thọ' },
+  { id: '37', code: '37', name: 'Ninh Bình' },
+  { id: '22', code: '22', name: 'Quảng Ninh' },
+  { id: '46', code: '46', name: 'Huế' },
+  { id: '68', code: '68', name: 'Lâm Đồng' },
+  { id: '66', code: '66', name: 'Đăk Lăk' },
+  { id: '52', code: '52', name: 'Gia Lai' },
+  { id: '91', code: '91', name: 'An Giang' },
+  { id: '82', code: '82', name: 'Đồng Tháp' },
+  { id: '86', code: '86', name: 'Vĩnh Long' },
+  { id: '96', code: '96', name: 'Cà Mau' },
+  { id: '51', code: '51', name: 'Quảng Ngãi' },
+  { id: '44', code: '44', name: 'Quảng Trị' },
+  { id: '41', code: '41', name: 'Hà Tĩnh' },
+  { id: '04', code: '04', name: 'Cao Bằng' },
+  { id: '11', code: '11', name: 'Điện Biên' },
+  { id: '12', code: '12', name: 'Lai Châu' },
+  { id: '20', code: '20', name: 'Lạng Sơn' },
+  { id: '15', code: '15', name: 'Lào Cai' },
+  { id: '14', code: '14', name: 'Sơn La' },
+  { id: '08', code: '08', name: 'Tuyên Quang' },
+];
+
+export const ONLINEGOV_DEFAULT_CATEGORIES: Array<{ code: string; name: string }> = [
+  {
+    code: 'website-banhang',
+    name: 'Website TMĐT bán hàng đã thông báo (/website-banhang-{id})',
+  },
+  {
+    code: 'website-ccdv',
+    name: 'Website cung cấp dịch vụ / Sàn TMĐT (/website-ccdv-{id})',
+  },
+  {
+    code: 'list-new',
+    name: 'Website / Ứng dụng TMĐT mới duyệt (/WebDetails/ListNewAppMap/{id})',
+  },
+  {
+    code: 'all-sct',
+    name: 'Toàn bộ Website Sở Công Thương (/Home/AllWebSCT)',
+  },
+];
+
+export interface OnlineGovParsedCard {
+  listingUrl: string;
+  slug: string;
+  companyName: string;
+  regionName: string;
+  categoryName: string;
+  address: string | null;
+  phone: string | null;
+  taxCode: string | null;
+  rawWebsiteUrl: string | null;
+  websiteUrl: string | null;
+  cleanDomain: string | null;
+  websiteStatus: 'VALID' | 'SOCIAL_SKIPPED' | 'MISSING';
+  directGmails: Array<{ canonicalGmail: string; email: string }>;
+  directWorkEmails: string[];
+}
+
+function cleanText(raw: string): string {
+  return stripDecorativeEmoji(raw || '').replace(/\s+/g, ' ').trim();
+}
+
+function extractBestDomainFromText(rawDomainText: string): {
+  rawWebsiteUrl: string | null;
+  websiteUrl: string | null;
+  cleanDomain: string | null;
+  websiteStatus: 'VALID' | 'SOCIAL_SKIPPED' | 'MISSING';
+} {
+  const cleaned = cleanText(rawDomainText);
+  if (!cleaned) {
+    return {
+      rawWebsiteUrl: null,
+      websiteUrl: null,
+      cleanDomain: null,
+      websiteStatus: 'MISSING',
+    };
+  }
+
+  const tokens = cleaned
+    .split(/[\s,;|]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.includes('.'));
+
+  let sawSocialOrMarketplace = false;
+  let firstRaw: string | null = null;
+
+  for (const tok of tokens) {
+    const withProto = /^https?:\/\//i.test(tok) ? tok : `https://${tok}`;
+    if (!firstRaw) firstRaw = tok;
+    const san = sanitizeOfficialCompanyWebsite(withProto);
+    if (san.websiteUrl && san.cleanDomain) {
+      return {
+        rawWebsiteUrl: tok,
+        websiteUrl: san.websiteUrl,
+        cleanDomain: san.cleanDomain,
+        websiteStatus: 'VALID',
+      };
+    }
+    sawSocialOrMarketplace = true;
+  }
+
+  return {
+    rawWebsiteUrl: firstRaw,
+    websiteUrl: null,
+    cleanDomain: null,
+    websiteStatus: sawSocialOrMarketplace ? 'SOCIAL_SKIPPED' : 'MISSING',
+  };
+}
+
+function filterValidOgovEmails(
+  rawEmails: string[],
+  companyName: string,
+  cleanDomain: string | null,
+  foundOnUrl: string
+): {
+  gmails: Array<{ canonicalGmail: string; email: string }>;
+  workEmails: string[];
+} {
+  const gmMap = new Map<string, { canonicalGmail: string; email: string }>();
+  const workSet = new Set<string>();
+
+  for (const raw of rawEmails) {
+    const cls = classifyAndNormalizeAnyEmail(raw);
+    if (!cls.valid || !cls.email) continue;
+    const guard = evaluateEntityEmailCoherence({
+      email: cls.email,
+      emailType: cls.emailType,
+      emailDomain: cls.emailDomain,
+      companyName,
+      cleanCompanyDomain: cleanDomain,
+      foundOnUrl,
+      foundOrigin: 'ONLINEGOV_DIRECT',
+    });
+    if (!guard.valid || guard.auditBucket === 'CONFIRMED_JUNK') continue;
+    if (cls.emailType === 'GMAIL') {
+      gmMap.set(cls.canonicalKey, { canonicalGmail: cls.canonicalKey, email: cls.email });
+    } else {
+      workSet.add(cls.email);
+    }
+  }
+
+  return {
+    gmails: Array.from(gmMap.values()),
+    workEmails: Array.from(workSet),
+  };
+}
+
+export function resolveOnlineGovProvince(rawCode?: string): {
+  id: string;
+  code: string;
+  name: string;
+} {
+  const bare = (rawCode || '')
+    .replace(OGOV_REGION_PREFIX, '')
+    .trim()
+    .toLowerCase();
+  if (!bare) return ONLINEGOV_PRIORITY_PROVINCES[0];
+
+  const found = ONLINEGOV_PRIORITY_PROVINCES.find(
+    (p) =>
+      p.id === bare ||
+      p.code === bare ||
+      p.id === bare.padStart(2, '0') ||
+      p.name.toLowerCase() === bare
+  );
+  if (found) return found;
+
+  if (/^\d{1,2}$/.test(bare)) {
+    const padded = bare.padStart(2, '0');
+    return { id: padded, code: padded, name: `Tỉnh mã ${padded}` };
+  }
+
+  return ONLINEGOV_PRIORITY_PROVINCES[0];
+}
+
+export function resolveOnlineGovCategory(rawCode?: string): {
+  code: string;
+  name: string;
+} {
+  const bare = (rawCode || '').replace(OGOV_CAT_PREFIX, '').trim().toLowerCase();
+  const found = ONLINEGOV_DEFAULT_CATEGORIES.find((c) => c.code === bare);
+  return found || ONLINEGOV_DEFAULT_CATEGORIES[0];
+}
+
+export function buildOnlineGovRequestSpec(params: {
+  provinceSlug?: string;
+  categorySlug?: string;
+  directUrl?: string;
+  page: number;
+}): {
+  entryUrl: string;
+  pageUrl: string;
+  method: 'GET' | 'POST';
+  body?: string;
+  referer?: string;
+  regionLabel: string;
+  categoryLabel: string;
+  tinhId: string;
+  catCode: string;
+} {
+  const page = Math.max(1, params.page);
+
+  if (params.directUrl?.trim()) {
+    const parsed = parseOnlineGovUrl(params.directUrl);
+    if (parsed.kind === 'LIST' && parsed.listUrl) {
+      const catCode = parsed.catCode || 'website-banhang';
+      const tinhId = parsed.tinhId || '79';
+      const prov = resolveOnlineGovProvince(tinhId);
+      const cat = resolveOnlineGovCategory(catCode);
+      if (page === 1) {
+        return {
+          entryUrl: parsed.listUrl,
+          pageUrl: parsed.listUrl,
+          method: 'GET',
+          regionLabel: prov.name,
+          categoryLabel: cat.name,
+          tinhId,
+          catCode,
+        };
+      }
+      return buildAjaxPageSpec(parsed.listUrl, catCode, tinhId, page, prov.name, cat.name);
+    }
+  }
+
+  const prov = resolveOnlineGovProvince(params.provinceSlug);
+  const cat = resolveOnlineGovCategory(params.categorySlug);
+
+  let entryUrl = `${ONLINEGOV_ORIGIN}/website-banhang-${prov.id}`;
+  if (cat.code === 'website-ccdv') {
+    entryUrl = `${ONLINEGOV_ORIGIN}/website-ccdv-${prov.id}`;
+  } else if (cat.code === 'list-new') {
+    entryUrl = `${ONLINEGOV_ORIGIN}/WebDetails/ListNewAppMap/${prov.id}`;
+  } else if (cat.code === 'all-sct') {
+    entryUrl = `${ONLINEGOV_ORIGIN}/Home/AllWebSCT?type=1&tinhId=${prov.id}`;
+  }
+
+  if (page === 1) {
+    return {
+      entryUrl,
+      pageUrl: entryUrl,
+      method: 'GET',
+      regionLabel: prov.name,
+      categoryLabel: cat.name,
+      tinhId: prov.id,
+      catCode: cat.code,
+    };
+  }
+
+  return buildAjaxPageSpec(entryUrl, cat.code, prov.id, page, prov.name, cat.name);
+}
+
+function buildAjaxPageSpec(
+  entryUrl: string,
+  catCode: string,
+  tinhId: string,
+  page: number,
+  regionLabel: string,
+  categoryLabel: string
+) {
+  let pageUrl = `${ONLINEGOV_ORIGIN}/WebDetails/SearchListWebsiteNotifyMapLoadPage`;
+  let body = `indexPage=${page}`;
+
+  if (catCode === 'website-ccdv') {
+    pageUrl = `${ONLINEGOV_ORIGIN}/WebDetails/SearchListWebsiteMapLoadPage`;
+    body = `indexPage=${page}`;
+  } else if (catCode === 'list-new') {
+    pageUrl = `${ONLINEGOV_ORIGIN}/WebDetails/SearchDataListNewAppMapLoadPage`;
+    body = `indexPage=${page}`;
+  } else if (catCode === 'all-sct') {
+    pageUrl = `${ONLINEGOV_ORIGIN}/Home/AllWebLoadPageSCT`;
+    body = `indexPage=${page}&type=1&tinhId=${encodeURIComponent(tinhId)}`;
+  }
+
+  return {
+    entryUrl,
+    pageUrl,
+    method: 'POST' as const,
+    body,
+    referer: entryUrl,
+    regionLabel,
+    categoryLabel,
+    tinhId,
+    catCode,
+  };
+}
+
+export function parseOnlineGovUrl(rawUrl: string): {
+  kind: 'LIST' | 'DETAIL' | 'INVALID';
+  listUrl?: string;
+  detailUrl?: string;
+  tinhId?: string;
+  catCode?: string;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { kind: 'INVALID' };
+  const withProto = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `${ONLINEGOV_ORIGIN}/${trimmed.replace(/^\/+/, '')}`;
+
+  let u: URL;
+  try {
+    u = new URL(withProto);
+  } catch {
+    return { kind: 'INVALID' };
+  }
+
+  const host = u.hostname.toLowerCase();
+  if (!host.endsWith('online.gov.vn')) {
+    return { kind: 'INVALID' };
+  }
+
+  const p = u.pathname;
+  if (/DetailWebsite|AppDetails|WebDetails\/Home/i.test(p)) {
+    return { kind: 'DETAIL', detailUrl: u.toString() };
+  }
+
+  const mBh = p.match(/\/website-banhang-(\d+)/i);
+  if (mBh) return { kind: 'LIST', listUrl: u.toString(), tinhId: mBh[1], catCode: 'website-banhang' };
+
+  const mCcdv = p.match(/\/website-ccdv-(\d+)/i);
+  if (mCcdv) return { kind: 'LIST', listUrl: u.toString(), tinhId: mCcdv[1], catCode: 'website-ccdv' };
+
+  const mApp = p.match(/\/ListNewAppMap\/(\d+)/i);
+  if (mApp) return { kind: 'LIST', listUrl: u.toString(), tinhId: mApp[1], catCode: 'list-new' };
+
+  const mSct = p.match(/\/sct-(\d+)/i);
+  if (mSct) {
+    return {
+      kind: 'LIST',
+      listUrl: `${ONLINEGOV_ORIGIN}/website-banhang-${mSct[1]}`,
+      tinhId: mSct[1],
+      catCode: 'website-banhang',
+    };
+  }
+
+  if (/AllWebSCT/i.test(p)) {
+    return {
+      kind: 'LIST',
+      listUrl: u.toString(),
+      tinhId: u.searchParams.get('tinhId') || '79',
+      catCode: 'all-sct',
+    };
+  }
+
+  return { kind: 'LIST', listUrl: u.toString(), tinhId: '79', catCode: 'website-banhang' };
+}
+
+/**
+ * Exact parser matching verified HTML structure of dichvucong.online.gov.vn:
+ * - Card wrapper: .WebApp
+ * - Domain link text: h3.web-can-trai a
+ * - Company name: p.domain-web a
+ * - Address: a.icon-map-content
+ * - Detail URL: onclick="EditAction('/WebDetails/DetailWebsite?id=...')"
+ * - Pagination: ul.pager [onclick*="GetWebsitePage(N)"]
+ */
+export function parseOnlineGovCardsHtml(
+  html: string,
+  pageUrl: string,
+  fallbackRegion = 'Hồ Chí Minh',
+  fallbackCategory = 'Website TMĐT bán hàng'
+): {
+  items: OnlineGovParsedCard[];
+  maxPage: number;
+  hasNextPage: boolean;
+  totalEstimate: number | null;
+} {
+  const $ = cheerio.load(html || '');
+  $('footer, .footer, #footer, script, style, noscript').remove();
+
+  const items: OnlineGovParsedCard[] = [];
+  const seenKeys = new Set<string>();
+
+  $('.WebApp').each((_, cardEl) => {
+    const card = $(cardEl);
+
+    const domainText =
+      cleanText(card.find('h3.web-can-trai a').first().text()) ||
+      cleanText(card.find('h3 a').first().text()) ||
+      cleanText(card.find('h3').first().text());
+
+    const companyName =
+      cleanText(card.find('p.domain-web a').first().text()) ||
+      cleanText(card.find('p.domain-web').first().text()) ||
+      domainText;
+
+    const addressRaw =
+      cleanText(card.find('a.icon-map-content').first().text()) ||
+      cleanText(card.find('.addressv2').first().text());
+    const address = addressRaw || null;
+
+    let detailRel = '';
+    card.find('[onclick]').each((__, node) => {
+      if (detailRel) return;
+      const oc = $(node).attr('onclick') || '';
+      const m = oc.match(/(?:EditAction|CreateAction)\(\s*['"]([^'"]+)['"]\s*\)/i);
+      if (m?.[1]) {
+        detailRel = m[1].trim();
+      }
+    });
+
+    const listingUrl = detailRel
+      ? new URL(detailRel, ONLINEGOV_ORIGIN).toString()
+      : pageUrl;
+
+    const domainInfo = extractBestDomainFromText(domainText);
+    if (!companyName && !domainInfo.rawWebsiteUrl) return;
+
+    const cardKey = `${domainInfo.cleanDomain || ''}|${listingUrl}|${companyName.toLowerCase()}`;
+    if (seenKeys.has(cardKey)) return;
+    seenKeys.add(cardKey);
+
+    const cardHtml = card.html() || '';
+    const extractedEmails = extractEmailsFromHtml(cardHtml).allEmails.map((e) => e.email);
+    const safeEmails = filterValidOgovEmails(
+      extractedEmails,
+      companyName || domainText,
+      domainInfo.cleanDomain,
+      listingUrl
+    );
+
+    const idMatch = listingUrl.match(/[?&]id=(\d+)/i);
+    const slug = idMatch
+      ? `ogov-${idMatch[1]}`
+      : `ogov-${(domainInfo.cleanDomain || companyName).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48)}`;
+
+    items.push({
+      listingUrl,
+      slug,
+      companyName: companyName || domainInfo.cleanDomain || 'Doanh nghiệp TMĐT',
+      regionName: fallbackRegion,
+      categoryName: fallbackCategory,
+      address,
+      phone: null,
+      taxCode: null,
+      rawWebsiteUrl: domainInfo.rawWebsiteUrl,
+      websiteUrl: domainInfo.websiteUrl,
+      cleanDomain: domainInfo.cleanDomain,
+      websiteStatus: domainInfo.websiteStatus,
+      directGmails: safeEmails.gmails,
+      directWorkEmails: safeEmails.workEmails,
+    });
+  });
+
+  let maxPage = 1;
+  $('ul.pager [onclick*="GetWebsitePage("], .pagination [onclick*="GetWebsitePage("]').each(
+    (_, node) => {
+      const oc = $(node).attr('onclick') || '';
+      const m = oc.match(/GetWebsitePage\(\s*(\d+)\s*\)/i);
+      if (m) {
+        const num = Number(m[1]);
+        if (Number.isFinite(num) && num > maxPage) maxPage = num;
+      }
+    }
+  );
+
+  let currentPage = 1;
+  const selectedTxt = cleanText($('ul.pager li.selected a, ul.pager li.selected').first().text());
+  if (/^\d+$/.test(selectedTxt)) {
+    currentPage = Number(selectedTxt);
+  }
+
+  let totalEstimate: number | null = null;
+  const countTxt = cleanText($('span.count').first().text()).replace(/[.,\s]/g, '');
+  if (/^\d+$/.test(countTxt)) {
+    totalEstimate = Number(countTxt);
+  } else if (maxPage > 1) {
+    totalEstimate = maxPage * 10;
+  }
+
+  return {
+    items,
+    maxPage,
+    hasNextPage: currentPage < maxPage,
+    totalEstimate,
+  };
+}
+
+export function parseOnlineGovDetailHtml(
+  html: string,
+  detailUrl: string,
+  fallbackCompany = ''
+): {
+  companyName: string | null;
+  phone: string | null;
+  taxCode: string | null;
+  address: string | null;
+  directGmails: Array<{ canonicalGmail: string; email: string }>;
+  directWorkEmails: string[];
+} {
+  const $ = cheerio.load(html || '');
+  $('script, style, noscript, footer').remove();
+  const bodyText = cleanText($('body').text());
+
+  const phoneMatch = bodyText.match(
+    /Điện thoại\s*:?\s*((?:\+84|0)[\d.\-\s]{7,15}|1[89]00[\d.\-\s]{4,8})/i
+  );
+  const taxMatch = bodyText.match(/MST\/ĐKKD\/QĐTL\s*:?\s*([0-9A-Za-z-]{8,20})/i);
+  const addrMatch = bodyText.match(
+    /Trụ sở Doanh nghiệp\s*:?\s*([^]+?)(?=Tỉnh\/Thành phố|Quốc gia|Điện thoại|Website|$)/i
+  );
+  const nameMatch = bodyText.match(
+    /Tên Doanh nghiệp\s*:?\s*([^]+?)(?=MST\/ĐKKD|Trụ sở|Tỉnh\/Thành phố|Điện thoại|$)/i
+  );
+
+  const companyName = nameMatch?.[1] ? cleanText(nameMatch[1]) : fallbackCompany || null;
+  const extractedEmails = extractEmailsFromHtml(html || '').allEmails.map((e) => e.email);
+  const safeEmails = filterValidOgovEmails(
+    extractedEmails,
+    companyName || '',
+    null,
+    detailUrl
+  );
+
+  return {
+    companyName,
+    phone: phoneMatch?.[1] ? cleanText(phoneMatch[1]) : null,
+    taxCode: taxMatch?.[1] ? cleanText(taxMatch[1]) : null,
+    address: addrMatch?.[1] ? cleanText(addrMatch[1]) : null,
+    directGmails: safeEmails.gmails,
+    directWorkEmails: safeEmails.workEmails,
+  };
+}
+
+async function ensureOnlineGovTaxonomySeeded(): Promise<void> {
+  const existing = await prisma.taxonomyItem.count({
+    where: { code: { startsWith: OGOV_REGION_PREFIX } },
+  });
+  if (existing >= 10) return;
+
+  for (const prov of ONLINEGOV_PRIORITY_PROVINCES) {
+    const code = `${OGOV_REGION_PREFIX}${prov.code}`;
+    await prisma.taxonomyItem.upsert({
+      where: { type_code: { type: 'REGION', code } },
+      update: { name: prov.name, url: `${ONLINEGOV_ORIGIN}/website-banhang-${prov.id}` },
+      create: {
+        type: 'REGION',
+        code,
+        name: prov.name,
+        url: `${ONLINEGOV_ORIGIN}/website-banhang-${prov.id}`,
+      },
+    });
+  }
+
+  for (const cat of ONLINEGOV_DEFAULT_CATEGORIES) {
+    const code = `${OGOV_CAT_PREFIX}${cat.code}`;
+    await prisma.taxonomyItem.upsert({
+      where: { type_code: { type: 'CATEGORY', code } },
+      update: { name: cat.name, url: ONLINEGOV_ORIGIN },
+      create: {
+        type: 'CATEGORY',
+        code,
+        name: cat.name,
+        url: ONLINEGOV_ORIGIN,
+      },
+    });
+  }
+}
+
+export async function getOnlineGovTaxonomyGrouped(): Promise<{
+  regions: TaxonomyItemData[];
+  categories: TaxonomyItemData[];
+}> {
+  await ensureOnlineGovTaxonomySeeded();
+  const [regions, categories] = await Promise.all([
+    prisma.taxonomyItem.findMany({
+      where: { type: 'REGION', code: { startsWith: OGOV_REGION_PREFIX } },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.taxonomyItem.findMany({
+      where: { type: 'CATEGORY', code: { startsWith: OGOV_CAT_PREFIX } },
+      orderBy: { code: 'asc' },
+    }),
+  ]);
+
+  const priorityRank = new Map(ONLINEGOV_PRIORITY_PROVINCES.map((p, idx) => [`${OGOV_REGION_PREFIX}${p.code}`, idx]));
+  const sortedRegions = [...regions].sort(
+    (a, b) => (priorityRank.get(a.code) ?? 999) - (priorityRank.get(b.code) ?? 999)
+  );
+
+  return {
+    regions: sortedRegions.map((r) => ({
+      id: r.id,
+      type: 'REGION',
+      code: r.code,
+      name: r.name,
+      url: r.url,
+    })),
+    categories: categories.map((c) => ({
+      id: c.id,
+      type: 'CATEGORY',
+      code: c.code,
+      name: c.name,
+      url: c.url,
+    })),
+  };
+}
+
+export async function syncOnlineGovTaxonomy(): Promise<{
+  regions: TaxonomyItemData[];
+  categories: TaxonomyItemData[];
+  syncedFromLive: boolean;
+}> {
+  const jar = new OnlineGovCookieJar();
+  let syncedFromLive = false;
+
+  const res = await fetchOnlineGovResilient(`${ONLINEGOV_ORIGIN}/`, {
+    cookieJar: jar,
+    timeoutMs: 14000,
+    maxRetries: 1,
+  });
+
+  if (res.ok && res.body.length > 5000) {
+    const $ = cheerio.load(res.body);
+    const seen = new Set<string>();
+    const liveProvs: Array<{ id: string; name: string }> = [];
+
+    $('a[href^="/sct-"]').each((_, a) => {
+      const href = $(a).attr('href') || '';
+      const m = href.match(/^\/sct-(\d+)$/);
+      const name = cleanText($(a).text());
+      if (m && name && !seen.has(m[1])) {
+        seen.add(m[1]);
+        liveProvs.push({ id: m[1].padStart(2, '0'), name });
+      }
+    });
+
+    if (liveProvs.length >= 20) {
+      syncedFromLive = true;
+      for (const p of liveProvs) {
+        const code = `${OGOV_REGION_PREFIX}${p.id}`;
+        await prisma.taxonomyItem.upsert({
+          where: { type_code: { type: 'REGION', code } },
+          update: { name: p.name, url: `${ONLINEGOV_ORIGIN}/website-banhang-${p.id}` },
+          create: {
+            type: 'REGION',
+            code,
+            name: p.name,
+            url: `${ONLINEGOV_ORIGIN}/website-banhang-${p.id}`,
+          },
+        });
+      }
+    }
+  }
+
+  await ensureOnlineGovTaxonomySeeded();
+  const grouped = await getOnlineGovTaxonomyGrouped();
+  return { ...grouped, syncedFromLive };
+}
+
+export async function checkOnlineGovHealth(): Promise<DirectorySourceHealthItem> {
+  const startedAt = Date.now();
+  const jar = new OnlineGovCookieJar();
+  try {
+    const res = await fetchOnlineGovResilient(`${ONLINEGOV_ORIGIN}/website-banhang-79`, {
+      cookieJar: jar,
+      timeoutMs: 10000,
+      maxRetries: 0,
+    });
+    const latencyMs = Date.now() - startedAt;
+
+    if (res.ok && res.body.length > 3000) {
+      return {
+        source: 'ONLINEGOV',
+        status: latencyMs > 4500 ? 'SLOW' : 'ONLINE',
+        statusCode: res.status,
+        latencyMs,
+        recommendation:
+          latencyMs > 4500
+            ? 'Cổng Bộ Công Thương phản hồi chậm; nên bật chế độ An Toàn Đa Máy.'
+            : 'Cổng dichvucong.online.gov.vn hoạt động ổn định, sẵn sàng lấy Website TMĐT.',
+      };
+    }
+
+    return {
+      source: 'ONLINEGOV',
+      status: res.status >= 500 ? 'UPSTREAM_502' : 'OFFLINE',
+      statusCode: res.status,
+      latencyMs,
+      recommendation:
+        res.status === 0
+          ? `Không kết nối được dichvucong.online.gov.vn (${res.error || 'NET_ERR'}).`
+          : `Cổng Bộ Công Thương trả HTTP ${res.status}.`,
+    };
+  } catch (err) {
+    return {
+      source: 'ONLINEGOV',
+      status: 'OFFLINE',
+      statusCode: 0,
+      latencyMs: Date.now() - startedAt,
+      recommendation: `Lỗi kết nối Bộ Công Thương: ${err instanceof Error ? err.message : 'NET_ERR'}.`,
+    };
+  }
+}
+
+export async function previewOnlineGov(params: {
+  provinceSlug?: string;
+  categorySlug?: string;
+  directUrl?: string;
+  fetchDetailPhone?: boolean;
+}): Promise<{
+  totalEstimate: number | null;
+  pageUrl: string;
+  items: PreviewBusinessItem[];
+}> {
+  const jar = new OnlineGovCookieJar();
+  const spec = buildOnlineGovRequestSpec({
+    provinceSlug: params.provinceSlug,
+    categorySlug: params.categorySlug,
+    directUrl: params.directUrl,
+    page: 1,
+  });
+
+  const res = await fetchOnlineGovResilient(spec.entryUrl, {
+    cookieJar: jar,
+    timeoutMs: 18000,
+    maxRetries: 1,
+  });
+
+  if (!res.ok) {
+    throw new Error(
+      `Không kết nối được dichvucong.online.gov.vn (HTTP ${res.status}${res.error ? ` - ${res.error}` : ''}).`
+    );
+  }
+
+  const parsed = parseOnlineGovCardsHtml(
+    res.body,
+    spec.entryUrl,
+    spec.regionLabel,
+    spec.categoryLabel
+  );
+
+  if (parsed.items.length === 0) {
+    diagnosticLogger.log({
+      level: 'WARN',
+      lane: 'LANE1_DIR',
+      source: 'ONLINEGOV',
+      code: 'ZERO_COMPANIES_ON_PAGE',
+      message: `Trang Bộ Công Thương trả HTTP 200 nhưng không bóc được doanh nghiệp (${res.body.length} bytes).`,
+      url: spec.entryUrl,
+      httpStatus: res.status,
+    });
+  }
+
+  if (params.fetchDetailPhone) {
+    const sample = parsed.items.slice(0, 5);
+    await runConcurrent(
+      sample,
+      async (card) => {
+        if (!card.listingUrl.includes('DetailWebsite')) return;
+        const detRes = await fetchOnlineGovResilient(card.listingUrl, {
+          cookieJar: jar,
+          referer: spec.entryUrl,
+          timeoutMs: 10000,
+          maxRetries: 0,
+        });
+        if (!detRes.ok) return;
+        const det = parseOnlineGovDetailHtml(detRes.body, card.listingUrl, card.companyName);
+        if (det.phone) card.phone = det.phone;
+        if (det.taxCode) card.taxCode = det.taxCode;
+        if (!card.address && det.address) card.address = det.address;
+        const gmMap = new Map(card.directGmails.map((g) => [g.canonicalGmail, g]));
+        for (const g of det.directGmails) gmMap.set(g.canonicalGmail, g);
+        card.directGmails = Array.from(gmMap.values());
+        card.directWorkEmails = Array.from(
+          new Set([...card.directWorkEmails, ...det.directWorkEmails])
+        );
+      },
+      { concurrency: 2, minDelayMs: 100, maxDelayMs: 250 }
+    );
+  }
+
+  return {
+    totalEstimate: parsed.totalEstimate ?? parsed.items.length,
+    pageUrl: spec.entryUrl,
+    items: parsed.items.map((c) => ({
+      slug: c.slug,
+      sourceDirectory: 'ONLINEGOV',
+      tv247ListingUrl: c.listingUrl,
+      companyName: c.companyName,
+      regionName: c.regionName,
+      categoryName: c.categoryName,
+      address: c.address,
+      phone: c.phone,
+      rawWebsiteUrl: c.rawWebsiteUrl,
+      websiteUrl: c.websiteUrl,
+      cleanDomain: c.cleanDomain,
+      websiteStatus: c.websiteStatus,
+      websiteSourceMethod: 'ONLINEGOV_LIST',
+      directoryGmails: c.directGmails,
+      directoryWorkEmails: c.directWorkEmails,
+    })),
+  };
+}
+
+export async function streamHarvestOnlineGovForTurbo(params: {
+  batchId: string;
+  provinceSlug?: string;
+  categorySlug?: string;
+  directUrl?: string;
+  maxPages?: number;
+  fetchDetailPhone?: boolean;
+  tv247PaceMode?: Tv247PaceMode;
+  signal?: AbortSignal;
+  isPaused?: () => boolean;
+  onLog?: (line: string) => void;
+  onPageDone?: (info: {
+    page: number;
+    totalPages: number;
+    companiesSaved: number;
+    pageCompaniesSaved?: number;
+  }) => void;
+  onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
+  onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
+}): Promise<{
+  pagesScanned: number;
+  companiesSaved: number;
+  websitesQueued: number;
+  directGmailsSaved: number;
+}> {
+  await ensureSqliteWalMode();
+  onlineGovOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+
+  const maxPages = Math.max(1, params.maxPages ?? 30);
+  const jar = new OnlineGovCookieJar();
+  let pagesScanned = 0;
+  let companiesSaved = 0;
+  let websitesQueued = 0;
+  let directGmailsSaved = 0;
+  let detectedMaxPage = maxPages;
+
+  const [existingSites, existingGmails] = await Promise.all([
+    prisma.businessSite.findMany({ select: { id: true, dedupeKey: true } }),
+    prisma.businessGmail.findMany({ select: { canonicalGmail: true } }),
+  ]);
+  const siteIdByDedupeKey = new Map(existingSites.map((s) => [s.dedupeKey, s.id]));
+  const knownCanonicalGmails = new Set(existingGmails.map((g) => g.canonicalGmail));
+  const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
+    async (task) => {
+      await task();
+    },
+    { concurrency: 1, signal: params.signal }
+  );
+
+  let prevPageSig = '';
+
+  for (let page = 1; page <= Math.min(maxPages, detectedMaxPage); page += 1) {
+    if (params.signal?.aborted || isGlobalStopRequested()) break;
+    while (params.isPaused?.() && !params.signal?.aborted) {
+      await sleep(150);
+    }
+
+    const spec = buildOnlineGovRequestSpec({
+      provinceSlug: params.provinceSlug,
+      categorySlug: params.categorySlug,
+      directUrl: params.directUrl,
+      page,
+    });
+
+    const res = await fetchOnlineGovResilient(spec.pageUrl, {
+      method: spec.method,
+      body: spec.body,
+      referer: spec.referer,
+      cookieJar: jar,
+      timeoutMs: 18000,
+      maxRetries: 2,
+      signal: params.signal,
+      onRetryLog: params.onLog,
+    });
+
+    if (!res.ok) {
+      params.onLog?.(
+        formatTimeLog(
+          `[ONLINEGOV HTTP ${res.status}] Bỏ qua trang ${page} (${spec.regionLabel}): ${res.error || 'NET_ERR'}`
+        )
+      );
+      break;
+    }
+
+    const parsed = parseOnlineGovCardsHtml(
+      res.body,
+      spec.entryUrl,
+      spec.regionLabel,
+      spec.categoryLabel
+    );
+
+    if (page === 1 && parsed.maxPage > 1) {
+      detectedMaxPage = Math.min(maxPages, parsed.maxPage);
+    }
+
+    if (parsed.items.length === 0) {
+      diagnosticLogger.log({
+        level: 'WARN',
+        lane: 'LANE1_DIR',
+        source: 'ONLINEGOV',
+        code: 'ZERO_COMPANIES_ON_PAGE',
+        message: `ONLINEGOV trang ${page} (${spec.regionLabel}) trả 0 doanh nghiệp (${res.body.length} bytes).`,
+        url: spec.pageUrl,
+        httpStatus: res.status,
+      });
+      break;
+    }
+
+    const curSig = parsed.items
+      .map((x) => `${x.cleanDomain || ''}:${x.listingUrl}`)
+      .sort()
+      .join('|');
+    if (prevPageSig && curSig === prevPageSig) break;
+    prevPageSig = curSig;
+
+    pagesScanned += 1;
+
+    if (params.fetchDetailPhone) {
+      await runConcurrent(
+        parsed.items,
+        async (card) => {
+          if (params.signal?.aborted || isGlobalStopRequested()) return;
+          if (!card.listingUrl.includes('DetailWebsite')) return;
+          const detRes = await fetchOnlineGovResilient(card.listingUrl, {
+            cookieJar: jar,
+            referer: spec.entryUrl,
+            timeoutMs: 10000,
+            maxRetries: 0,
+            signal: params.signal,
+          });
+          if (!detRes.ok) return;
+          const det = parseOnlineGovDetailHtml(detRes.body, card.listingUrl, card.companyName);
+          if (det.phone) card.phone = det.phone;
+          if (det.taxCode) card.taxCode = det.taxCode;
+          if (!card.address && det.address) card.address = det.address;
+          const gmMap = new Map(card.directGmails.map((g) => [g.canonicalGmail, g]));
+          for (const g of det.directGmails) gmMap.set(g.canonicalGmail, g);
+          card.directGmails = Array.from(gmMap.values());
+          card.directWorkEmails = Array.from(
+            new Set([...card.directWorkEmails, ...det.directWorkEmails])
+          );
+        },
+        { concurrency: 2, minDelayMs: 80, maxDelayMs: 180 }
+      );
+    }
+
+    let pageCompaniesSaved = 0;
+
+    await new Promise<void>((resolveDone) => {
+      const onAbort = () => resolveDone();
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+      ramWriteQueue.push(async () => {
+        try {
+          const newWebsites: TurboDiscoveredWebsiteItem[] = [];
+          const newDirectEmails: TurboDiscoveredDirectEmail[] = [];
+
+          await prisma.$transaction(async (tx) => {
+            for (const biz of parsed.items) {
+              const dedupeKey = biz.cleanDomain || biz.listingUrl;
+              let siteId = siteIdByDedupeKey.get(dedupeKey);
+
+              if (!siteId) {
+                const initialStatus =
+                  biz.websiteStatus === 'VALID'
+                    ? 'PENDING'
+                    : biz.websiteStatus === 'SOCIAL_SKIPPED'
+                      ? 'SOCIAL_SKIPPED'
+                      : 'NO_WEBSITE';
+
+                const created = await tx.businessSite
+                  .create({
+                    data: {
+                      dedupeKey,
+                      batchId: params.batchId,
+                      sourceDirectory: 'ONLINEGOV',
+                      companyName: biz.companyName,
+                      regionName: biz.regionName,
+                      categoryName: biz.categoryName,
+                      address: biz.address,
+                      phone: biz.phone,
+                      tv247ListingUrl: biz.listingUrl,
+                      rawWebsiteUrl: biz.rawWebsiteUrl,
+                      websiteUrl: biz.websiteUrl,
+                      cleanDomain: biz.cleanDomain,
+                      directoryEmail:
+                        biz.directGmails[0]?.email ?? biz.directWorkEmails[0] ?? null,
+                      webCrawlStatus: initialStatus,
+                      workEmailsNote:
+                        biz.directWorkEmails.length > 0
+                          ? biz.directWorkEmails.join(', ')
+                          : null,
+                    },
+                  })
+                  .catch(() => null);
+
+                if (created) {
+                  siteId = created.id;
+                  siteIdByDedupeKey.set(dedupeKey, created.id);
+                  companiesSaved += 1;
+                  pageCompaniesSaved += 1;
+
+                  if (initialStatus === 'PENDING' && created.websiteUrl) {
+                    websitesQueued += 1;
+                    newWebsites.push({
+                      id: created.id,
+                      batchId: params.batchId,
+                      companyName: created.companyName,
+                      regionName: created.regionName,
+                      categoryName: created.categoryName,
+                      phone: created.phone,
+                      address: created.address,
+                      websiteUrl: created.websiteUrl,
+                      cleanDomain: created.cleanDomain,
+                      workEmailsNote: created.workEmailsNote,
+                    });
+                  }
+                }
+              }
+
+              if (!siteId) continue;
+
+              for (const rawEmail of [
+                ...biz.directGmails.map((g) => g.email),
+                ...biz.directWorkEmails,
+              ]) {
+                const cls = classifyAndNormalizeAnyEmail(rawEmail);
+                if (!cls.valid || !cls.email || knownCanonicalGmails.has(cls.canonicalKey)) {
+                  continue;
+                }
+                const savedEm = await tx.businessGmail
+                  .create({
+                    data: {
+                      canonicalGmail: cls.canonicalKey,
+                      email: cls.email,
+                      emailType: cls.emailType,
+                      emailDomain: cls.emailDomain,
+                      businessId: siteId,
+                      batchId: params.batchId,
+                      companyName: biz.companyName,
+                      regionName: biz.regionName,
+                      categoryName: biz.categoryName,
+                      phone: biz.phone,
+                      address: biz.address,
+                      websiteUrl: biz.websiteUrl,
+                      foundOnUrl: biz.listingUrl,
+                      foundOrigin: 'ONLINEGOV_DIRECT',
+                      verifyStatus: 'UNVERIFIED',
+                    },
+                  })
+                  .catch(() => null);
+                if (savedEm) {
+                  knownCanonicalGmails.add(cls.canonicalKey);
+                  directGmailsSaved += 1;
+                  newDirectEmails.push({
+                    id: savedEm.id,
+                    canonicalGmail: savedEm.canonicalGmail,
+                    email: savedEm.email,
+                    emailType: cls.emailType,
+                    emailDomain: cls.emailDomain,
+                  });
+                }
+              }
+            }
+          });
+
+          if (newWebsites.length > 0) params.onSitesDiscovered?.(newWebsites);
+          if (newDirectEmails.length > 0) params.onDirectEmailsSaved?.(newDirectEmails);
+        } finally {
+          params.signal?.removeEventListener('abort', onAbort);
+          resolveDone();
+        }
+      });
+    });
+
+    params.onPageDone?.({
+      page,
+      totalPages: Math.min(maxPages, detectedMaxPage),
+      companiesSaved,
+      pageCompaniesSaved,
+    });
+    params.onLog?.(
+      formatTimeLog(
+        `[ONLINEGOV - ${spec.regionLabel}] Trang ${page}/${Math.min(maxPages, detectedMaxPage)}: +${parsed.items.length} hồ sơ, tích lũy ${companiesSaved} DN mới, ${websitesQueued} Web sang Làn 2.`
+      )
+    );
+
+    if (!parsed.hasNextPage && page >= parsed.maxPage) break;
+  }
+
+  ramWriteQueue.markProducerDone();
+  await ramWriteQueue.waitIdle();
+  return { pagesScanned, companiesSaved, websitesQueued, directGmailsSaved };
+}

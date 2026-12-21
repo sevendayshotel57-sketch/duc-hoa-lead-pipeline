@@ -11,6 +11,10 @@ import {
   getCddnTaxonomyGrouped,
   syncCddnTaxonomy,
 } from '@/services/congdongdoanhnghiep.service';
+import {
+  getOnlineGovTaxonomyGrouped,
+  syncOnlineGovTaxonomy,
+} from '@/services/onlinegov.service';
 import { UI_CONFIG } from '@/config/ui-config';
 import type { DirectorySourceId } from '@/types/tv247';
 
@@ -24,10 +28,11 @@ export async function GET(request: NextRequest) {
       | 'ALL';
 
     if (source === 'ALL') {
-      const [tv247, tvvn, cddn] = await Promise.all([
+      const [tv247, tvvn, cddn, ogov] = await Promise.all([
         getTaxonomyGrouped(),
         getTvvnTaxonomyGrouped(),
         getCddnTaxonomyGrouped(),
+        getOnlineGovTaxonomyGrouped(),
       ]);
       return NextResponse.json({
         regions: tv247.regions,
@@ -36,10 +41,14 @@ export async function GET(request: NextRequest) {
           TRANGVANG247: tv247,
           TRANGVANGVIETNAM: tvvn,
           CONGDONGDOANHNGHIEP: cddn,
+          ONLINEGOV: ogov,
         },
       });
     }
 
+    if (source === 'ONLINEGOV') {
+      return NextResponse.json(await getOnlineGovTaxonomyGrouped());
+    }
     if (source === 'TRANGVANGVIETNAM') {
       return NextResponse.json(await getTvvnTaxonomyGrouped());
     }
@@ -77,10 +86,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ...tv247, syncRes });
     }
 
-    const [syncRes, tvvn, cddn] = await Promise.all([
+    if (source === 'ONLINEGOV') {
+      const ogov = await syncOnlineGovTaxonomy();
+      return NextResponse.json(ogov);
+    }
+    const [syncRes, tvvn, cddn, ogov] = await Promise.all([
       syncTaxonomyFromTrangVang247().catch(() => null),
       syncTrangVangVietNamTaxonomy(),
       syncCddnTaxonomy(),
+      syncOnlineGovTaxonomy(),
     ]);
     const tv247 = await getTaxonomyGrouped();
     return NextResponse.json({
@@ -91,6 +105,7 @@ export async function POST(request: NextRequest) {
         TRANGVANG247: tv247,
         TRANGVANGVIETNAM: tvvn,
         CONGDONGDOANHNGHIEP: cddn,
+        ONLINEGOV: ogov,
       },
     });
   } catch (err) {

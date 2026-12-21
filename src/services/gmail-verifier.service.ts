@@ -9,6 +9,7 @@ import {
 } from '@/lib/async-queue';
 import { classifyAndNormalizeAnyEmail, type EmailType } from '@/lib/email-extractor';
 import { APP_FEATURES } from '@/config/ui-config';
+import { diagnosticLogger } from '@/lib/diagnostic-logger';
 
 export type VerifyStatusCode =
   | 'LIVE'
@@ -39,6 +40,8 @@ export interface VerifyContext {
   catchAllCache: Map<string, boolean>;
   port25Cache: Map<string, { open: boolean; reason?: string }>;
   spfCache: Map<string, boolean>;
+  port25ConsecutiveBlocked?: number;
+  port25IspBlockedAnnounced?: boolean;
 }
 
 export interface VerifierDeps {
@@ -123,6 +126,8 @@ export function createVerifyContext(): VerifyContext {
     catchAllCache: new Map<string, boolean>(),
     port25Cache: new Map<string, { open: boolean; reason?: string }>(),
     spfCache: new Map<string, boolean>(),
+    port25ConsecutiveBlocked: 0,
+    port25IspBlockedAnnounced: false,
   };
 }
 
@@ -336,6 +341,11 @@ export async function verifyGmailLiveStatus(
 
   const mxInfo = await resolveDomainMxHosts(emailDomain, ctx, deps);
   if (!mxInfo.hasDnsHost || mxInfo.mxHosts.length === 0) {
+    diagnosticLogger.recordRequestMetric('SMTP_VERIFIER', {
+      ok: false,
+      errorKind: 'DNS',
+      statusLabel: 'NO_MX',
+    });
     return {
       email,
       canonicalGmail,
@@ -352,9 +362,31 @@ export async function verifyGmailLiveStatus(
   const primaryMx = mxInfo.mxHosts[0];
   let portProbe = ctx.port25Cache.get(primaryMx);
   if (!portProbe) {
-    const probeFn = deps?.probePort25Fn ?? probeSmtpPort25;
-    portProbe = await probeFn(primaryMx);
-    ctx.port25Cache.set(primaryMx, portProbe);
+    if (ctx.port25IspBlockedAnnounced) {
+      portProbe = { open: false, reason: 'ISP_PORT25_SHORTCIRCUIT' };
+    } else {
+      const probeFn = deps?.probePort25Fn ?? probeSmtpPort25;
+      portProbe = await probeFn(primaryMx);
+      ctx.port25Cache.set(primaryMx, portProbe);
+      if (!portProbe.open) {
+        ctx.port25ConsecutiveBlocked = (ctx.port25ConsecutiveBlocked || 0) + 1;
+        if (ctx.port25ConsecutiveBlocked >= 5 && !ctx.port25IspBlockedAnnounced) {
+          ctx.port25IspBlockedAnnounced = true;
+          diagnosticLogger.log({
+            level: 'WARN',
+            lane: 'LANE3_SMTP',
+            source: 'SMTP_VERIFIER',
+            code: 'SMTP_PORT25_ISP_BLOCKED',
+            message:
+              'Mạng Internet / Nhà mạng hiện tại đang chặn kết nối ra cổng SMTP 25.',
+            autoAction:
+              'Hệ thống tự động chuyển sang xác thực qua bản ghi DNS MX + SPF (không làm treo luồng).',
+          });
+        }
+      } else {
+        ctx.port25ConsecutiveBlocked = 0;
+      }
+    }
   }
 
   if (!portProbe.open) {
@@ -466,6 +498,10 @@ export async function verifyGmailLiveStatus(
         };
       }
       if (isExplicitUserUnknownResponse(response) || emailType === 'GMAIL') {
+        diagnosticLogger.recordRequestMetric('SMTP_VERIFIER', {
+          ok: true,
+          statusLabel: `SMTP ${code}`,
+        });
         return {
           email,
           canonicalGmail,
@@ -507,6 +543,13 @@ export async function verifyGmailLiveStatus(
       const retryOut = await evaluateOutcome(usedHost, rcpt.code, rcpt.response);
       if (retryOut) return retryOut;
 
+      diagnosticLogger.log({
+        level: 'INFO',
+        lane: 'LANE3_SMTP',
+        source: 'SMTP_VERIFIER',
+        code: 'SMTP_TEMP_DEFERRED',
+        message: `Máy chủ mail tạm hoãn Greylisting (${rcpt.code}) cho ${emailDomain}.`,
+      });
       return {
         email,
         canonicalGmail,

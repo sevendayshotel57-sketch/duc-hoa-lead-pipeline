@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 
 import { ensureSqliteWalMode, prisma } from '../src/lib/prisma';
@@ -18,7 +19,17 @@ import {
   tvvnOriginGate,
   withHardTimeout,
 } from '../src/lib/async-queue';
-import { getTempChromeStatus } from '../src/lib/chrome-temp-9222';
+import {
+  TVVN_PERSISTENT_PROFILE_DIR,
+  getTempChromeStatus,
+  isCloudflareChallengeHtml,
+} from '../src/lib/chrome-temp-9222';
+import { diagnosticLogger } from '../src/lib/diagnostic-logger';
+import {
+  OGOV_CAT_PREFIX,
+  OGOV_REGION_PREFIX,
+  previewOnlineGov,
+} from '../src/services/onlinegov.service';
 import {
   buildIsolatedTurboCombos,
   computeTurboRates,
@@ -1622,7 +1633,105 @@ async function main() {
     `11. PASS: PMS 7Days Excel Export (sheet="Danh sách Email", 4 exact headers, string phone/false, dedupe/chunk OK, live eligible=${livePmsExport.totalEligible}, DB intact ${group11SitesCount}/${group11EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 11 NHOM NGHIEM THU DA DAT 100% ===');
+  // 12. V2.7.0: ONLINEGOV (Live HCM & Tay Ninh + .gov.vn Guard) + TVVN CF403 Persistent Profile + Diagnostic Logger
+  for (const govEmail of [
+    { email: 'soct@tayninh.gov.vn', domain: 'tayninh.gov.vn' },
+    { email: 'hotro@online.gov.vn', domain: 'online.gov.vn' },
+    { email: 'info@moit.gov.vn', domain: 'moit.gov.vn' },
+  ]) {
+    const govGuard = evaluateEntityEmailCoherence({
+      email: govEmail.email,
+      emailType: 'CORPORATE',
+      emailDomain: govEmail.domain,
+      companyName: 'Công ty TNHH Bao Bì An Khang',
+      foundOrigin: 'ONLINEGOV_DIRECT',
+    });
+    assert.equal(govGuard.valid, false, `${govEmail.email} phai bi chan`);
+    assert.equal(govGuard.auditBucket, 'CONFIRMED_JUNK');
+  }
+
+  assert.ok(
+    TVVN_PERSISTENT_PROFILE_DIR.toLowerCase().startsWith(os.tmpdir().toLowerCase()),
+    'TVVN_PERSISTENT_PROFILE_DIR phai nam trong os.tmpdir() ngoai thu muc du an'
+  );
+  assert.equal(
+    isCloudflareChallengeHtml(403, '<html><head><title>Just a moment...</title></head></html>'),
+    true
+  );
+  assert.equal(
+    isCloudflareChallengeHtml(200, '<html><body><h1>Trang Vang Viet Nam</h1></body></html>'),
+    false
+  );
+
+  assert.equal(
+    detectDirectUrlSource('https://dichvucong.online.gov.vn/website-banhang-79'),
+    'ONLINEGOV'
+  );
+  const ogovPlan = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['ONLINEGOV', 'TRANGVANGVIETNAM'],
+    regionCodes: [`${OGOV_REGION_PREFIX}79`, `${OGOV_REGION_PREFIX}80`],
+    categoryCodes: [`${OGOV_CAT_PREFIX}website-banhang`],
+  });
+  assert.ok(ogovPlan.combos.some((c) => c.source === 'ONLINEGOV'));
+  assert.ok(ogovPlan.combos.some((c) => c.source === 'TRANGVANGVIETNAM'));
+
+  // Diagnostic Logger unit check
+  diagnosticLogger.clearLogs();
+  const ev1 = diagnosticLogger.log({
+    level: 'WARN',
+    lane: 'LANE1_DIR',
+    source: 'TRANGVANGVIETNAM',
+    code: 'TEST_CF_403',
+    message: 'Test warning 1',
+  });
+  const ev2 = diagnosticLogger.log({
+    level: 'ERROR',
+    lane: 'LANE1_DIR',
+    source: 'TRANGVANGVIETNAM',
+    code: 'TEST_CF_403',
+    message: 'Test warning 2',
+  });
+  assert.ok(ev2.seq > ev1.seq, 'seq phai tang dan');
+  const snap1 = diagnosticLogger.getSnapshot(20);
+  const testIssue = snap1.activeIssues.find((i) => i.code === 'TEST_CF_403');
+  assert.ok(testIssue && testIssue.count === 2 && !testIssue.resolved);
+  diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'TEST_CF_403', 'Recovered');
+  const snap2 = diagnosticLogger.getSnapshot(20);
+  const resolvedIssue = snap2.activeIssues.find((i) => i.code === 'TEST_CF_403');
+  assert.ok(resolvedIssue && resolvedIssue.resolved === true);
+  diagnosticLogger.recordRequestMetric('ONLINEGOV', { ok: true, httpStatus: 200, latencyMs: 300 });
+  diagnosticLogger.recordRequestMetric('ONLINEGOV', { ok: true, httpStatus: 200, latencyMs: 500 });
+  const ogovMetric = diagnosticLogger.getSnapshot(10).sourceMetrics.find((m) => m.source === 'ONLINEGOV');
+  assert.equal(ogovMetric?.avgLatencyMs, 400);
+  diagnosticLogger.clearLogs();
+
+  // Live read-only ONLINEGOV checks (HCM 79 & Tay Ninh 80)
+  const [ogovHcm, ogovTn] = await Promise.all([
+    previewOnlineGov({ provinceSlug: 'OGOV_REGION_79', categorySlug: 'OGOV_CAT_website-banhang' }),
+    previewOnlineGov({ provinceSlug: 'OGOV_REGION_80', categorySlug: 'OGOV_CAT_website-banhang' }),
+  ]);
+  assert.ok(ogovHcm.items.length >= 5, `ONLINEGOV HCM phai co >= 5 ho so (thuc te ${ogovHcm.items.length})`);
+  assert.ok(ogovTn.items.length >= 5, `ONLINEGOV Tay Ninh phai co >= 5 ho so (thuc te ${ogovTn.items.length})`);
+  for (const it of [...ogovHcm.items, ...ogovTn.items]) {
+    assert.ok(
+      !it.directoryWorkEmails.some((em) => em.toLowerCase().endsWith('.gov.vn')),
+      'Khong duoc ro ri email .gov.vn cua Bo/So Cong Thuong'
+    );
+  }
+
+  const [group12SitesCount, group12EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group12SitesCount, sitesBefore);
+  assert.equal(group12EmailsCount, emailsBefore);
+
+  console.log(
+    `12. PASS: V2.7.0 (ONLINEGOV HCM=${ogovHcm.items.length}, TayNinh=${ogovTn.items.length}, 0 .gov.vn leak, TVVN CF403 profile in tmpdir, DiagnosticLogger SSE/issues OK, DB intact ${group12SitesCount}/${group12EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 12 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

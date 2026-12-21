@@ -44,6 +44,7 @@ const LEGAL_TAX_REGISTRY_DOMAINS = [
   'congbobanan.toaan.gov.vn',
   'dangkykinhdoanh.gov.vn',
   'online.gov.vn',
+  'dichvucong.online.gov.vn',
 ];
 
 const PRESS_NEWS_MAGAZINE_DOMAINS = [
@@ -104,6 +105,9 @@ const BLOCKED_DIRECTORY_EMAIL_DOMAINS = [
   'niengiamtrangvang.com',
   'nhungtrangvang.com',
   'congdongdoanhnghiep.vn',
+  'online.gov.vn',
+  'dichvucong.online.gov.vn',
+  'moit.gov.vn',
 ];
 
 const JOB_PORTAL_DOMAINS = [
@@ -801,6 +805,13 @@ export interface EntityCoherenceResult {
   ruleCode?: string;
 }
 
+export function isGovernmentAgencyCompanyName(companyName?: string | null): boolean {
+  if (!companyName) return false;
+  return /\b(?:sở\s+công\s+thương|bộ\s+công\s+thương|ubnd|ủy\s+ban\s+nhân\s+dân|chi\s+cục|cục\s+thương\s+mại|ban\s+quản\s+lý|cơ\s+quan\s+nhà\s+nước)\b/i.test(
+    companyName
+  );
+}
+
 export function evaluateEntityEmailCoherence(params: {
   email: string;
   emailType: 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
@@ -840,6 +851,20 @@ export function evaluateEntityEmailCoherence(params: {
       auditBucket: 'CONFIRMED_JUNK',
       ruleCode: 'DIRECTORY_SYSTEM_EMAIL',
       reason: 'Email tổng đài / quản trị hệ thống của sàn danh bạ B2B',
+    };
+  }
+
+  // Priority 0b: Block .gov.vn regulator/ministry emails from attaching to private companies
+  if (
+    (emailDomain === 'gov.vn' || emailDomain.endsWith('.gov.vn')) &&
+    !isGovernmentAgencyCompanyName(params.companyName)
+  ) {
+    return {
+      valid: false,
+      severity: 'HARD_MISMATCH',
+      auditBucket: 'CONFIRMED_JUNK',
+      ruleCode: 'GOV_REGULATOR_EMAIL',
+      reason: 'Email cơ quan quản lý nhà nước (.gov.vn) không thuộc doanh nghiệp tư nhân',
     };
   }
 

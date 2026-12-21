@@ -25,6 +25,7 @@ export async function POST(request: NextRequest) {
       contactFirstCrawl?: boolean;
       skipVerification?: boolean;
       deepFetchTvvnDetail?: boolean;
+      allowTvvnCfBridge?: boolean;
       cddnScanSitemap?: boolean;
       cddnGmailOnlyUnlock?: boolean;
       regionCodes?: string[];
@@ -44,7 +45,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true, status: resumeTurboPipeline() });
     }
 
-    if (body.useChrome9222 !== true) {
+    const allowTvvnCfBridge = body.allowTvvnCfBridge !== false;
+    const usesTvvnBridge =
+      allowTvvnCfBridge &&
+      Array.isArray(body.sources) &&
+      body.sources.includes('TRANGVANGVIETNAM');
+
+    if (body.useChrome9222 !== true && !usesTvvnBridge) {
       await closeTempChrome9222IfRunning().catch(() => {});
     }
 
@@ -58,6 +65,7 @@ export async function POST(request: NextRequest) {
       contactFirstCrawl: body.contactFirstCrawl,
       skipVerification: body.skipVerification,
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,
+      allowTvvnCfBridge,
       cddnScanSitemap: body.cddnScanSitemap,
       cddnGmailOnlyUnlock: body.cddnGmailOnlyUnlock,
       regionCodes: body.regionCodes,

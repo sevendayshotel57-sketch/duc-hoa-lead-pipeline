@@ -1,4 +1,8 @@
-export type DirectorySourceId = 'TRANGVANG247' | 'TRANGVANGVIETNAM' | 'CONGDONGDOANHNGHIEP';
+export type DirectorySourceId =
+  | 'TRANGVANG247'
+  | 'TRANGVANGVIETNAM'
+  | 'CONGDONGDOANHNGHIEP'
+  | 'ONLINEGOV';
 
 export type EmailProviderType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
 
@@ -16,6 +20,7 @@ export type GmailFoundOriginFilter =
   | 'TV247_DIRECT'
   | 'TVVN_DIRECT'
   | 'CDDN_AUTH_DIRECT'
+  | 'ONLINEGOV_DIRECT'
   | 'MULTI_MACHINE_IMPORT';
 
 export type EmailOriginFilter = GmailFoundOriginFilter;
@@ -42,6 +47,7 @@ export interface MultiSourceHealthStatus {
   sources: Record<DirectorySourceId, DirectorySourceHealthItem>;
   pendingWebsitesCount: number;
   cddnAuth: CddnAuthStatus;
+  tvvnBridgeOpen?: boolean;
 }
 
 export interface TaxonomyItemData {
@@ -443,4 +449,68 @@ export interface PmsExportPreviewSummary {
   totalChunks: number;
   chunkSize: number;
   regionSlug: string;
+}
+
+export type DiagnosticLevel = 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR' | 'CRITICAL';
+
+export type DiagnosticLane =
+  | 'SYSTEM'
+  | 'LANE1_DIR'
+  | 'LANE2_WEB'
+  | 'LANE3_SMTP'
+  | 'CHROME_9222'
+  | 'AUTH';
+
+export interface DiagnosticEvent {
+  seq: number;
+  ts: string;
+  epochMs: number;
+  level: DiagnosticLevel;
+  lane: DiagnosticLane;
+  source: string;
+  code: string;
+  message: string;
+  detail?: string;
+  url?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  autoAction?: string;
+}
+
+export interface DiagnosticActiveIssue {
+  key: string;
+  code: string;
+  source: string;
+  lane: DiagnosticLane;
+  level: 'WARN' | 'ERROR' | 'CRITICAL';
+  count: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  latestMessage: string;
+  latestUrl?: string;
+  autoAction?: string;
+  resolved: boolean;
+  resolvedAt?: string;
+}
+
+export interface DiagnosticSourceMetric {
+  source: string;
+  okCount: number;
+  err403Count: number;
+  err429Count: number;
+  err5xxCount: number;
+  timeoutCount: number;
+  dnsErrCount: number;
+  totalLatencyMs: number;
+  requestCount: number;
+  avgLatencyMs: number;
+  lastStatus: string;
+  lastUpdatedAt: string;
+}
+
+export interface DiagnosticSnapshot {
+  latestSeq: number;
+  events: DiagnosticEvent[];
+  activeIssues: DiagnosticActiveIssue[];
+  sourceMetrics: DiagnosticSourceMetric[];
 }

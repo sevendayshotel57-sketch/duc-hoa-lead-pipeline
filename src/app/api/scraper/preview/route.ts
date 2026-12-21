@@ -2,8 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { previewTrangVang247 } from '@/services/trangvang247.service';
 import { previewTrangVangVietNam } from '@/services/trangvangvietnam.service';
 import { previewCddn } from '@/services/congdongdoanhnghiep.service';
+import { previewOnlineGov } from '@/services/onlinegov.service';
 import {
   cddnAuthOriginGate,
+  onlineGovOriginGate,
   tv247OriginGate,
   tvvnOriginGate,
   type Tv247PaceMode,
@@ -18,7 +20,10 @@ export const dynamic = 'force-dynamic';
 function detectSource(explicit?: DirectorySourceId, directUrl?: string): DirectorySourceId | null {
   if (directUrl) {
     const lower = directUrl.toLowerCase();
-    if (lower.includes('trangvangvietnam.com')) return 'TRANGVANGVIETNAM';
+    if (lower.includes('online.gov.vn')) return 'ONLINEGOV';
+    if (lower.includes('trangvangvietnam.com') || lower.includes('yellowpages.vn')) {
+      return 'TRANGVANGVIETNAM';
+    }
     if (lower.includes('congdongdoanhnghiep.vn')) return 'CONGDONGDOANHNGHIEP';
     if (lower.includes('trangvang247.com')) return 'TRANGVANG247';
   }
@@ -34,17 +39,15 @@ export async function POST(request: NextRequest) {
       keyword?: string;
       directUrl?: string;
       useChrome9222?: boolean;
+      allowTvvnCfBridge?: boolean;
       tv247PaceMode?: Tv247PaceMode;
     };
-
-    if (body.useChrome9222 !== true) {
-      await closeTempChrome9222IfRunning().catch(() => {});
-    }
 
     if (body.tv247PaceMode === 'MULTI_MACHINE_SAFE' || body.tv247PaceMode === 'SINGLE_MACHINE') {
       tv247OriginGate.setMode(body.tv247PaceMode);
       tvvnOriginGate.setMode(body.tv247PaceMode);
       cddnAuthOriginGate.setMode(body.tv247PaceMode);
+      onlineGovOriginGate.setMode(body.tv247PaceMode);
     }
 
     const activeSource = detectSource(body.source, body.directUrl?.trim());
@@ -55,6 +58,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const allowTvvnCfBridge = body.allowTvvnCfBridge !== false;
+    if (body.useChrome9222 !== true && !(activeSource === 'TRANGVANGVIETNAM' && allowTvvnCfBridge)) {
+      await closeTempChrome9222IfRunning().catch(() => {});
+    }
+
+    if (activeSource === 'ONLINEGOV') {
+      const result = await previewOnlineGov({
+        provinceSlug: body.provinceSlug?.trim() || undefined,
+        categorySlug: body.categorySlug?.trim() || undefined,
+        directUrl: body.directUrl?.trim() || undefined,
+      });
+      return NextResponse.json(result);
+    }
+
     if (activeSource === 'TRANGVANGVIETNAM') {
       const result = await previewTrangVangVietNam({
         provinceSlug: body.provinceSlug?.trim() || undefined,
@@ -62,6 +79,7 @@ export async function POST(request: NextRequest) {
         keyword: body.keyword?.trim() || undefined,
         directUrl: body.directUrl?.trim() || undefined,
         useChrome9222: body.useChrome9222 === true,
+        allowTvvnCfBridge,
       });
       return NextResponse.json(result);
     }

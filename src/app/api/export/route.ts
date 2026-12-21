@@ -40,6 +40,7 @@ function parseOrigin(raw: unknown): GmailFoundOriginFilter {
     raw === 'TV247_DIRECT' ||
     raw === 'TVVN_DIRECT' ||
     raw === 'CDDN_AUTH_DIRECT' ||
+    raw === 'ONLINEGOV_DIRECT' ||
     raw === 'MULTI_MACHINE_IMPORT'
   ) {
     return raw;
