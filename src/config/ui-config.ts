@@ -193,6 +193,95 @@ export const UI_CONFIG = {
         scopeNote:
           'Lưu ý: Phân khu /doanh-nghiep/ của VBC hiện có khoảng 160-175 hồ sơ xác minh toàn quốc; hệ thống sẽ tự mở rộng quét thêm /tuyen-dung, /ket-noi-b2b, /hiep-hoi và /bang-xep-hang.',
       },
+      nativeCatalog: {
+        tvvn: {
+          title: 'Mục Lục Ngành Nghề Gốc A-Z Trang Vàng Việt Nam (/findex)',
+          subtitle:
+            'Đọc trực tiếp URL thật /categories/{id}/{slug}.html kèm con số doanh nghiệp niêm yết (N) và cờ ngành cấp cha (in đậm). Tự động dự phòng qua mirror yellowpages.vn/cate khi Cloudflare chặn HTTP trần.',
+          syncAllBtn: 'Xem Trước & Đồng Bộ Mục Lục A-Z (/findex)',
+          syncLetterBtn: 'Đồng Bộ Chữ Cái Đang Chọn',
+          syncingBtn: 'Đang đồng bộ mục lục...',
+          autoSweepLabel:
+            'Quét Vét Tự Động Toàn Bộ Mục Lục /findex (Ưu tiên Ngành Cấp Cha Đông DN Nhất)',
+          autoSweepHint:
+            'Đọc cuốn chiếu /findex?page=1..69 (hoặc mirror /cate?page=1..91) ngay trong lúc chạy, không cần chờ đồng bộ hết từ trước.',
+          allLettersLabel: 'Tất cả',
+          sortCountDescLabel: 'Sắp xếp: Đông DN nhất giảm dần',
+          sortNameAscLabel: 'Sắp xếp: Tên A-Z',
+          onlyParentBoldLabel: 'Chỉ hiện ngành cấp cha (in đậm)',
+          scopeModeTitle: 'Phạm vi tỉnh/thành cho từng ngành /categories/:',
+          scopeNationwideLabel: 'Toàn quốc (Quét thẳng /categories/{id}/{slug}.html?page=1..N)',
+          scopeByProvinceLabel:
+            'Lọc theo Tỉnh/Thành cụ thể (Tự đọc link /cateprovinces/ thật trong trang ngành, tỉnh nào không có link sẽ bỏ qua ngay)',
+          provinceEmptyHint: 'Chưa tích tỉnh nào - hệ thống sẽ chạy Toàn quốc trên /categories/.',
+          searchPlaceholder: 'Tìm nhanh tên ngành nghề trong mục lục A-Z...',
+          selectedCountPrefix: 'Đã chọn:',
+          noCatalogHint: 'Chưa có dữ liệu mục lục /findex. Bấm "Xem Trước & Đồng Bộ Mục Lục A-Z (/findex)" để tải trực tiếp.',
+          psearchEmailLabel: 'Chạy thêm danh bạ /psearch/email.html (1 luồng độc lập, không nhân tỉnh)',
+          mirrorNoticePrefix: 'Nguồn đồng bộ:',
+        },
+        cddn: {
+          title: 'Mục Lục Gốc Cộng Đồng Doanh Nghiệp (congdongdoanhnghiep.vn/doanh-nghiep)',
+          subtitle:
+            'Khớp chính xác 2 dropdown gốc (Ngành nghề & Tỉnh/Thành phố) trên trang /doanh-nghiep. Không nhân chéo Tỉnh x Ngành khi chọn nhiều mục.',
+          syncBtn: 'Xem Trước & Đồng Bộ Mục Lục Gốc (/doanh-nghiep)',
+          syncingBtn: 'Đang đồng bộ dropdown gốc...',
+          industryLabel: 'Dropdown Ngành nghề gốc',
+          provinceLabel: 'Dropdown Tỉnh/Thành phố gốc',
+          allOption: 'Tất cả',
+          autoCollapseNote:
+            'Mặc định quét cuốn chiếu Tất cả (~174+ DN) + mở rộng /tuyen-dung, /ket-noi-b2b. Chỉ khi chọn 1-2 ngành hoặc 1-2 tỉnh lẻ mới gọi bộ lọc ?nganh=&tinh= trực tiếp.',
+          totalProfilesPrefix: 'Tổng hồ sơ thực tế trên /doanh-nghiep:',
+        },
+        onlineGov: {
+          title: 'Bảng Điều Khiển Kho 54.795 Website Đã Thông Báo / Đăng Ký (IndexTimKiem)',
+          subtitle:
+            'dichvucong.online.gov.vn/searchProfile/IndexTimKiem?KeySearch= - KHÔNG chia theo ngành nghề. Tự lọc bỏ nền tảng dựng trang miễn phí (systeme.io, shopee, lazada, facebook...) và đẩy tên miền riêng sang Làn 2.',
+          previewBtn: 'Xem Trước Trang Đầu Mục Lục Bộ Công Thương',
+          previewingBtn: 'Đang tải bảng IndexTimKiem...',
+          scaleBadge: 'DANH SÁCH WEBSITE ĐÃ THÔNG BÁO / ĐĂNG KÝ (~54.795+ Website)',
+          modeLabel: 'Chế độ khai thác gốc:',
+          modes: [
+            {
+              code: 'INDEX_TIMKIEM_ALL',
+              label: '1. Quét Cuốn Chiếu Kho Tổng 54.795 Website (IndexTimKiem?KeySearch=)',
+            },
+            {
+              code: 'INDEX_TIMKIEM_SEARCH',
+              label: '2. Tìm Theo Đầu Mã Số Thuế Tỉnh / Từ Khóa (btnRadioSearch + KeySearch)',
+            },
+            {
+              code: 'PROVINCE_PORTAL',
+              label: '3. Quét Theo Cổng Sở Công Thương Tỉnh (/website-banhang-{tinhId})',
+            },
+          ],
+          startPageLabel: 'Từ trang:',
+          endPageLabel: 'Đến trang:',
+          continueFromPrefix: 'Tiếp tục từ trang đã quét gần nhất: Trang',
+          radioSearchLabel: 'Chế độ tìm kiếm gốc (btnRadioSearch):',
+          radios: [
+            { code: 'opt-domain-web-name-app', label: 'Tên miền | Tên ứng dụng' },
+            { code: 'opt-company-personal', label: 'Doanh nghiệp | Cá nhân' },
+            { code: 'opt-mst', label: 'Mã số thuế' },
+          ],
+          mstPresetsLabel: 'Chọn nhanh Đầu Mã Số Thuế Tỉnh Trọng Điểm:',
+          keywordsLabel: 'Danh sách từ khóa KeySearch / Đầu MST (cách nhau dấu phẩy hoặc xuống dòng):',
+          keywordsPlaceholder: 'Ví dụ: 03, 39, 11, 37, 36, 01',
+          pagesPerKeywordLabel: 'Số trang mỗi từ khóa / MST:',
+          previewTableTitle: 'Dữ liệu xem trước trực tiếp từ dichvucong.online.gov.vn/searchProfile/IndexTimKiem',
+          previewCols: {
+            stt: 'STT',
+            domain: 'Địa chỉ miền',
+            company: 'Doanh nghiệp, cá nhân',
+            taxCode: 'Mã số thuế',
+            type: 'Loại',
+            detail: 'Xem chi tiết',
+          },
+          validDomainBadge: 'Hợp lệ - Đẩy Làn 2',
+          skippedDomainBadge: 'Bỏ qua sàn/miễn phí',
+          detailLinkText: 'Hồ sơ gốc',
+        },
+      },
     },
     regionSearchPlaceholder: 'Tìm nhanh tỉnh / thành phố...',
     categorySearchPlaceholder: 'Tìm nhanh ngành nghề...',
@@ -611,10 +700,26 @@ export const UI_CONFIG = {
     rowDeleteBtn: 'Xóa dòng này',
   },
   pmsExport: {
-    toggleBtn: 'Xuất Excel Chuẩn PMS 7Days (.xlsx)',
+    allRawBtn: 'Xuất Chuẩn PMS 7Days - Tất Cả Email (Không Cần Kiểm Tra)',
+    allRawDownloadingBtn: 'Đang tạo file PMS tất cả email...',
+    toggleBtn: 'Xuất Chuẩn PMS 7Days (Chỉ Email Đã Lọc Sạch)',
     panelTitle: 'Xuất File Excel Chuẩn Mẫu Import PMS 7Days (pms.hotel7days.com)',
     summaryLine:
       'Sheet: "Danh sách Email" | 4 cột: Email * - Họ tên - Số điện thoại - Loại trừ (false)',
+    exportModeLabel: 'Chế độ lọc kiểm tra:',
+    exportModeOptions: [
+      {
+        code: 'ALL_RAW_NO_CHECK',
+        label: 'Tất cả Email - KHÔNG cần kiểm tra SMTP / Google API (Khử trùng chữ thường)',
+      },
+      {
+        code: 'FILTERED_SAFE',
+        label: 'Chỉ Email đã lọc sạch theo mức an toàn SMTP / Google API',
+      },
+    ],
+    scopeModeLabel: 'Phạm vi dữ liệu:',
+    scopeAllDbLabel: 'Toàn bộ kho Email đang có trong Database',
+    scopeCurrentFilterLabel: 'Theo bộ lọc Khu vực / Từ khóa đang xem trên màn hình',
     nameModeLabel: 'Chế độ cột Họ tên:',
     nameModeOptions: [
       { code: 'COMPANY_FULL', label: 'Tên doanh nghiệp đầy đủ' },
@@ -631,11 +736,12 @@ export const UI_CONFIG = {
     ],
     chunkSizeLabel: 'Kích thước chia lô gửi:',
     chunkSizeOptions: [
-      { value: 0, label: 'Xuất tất cả 1 file' },
+      { value: 0, label: 'Xuất tất cả 1 file .xlsx duy nhất' },
       { value: 200, label: '200 email / lô' },
       { value: 500, label: '500 email / lô' },
       { value: 1000, label: '1.000 email / lô' },
       { value: 2000, label: '2.000 email / lô' },
+      { value: 5000, label: '5.000 email / lô' },
     ],
     onlySelectedLabel: 'Chỉ xuất các dòng đang tích chọn',
     chunkPageLabel: 'Chọn lô tải về:',
@@ -649,7 +755,7 @@ export const UI_CONFIG = {
     clearSelectedBtn: 'Bỏ chọn',
     selectedBadgePrefix: 'Đã tích chọn:',
     selectColLabel: 'Chọn',
-    noEligibleWarning: 'Không có email nào đạt bộ lọc an toàn hiện tại để xuất file PMS.',
+    noEligibleWarning: 'Không có email nào đạt bộ lọc hiện tại để xuất file PMS.',
     downloadDoneMessage: 'Đã tải xuống file Excel chuẩn PMS 7Days thành công.',
   },
   errors: {

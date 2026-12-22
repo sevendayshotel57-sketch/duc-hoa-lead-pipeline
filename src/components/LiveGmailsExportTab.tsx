@@ -14,6 +14,7 @@ import type {
   GoogleVerifyBatchResult,
   ImportCommitResult,
   ImportPreviewReport,
+  PmsExportMode,
   PmsExportPreviewSummary,
   PmsRecipientNameMode,
   PmsSafetyTier,
@@ -30,6 +31,7 @@ import {
 
 interface LiveGmailsExportTabProps {
   gmails: BusinessGmailData[];
+  totalRawGmailsCount?: number;
   batches: ScrapeBatchData[];
   emailTypeFilter: 'ALL' | EmailProviderType;
   regionFilter: string;
@@ -53,6 +55,7 @@ interface LiveGmailsExportTabProps {
 
 export function LiveGmailsExportTab({
   gmails,
+  totalRawGmailsCount,
   batches,
   emailTypeFilter,
   regionFilter,
@@ -141,6 +144,8 @@ export function LiveGmailsExportTab({
 
   // PMS 7Days Marketing Excel Export state
   const [showPmsExportPanel, setShowPmsExportPanel] = useState(false);
+  const [pmsMode, setPmsMode] = useState<PmsExportMode>('ALL_RAW_NO_CHECK');
+  const [pmsIgnoreUiFilters, setPmsIgnoreUiFilters] = useState(true);
   const [pmsNameMode, setPmsNameMode] = useState<PmsRecipientNameMode>('COMPANY_FULL');
   const [pmsSafetyTier, setPmsSafetyTier] = useState<PmsSafetyTier>('LIVE_AND_VALID_MX');
   const [pmsChunkSize, setPmsChunkSize] = useState<number>(0);
@@ -150,6 +155,7 @@ export function LiveGmailsExportTab({
   const [pmsPreview, setPmsPreview] = useState<PmsExportPreviewSummary | null>(null);
   const [pmsPreviewLoading, setPmsPreviewLoading] = useState(false);
   const [pmsExporting, setPmsExporting] = useState(false);
+  const [pmsAllRawExporting, setPmsAllRawExporting] = useState(false);
 
   const fetchPmsPreview = useCallback(async () => {
     setPmsPreviewLoading(true);
@@ -160,6 +166,8 @@ export function LiveGmailsExportTab({
         body: JSON.stringify({
           format: 'pms_xlsx',
           preview: true,
+          pmsMode,
+          ignoreUiFilters: pmsMode === 'ALL_RAW_NO_CHECK' ? pmsIgnoreUiFilters : false,
           emailType: emailTypeFilter,
           regionName: regionFilter,
           categoryName: categoryFilter,
@@ -187,6 +195,8 @@ export function LiveGmailsExportTab({
     emailTypeFilter,
     originFilter,
     pmsChunkSize,
+    pmsIgnoreUiFilters,
+    pmsMode,
     pmsNameMode,
     pmsOnlySelected,
     pmsSafetyTier,
@@ -218,16 +228,26 @@ export function LiveGmailsExportTab({
     }
   };
 
-  const handleDownloadPmsExcel = async (targetPage?: number) => {
-    setPmsExporting(true);
+  const handleDownloadPmsExcel = async (
+    targetPage?: number,
+    override?: { mode: PmsExportMode; ignoreUiFilters: boolean; chunkSize: number }
+  ) => {
+    const isQuickAllRaw = override?.mode === 'ALL_RAW_NO_CHECK';
+    if (isQuickAllRaw) setPmsAllRawExporting(true);
+    else setPmsExporting(true);
     try {
-      const pageToUse = targetPage ?? pmsChunkPage;
+      const effectiveMode = override?.mode ?? pmsMode;
+      const effectiveIgnore = override?.ignoreUiFilters ?? (effectiveMode === 'ALL_RAW_NO_CHECK' ? pmsIgnoreUiFilters : false);
+      const effectiveChunkSize = override?.chunkSize ?? pmsChunkSize;
+      const pageToUse = targetPage ?? (isQuickAllRaw ? 1 : pmsChunkPage);
       const res = await fetch('/api/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           format: 'pms_xlsx',
           preview: false,
+          pmsMode: effectiveMode,
+          ignoreUiFilters: effectiveIgnore,
           emailType: emailTypeFilter,
           regionName: regionFilter,
           categoryName: categoryFilter,
@@ -236,10 +256,12 @@ export function LiveGmailsExportTab({
           q: searchQuery,
           recipientNameMode: pmsNameMode,
           pmsSafetyTier,
-          chunkSize: pmsChunkSize,
+          chunkSize: effectiveChunkSize,
           chunkPage: pageToUse,
           selectedIds:
-            pmsOnlySelected && selectedEmailIds.length > 0 ? selectedEmailIds : undefined,
+            !effectiveIgnore && pmsOnlySelected && selectedEmailIds.length > 0
+              ? selectedEmailIds
+              : undefined,
         }),
       });
       if (!res.ok) {
@@ -265,7 +287,8 @@ export function LiveGmailsExportTab({
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
     } finally {
-      setPmsExporting(false);
+      if (isQuickAllRaw) setPmsAllRawExporting(false);
+      else setPmsExporting(false);
     }
   };
 
@@ -941,14 +964,34 @@ export function LiveGmailsExportTab({
 
             <button
               type="button"
+              disabled={pmsAllRawExporting || (totalRawGmailsCount ?? gmails.length) === 0}
+              onClick={() =>
+                void handleDownloadPmsExcel(1, {
+                  mode: 'ALL_RAW_NO_CHECK',
+                  ignoreUiFilters: true,
+                  chunkSize: 0,
+                })
+              }
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-amber-700 bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              <DownloadIcon className="h-4 w-4 shrink-0" />
+              <span>
+                {pmsAllRawExporting
+                  ? UI_CONFIG.pmsExport.allRawDownloadingBtn
+                  : `${UI_CONFIG.pmsExport.allRawBtn} (${(totalRawGmailsCount ?? gmails.length).toLocaleString('vi-VN')})`}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowPmsExportPanel((v) => !v)}
               className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
                 showPmsExportPanel
-                  ? 'border-amber-700 bg-amber-700 text-white'
+                  ? 'border-amber-800 bg-amber-800 text-white'
                   : 'border-amber-500 bg-amber-50 text-amber-950 hover:bg-amber-100'
               }`}
             >
-              <DownloadIcon className="h-4 w-4" />
+              <DownloadIcon className="h-4 w-4 shrink-0" />
               <span>{UI_CONFIG.pmsExport.toggleBtn}</span>
             </button>
           </div>
@@ -964,6 +1007,46 @@ export function LiveGmailsExportTab({
               <span className="rounded-md border border-amber-300 bg-[#FDE68A]/70 px-2.5 py-1 text-[11px] font-semibold text-[#0F172A]">
                 {UI_CONFIG.pmsExport.summaryLine}
               </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  {UI_CONFIG.pmsExport.exportModeLabel}
+                </label>
+                <select
+                  value={pmsMode}
+                  onChange={(e) => setPmsMode(e.target.value as PmsExportMode)}
+                  className="min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+                >
+                  {UI_CONFIG.pmsExport.exportModeOptions.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {pmsMode === 'ALL_RAW_NO_CHECK' && (
+                <div className="flex flex-col justify-end gap-1.5 text-xs">
+                  <span className="font-semibold text-slate-700">
+                    {UI_CONFIG.pmsExport.scopeModeLabel}
+                  </span>
+                  <label className="flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-[#0F172A]">
+                    <input
+                      type="checkbox"
+                      checked={pmsIgnoreUiFilters}
+                      onChange={(e) => setPmsIgnoreUiFilters(e.target.checked)}
+                      className="h-4 w-4 shrink-0 rounded border-slate-300"
+                    />
+                    <span>
+                      {pmsIgnoreUiFilters
+                        ? UI_CONFIG.pmsExport.scopeAllDbLabel
+                        : UI_CONFIG.pmsExport.scopeCurrentFilterLabel}
+                    </span>
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -984,14 +1067,15 @@ export function LiveGmailsExportTab({
                 </select>
               </div>
 
-              <div>
+              <div className={pmsMode === 'ALL_RAW_NO_CHECK' ? 'opacity-50' : ''}>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
                   {UI_CONFIG.pmsExport.safetyTierLabel}
                 </label>
                 <select
                   value={pmsSafetyTier}
+                  disabled={pmsMode === 'ALL_RAW_NO_CHECK'}
                   onChange={(e) => setPmsSafetyTier(e.target.value as PmsSafetyTier)}
-                  className="min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+                  className="min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] disabled:cursor-not-allowed sm:text-sm"
                 >
                   {UI_CONFIG.pmsExport.safetyTierOptions.map((opt) => (
                     <option key={opt.code} value={opt.code}>

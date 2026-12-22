@@ -14,6 +14,9 @@ import type {
   CddnAuthStatus,
   DirectorySourceId,
   MultiSourceHealthStatus,
+  OnlineGovCrawlMode,
+  OnlineGovIndexPreviewResult,
+  OnlineGovRadioSearch,
   PreviewBusinessItem,
   TaxonomyItemData,
   TempChromeStatusData,
@@ -68,6 +71,31 @@ export function DirectoryHarvestTab({
   const [deepFetchTvvnDetail, setDeepFetchTvvnDetail] = useState(true);
   const [cddnScanSitemap, setCddnScanSitemap] = useState(false);
   const [cddnGmailOnlyUnlock, setCddnGmailOnlyUnlock] = useState(false);
+
+  // Native Catalog State: ONLINEGOV IndexTimKiem (54.795 websites)
+  const [ogovMode, setOgovMode] = useState<OnlineGovCrawlMode>('INDEX_TIMKIEM_ALL');
+  const [ogovStartPage, setOgovStartPage] = useState<number>(1);
+  const [ogovEndPage, setOgovEndPage] = useState<number>(20);
+  const [ogovLastSavedPage, setOgovLastSavedPage] = useState<number>(0);
+  const [ogovMstPrefixes, setOgovMstPrefixes] = useState<Array<{ prefix: string; name: string }>>([]);
+  const [ogovRadioSearch, setOgovRadioSearch] = useState<OnlineGovRadioSearch>('opt-mst');
+  const [ogovKeywordsText, setOgovKeywordsText] = useState<string>('03, 39, 11, 37, 36, 01');
+  const [ogovPreviewLoading, setOgovPreviewLoading] = useState(false);
+  const [ogovPreviewData, setOgovPreviewData] = useState<OnlineGovIndexPreviewResult | null>(null);
+
+  // Native Catalog State: TRANGVANGVIETNAM /findex A-Z
+  const [tvvnFindexAutoSweep, setTvvnFindexAutoSweep] = useState(false);
+  const [tvvnIncludePsearchEmail, setTvvnIncludePsearchEmail] = useState(false);
+  const [tvvnActiveLetter, setTvvnActiveLetter] = useState<string>('ALL');
+  const [tvvnSortBy, setTvvnSortBy] = useState<'COUNT_DESC' | 'NAME_ASC'>('COUNT_DESC');
+  const [tvvnOnlyParentBold, setTvvnOnlyParentBold] = useState(false);
+  const [tvvnProvinceScopeMode, setTvvnProvinceScopeMode] = useState<'NATIONWIDE' | 'BY_PROVINCE'>('NATIONWIDE');
+  const [tvvnSyncingFindex, setTvvnSyncingFindex] = useState(false);
+  const [tvvnFindexMirrorNote, setTvvnFindexMirrorNote] = useState<string | null>(null);
+
+  // Native Catalog State: CONGDONGDOANHNGHIEP /doanh-nghiep
+  const [cddnTotalProfiles, setCddnTotalProfiles] = useState<number>(174);
+  const [cddnSyncingNative, setCddnSyncingNative] = useState(false);
 
   // VBC Hybrid Auth Session Manager state
   const [cddnAuthStatus, setCddnAuthStatus] = useState<CddnAuthStatus | null>(null);
@@ -147,10 +175,30 @@ export function DirectoryHarvestTab({
     }
   }, []);
 
+  const loadOnlineGovMeta = useCallback(async () => {
+    try {
+      const res = await fetch('/api/catalog/native?source=ONLINEGOV', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        lastSavedPage?: number;
+        mstPrefixes?: Array<{ prefix: string; name: string }>;
+      };
+      if (typeof data.lastSavedPage === 'number' && data.lastSavedPage > 0) {
+        setOgovLastSavedPage(data.lastSavedPage);
+      }
+      if (Array.isArray(data.mstPrefixes)) {
+        setOgovMstPrefixes(data.mstPrefixes);
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
   useEffect(() => {
     void pollTurboStatusOnce();
     void loadCddnAuth(false);
-  }, [pollTurboStatusOnce, loadCddnAuth]);
+    void loadOnlineGovMeta();
+  }, [pollTurboStatusOnce, loadCddnAuth, loadOnlineGovMeta]);
 
   useEffect(() => {
     if (!turboActiveMode) return;
@@ -218,13 +266,154 @@ export function DirectoryHarvestTab({
     );
   }, [activeRegions, regionQuery]);
 
+  const handleSyncTvvnFindex = async (letter?: string) => {
+    setTvvnSyncingFindex(true);
+    try {
+      const targetLetter = letter && letter !== 'ALL' ? letter : undefined;
+      const res = await fetch('/api/catalog/native', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'TRANGVANGVIETNAM',
+          action: 'SYNC_FINDEX',
+          letter: targetLetter,
+          maxPages: targetLetter ? 8 : 4,
+          useChrome9222,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        syncedCount?: number;
+        totalPagesDetected?: number;
+        usedMirror?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setTvvnFindexMirrorNote(
+        data.usedMirror
+          ? 'www.yellowpages.vn/cate (mirror chính thức không chặn Cloudflare)'
+          : 'www.trangvangvietnam.com/findex'
+      );
+      await onSyncTaxonomy('TRANGVANGVIETNAM');
+      onNotify(
+        'success',
+        `Đã đồng bộ ${data.syncedCount ?? 0} ngành nghề thật từ mục lục /findex${
+          targetLetter ? ` (chữ ${targetLetter})` : ''
+        }.`
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setTvvnSyncingFindex(false);
+    }
+  };
+
+  const handleSyncCddnNative = async () => {
+    setCddnSyncingNative(true);
+    try {
+      const res = await fetch('/api/catalog/native', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'CONGDONGDOANHNGHIEP',
+          action: 'SYNC_NATIVE',
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        totalProfiles?: number;
+        categories?: TaxonomyItemData[];
+        regions?: TaxonomyItemData[];
+        error?: string;
+      };
+      if (!res.ok || !data.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      if (data.totalProfiles) setCddnTotalProfiles(data.totalProfiles);
+      await onSyncTaxonomy('CONGDONGDOANHNGHIEP');
+      onNotify(
+        'success',
+        `Đã đồng bộ dropdown gốc VBC (${data.categories?.length ?? 0} ngành, ${data.regions?.length ?? 0} tỉnh, ~${data.totalProfiles ?? 174} hồ sơ).`
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setCddnSyncingNative(false);
+    }
+  };
+
+  const handlePreviewOnlineGovIndex = async (targetPage = 1) => {
+    setOgovPreviewLoading(true);
+    try {
+      const firstKw =
+        ogovMode === 'INDEX_TIMKIEM_SEARCH'
+          ? ogovKeywordsText
+              .split(/[,\r\n;]+/)
+              .map((k) => k.trim())
+              .filter(Boolean)[0] || ''
+          : '';
+      const res = await fetch('/api/catalog/native', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'ONLINEGOV',
+          action: 'PREVIEW_INDEXTIMKIEM',
+          keySearch: firstKw,
+          btnRadioSearch:
+            ogovMode === 'INDEX_TIMKIEM_SEARCH' ? ogovRadioSearch : 'opt-domain-web-name-app',
+          page: targetPage,
+        }),
+      });
+      const data = (await res.json()) as OnlineGovIndexPreviewResult & { error?: string };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      setOgovPreviewData(data);
+      if (data.lastSavedPage > 0) setOgovLastSavedPage(data.lastSavedPage);
+      onNotify(
+        'success',
+        `Đã tải xem trước ${data.rows.length} dòng từ kho ${data.totalWebsites.toLocaleString('vi-VN')} website Bộ Công Thương.`
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setOgovPreviewLoading(false);
+    }
+  };
+
+  const toggleOgovMstPrefix = (prefix: string) => {
+    const parts = ogovKeywordsText
+      .split(/[,\r\n;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const exists = parts.includes(prefix);
+    const next = exists ? parts.filter((x) => x !== prefix) : [...parts, prefix];
+    setOgovKeywordsText(next.join(', '));
+  };
+
   const filteredCategories = useMemo(() => {
     const q = categoryQuery.trim().toLowerCase();
-    if (!q) return activeCategories;
-    return activeCategories.filter(
-      (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
-    );
-  }, [activeCategories, categoryQuery]);
+    let list = activeCategories;
+    if (activeViewSource === 'TRANGVANGVIETNAM') {
+      if (tvvnActiveLetter !== 'ALL') {
+        list = list.filter((c) => c.letter?.toUpperCase() === tvvnActiveLetter);
+      }
+      if (tvvnOnlyParentBold) {
+        list = list.filter((c) => c.isParentBold === true);
+      }
+    }
+    if (q) {
+      list = list.filter(
+        (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
+      );
+    }
+    if (activeViewSource === 'TRANGVANGVIETNAM') {
+      return [...list].sort((a, b) => {
+        if (tvvnSortBy === 'COUNT_DESC') {
+          const diff = (b.companyCount ?? -1) - (a.companyCount ?? -1);
+          if (diff !== 0) return diff;
+        }
+        return a.name.localeCompare(b.name, 'vi');
+      });
+    }
+    return list;
+  }, [activeCategories, categoryQuery, activeViewSource, tvvnActiveLetter, tvvnOnlyParentBold, tvvnSortBy]);
 
   const activeSelectedRegionCount = useMemo(
     () => activeRegions.filter((r) => selectedRegions.includes(r.code)).length,
@@ -497,8 +686,16 @@ export function DirectoryHarvestTab({
       return;
     }
 
+    const hasNativeAutoSelection =
+      (selectedSources.includes('ONLINEGOV') &&
+        (ogovMode === 'INDEX_TIMKIEM_ALL' || ogovMode === 'INDEX_TIMKIEM_SEARCH')) ||
+      (selectedSources.includes('TRANGVANGVIETNAM') &&
+        (tvvnFindexAutoSweep || tvvnIncludePsearchEmail)) ||
+      selectedSources.includes('CONGDONGDOANHNGHIEP');
+
     if (
       directUrls.length === 0 &&
+      !hasNativeAutoSelection &&
       selectedRegions.length === 0 &&
       selectedCategories.length === 0 &&
       !keyword.trim()
@@ -512,16 +709,23 @@ export function DirectoryHarvestTab({
       Math.max(APP_FEATURES.minMaxPages, Number(maxPages) || APP_FEATURES.defaultMaxPages)
     );
 
+    const parsedOgovKeywords = ogovKeywordsText
+      .split(/[,\r\n;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const tvvnRegionCodes = selectedRegions.filter((c) => c.startsWith('TVVN_REGION_'));
+
     const regionNames =
       selectedRegions
         .map((c) => regions.find((r) => r.code === c)?.name || c)
         .slice(0, 3)
-        .join(', ') || 'Mặc định theo nguồn';
+        .join(', ') || 'Mặc định theo mục lục gốc';
     const catNames =
       selectedCategories
         .map((c) => categories.find((x) => x.code === c)?.name || c)
         .slice(0, 3)
-        .join(', ') || 'Tất cả';
+        .join(', ') || 'Theo mục lục gốc';
 
     try {
       setRunning(true);
@@ -544,6 +748,15 @@ export function DirectoryHarvestTab({
           autoGeminiAudit,
           deepFetchTvvnDetail,
           allowTvvnCfBridge: true,
+          tvvnFindexAutoSweep,
+          tvvnSelectedProvinces:
+            tvvnProvinceScopeMode === 'BY_PROVINCE' ? tvvnRegionCodes : [],
+          tvvnIncludePsearchEmail,
+          onlineGovMode: ogovMode,
+          onlineGovStartPage: ogovStartPage,
+          onlineGovEndPage: ogovEndPage,
+          onlineGovRadioSearch: ogovRadioSearch,
+          onlineGovKeywords: parsedOgovKeywords,
           cddnScanSitemap,
           cddnGmailOnlyUnlock,
           regionCodes: selectedRegions,
@@ -1051,7 +1264,469 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
-        {/* Region + Category Dual Selectors */}
+        {/* Source-Specific Native Catalog Controls (Zero fake Cartesian trees) */}
+        {activeViewSource === 'ONLINEGOV' && (
+          <div className="mt-4 space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/30 p-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-[#0F172A]">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.title}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.subtitle}
+                </p>
+              </div>
+              <span className="shrink-0 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800">
+                {ogovPreviewData
+                  ? `KHO GỐC: ${ogovPreviewData.totalWebsites.toLocaleString('vi-VN')} WEBSITE`
+                  : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.scaleBadge}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+              {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.modes.map((m) => {
+                const active = ogovMode === m.code;
+                return (
+                  <button
+                    key={m.code}
+                    type="button"
+                    disabled={running}
+                    onClick={() => setOgovMode(m.code as OnlineGovCrawlMode)}
+                    className={`min-h-[44px] rounded-lg border px-3 py-2 text-left text-xs font-semibold transition ${
+                      active
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-slate-300'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {ogovMode === 'INDEX_TIMKIEM_ALL' && (
+              <div className="flex flex-wrap items-end gap-3 rounded-lg border border-[#E2E8F0] bg-white p-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.startPageLabel}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={6000}
+                    disabled={running}
+                    value={ogovStartPage}
+                    onChange={(e) => setOgovStartPage(Math.max(1, Number(e.target.value) || 1))}
+                    className="mt-1 min-h-[42px] w-28 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.endPageLabel}
+                  </label>
+                  <input
+                    type="number"
+                    min={ogovStartPage}
+                    max={6000}
+                    disabled={running}
+                    value={ogovEndPage}
+                    onChange={(e) =>
+                      setOgovEndPage(Math.max(ogovStartPage, Number(e.target.value) || ogovStartPage))
+                    }
+                    className="mt-1 min-h-[42px] w-28 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                  />
+                </div>
+                {ogovLastSavedPage > 0 && (
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => {
+                      const nextStart = ogovLastSavedPage + 1;
+                      setOgovStartPage(nextStart);
+                      setOgovEndPage(nextStart + 19);
+                    }}
+                    className="min-h-[42px] rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100"
+                  >
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.continueFromPrefix} {ogovLastSavedPage + 1}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {ogovMode === 'INDEX_TIMKIEM_SEARCH' && (
+              <div className="space-y-2.5 rounded-lg border border-[#E2E8F0] bg-white p-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-xs font-semibold text-slate-700">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radioSearchLabel}
+                  </span>
+                  {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radios.map((r) => (
+                    <label key={r.code} className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
+                      <input
+                        type="radio"
+                        name="ogov-radio-search"
+                        checked={ogovRadioSearch === r.code}
+                        onChange={() => setOgovRadioSearch(r.code as OnlineGovRadioSearch)}
+                        className="h-4 w-4"
+                      />
+                      <span>{r.label}</span>
+                    </label>
+                  ))}
+                </div>
+
+                {ogovRadioSearch === 'opt-mst' && ogovMstPrefixes.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-[11px] font-medium text-slate-600">
+                      {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.mstPresetsLabel}
+                    </span>
+                    {ogovMstPrefixes.map((m) => {
+                      const active = ogovKeywordsText
+                        .split(/[,\r\n;]+/)
+                        .map((s) => s.trim())
+                        .includes(m.prefix);
+                      return (
+                        <button
+                          key={m.prefix}
+                          type="button"
+                          onClick={() => toggleOgovMstPrefix(m.prefix)}
+                          className={`rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                            active
+                              ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                              : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]'
+                          }`}
+                        >
+                          {m.prefix} - {m.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.keywordsLabel}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={running}
+                    value={ogovKeywordsText}
+                    onChange={(e) => setOgovKeywordsText(e.target.value)}
+                    placeholder={UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.keywordsPlaceholder}
+                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={ogovPreviewLoading || running}
+                onClick={() => void handlePreviewOnlineGovIndex(ogovMode === 'INDEX_TIMKIEM_ALL' ? ogovStartPage : 1)}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <EyeIcon className="h-4 w-4 shrink-0" />
+                <span>
+                  {ogovPreviewLoading
+                    ? UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewingBtn
+                    : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewBtn}
+                </span>
+              </button>
+              {ogovPreviewData && (
+                <span className="text-xs font-medium text-slate-700">
+                  Trang {ogovPreviewData.page} / {ogovPreviewData.maxPage.toLocaleString('vi-VN')} (Tổng:{' '}
+                  {ogovPreviewData.totalWebsites.toLocaleString('vi-VN')} website)
+                </span>
+              )}
+            </div>
+
+            {ogovPreviewData && ogovPreviewData.rows.length > 0 && (
+              <div className="rounded-lg border border-[#E2E8F0] bg-white p-3">
+                <div className="mb-2 text-xs font-semibold text-[#0F172A]">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewTableTitle}
+                </div>
+                <div className="touch-scroll-x overflow-x-auto">
+                  <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
+                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.stt}</th>
+                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.domain}</th>
+                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.company}</th>
+                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.taxCode}</th>
+                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.type}</th>
+                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.detail}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E2E8F0]">
+                      {ogovPreviewData.rows.map((r) => (
+                        <tr key={`${r.stt}-${r.rawDomain}`}>
+                          <td className="px-2 py-2 text-slate-600">{r.stt}</td>
+                          <td className="px-2 py-2">
+                            <div className="font-semibold text-[#0F172A]">{r.rawDomain}</div>
+                            <span
+                              className={`mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                r.websiteStatus === 'VALID'
+                                  ? 'bg-emerald-50 text-emerald-800'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {r.websiteStatus === 'VALID'
+                                ? UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.validDomainBadge
+                                : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.skippedDomainBadge}
+                            </span>
+                          </td>
+                          <td className="px-2 py-2 text-slate-800">{r.companyName}</td>
+                          <td className="px-2 py-2 font-mono text-slate-700">{r.taxCode || '-'}</td>
+                          <td className="px-2 py-2 text-slate-600">{r.websiteType}</td>
+                          <td className="px-2 py-2">
+                            <a
+                              href={r.detailUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-semibold text-[#1D4ED8] hover:underline"
+                            >
+                              <span>{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.detailLinkText}</span>
+                              <ExternalLinkIcon className="h-3.5 w-3.5" />
+                            </a>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeViewSource === 'TRANGVANGVIETNAM' && (
+          <div className="mt-4 space-y-3 rounded-xl border border-blue-200 bg-blue-50/30 p-4">
+            <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-[#0F172A]">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.title}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.subtitle}
+                </p>
+                {tvvnFindexMirrorNote && (
+                  <p className="mt-1 text-[11px] font-semibold text-emerald-800">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.mirrorNoticePrefix} {tvvnFindexMirrorNote}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={tvvnSyncingFindex || running}
+                  onClick={() => void handleSyncTvvnFindex()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <RefreshIcon className={`h-4 w-4 ${tvvnSyncingFindex ? 'animate-spin' : ''}`} />
+                  <span>
+                    {tvvnSyncingFindex
+                      ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.syncingBtn
+                      : UI_CONFIG.harvest.sources.nativeCatalog.tvvn.syncAllBtn}
+                  </span>
+                </button>
+                {tvvnActiveLetter !== 'ALL' && (
+                  <button
+                    type="button"
+                    disabled={tvvnSyncingFindex || running}
+                    onClick={() => void handleSyncTvvnFindex(tvvnActiveLetter)}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 disabled:opacity-50"
+                  >
+                    <span>
+                      {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.syncLetterBtn} ({tvvnActiveLetter})
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-blue-200 bg-white p-2.5 text-xs font-semibold text-[#0F172A]">
+                <input
+                  type="checkbox"
+                  checked={tvvnFindexAutoSweep}
+                  disabled={running}
+                  onChange={(e) => setTvvnFindexAutoSweep(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>
+                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.autoSweepLabel}
+                  <span className="mt-0.5 block text-[11px] font-normal text-slate-600">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.autoSweepHint}
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs font-medium text-[#0F172A]">
+                <input
+                  type="checkbox"
+                  checked={tvvnIncludePsearchEmail}
+                  disabled={running}
+                  onChange={(e) => setTvvnIncludePsearchEmail(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.psearchEmailLabel}</span>
+              </label>
+            </div>
+
+            <div className="rounded-lg border border-[#E2E8F0] bg-white p-3">
+              <div className="mb-2 flex flex-wrap items-center gap-1">
+                {['ALL', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'].map(
+                  (ltr) => (
+                    <button
+                      key={ltr}
+                      type="button"
+                      onClick={() => setTvvnActiveLetter(ltr)}
+                      className={`min-h-[30px] min-w-[30px] rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                        tvvnActiveLetter === ltr
+                          ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                          : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:border-slate-300'
+                      }`}
+                    >
+                      {ltr === 'ALL' ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.allLettersLabel : ltr}
+                    </button>
+                  )
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <input
+                  type="text"
+                  value={categoryQuery}
+                  onChange={(e) => setCategoryQuery(e.target.value)}
+                  placeholder={UI_CONFIG.harvest.sources.nativeCatalog.tvvn.searchPlaceholder}
+                  className="min-h-[40px] flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={tvvnSortBy}
+                    onChange={(e) => setTvvnSortBy(e.target.value as 'COUNT_DESC' | 'NAME_ASC')}
+                    className="min-h-[40px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#0F172A]"
+                  >
+                    <option value="COUNT_DESC">
+                      {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.sortCountDescLabel}
+                    </option>
+                    <option value="NAME_ASC">
+                      {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.sortNameAscLabel}
+                    </option>
+                  </select>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
+                    <input
+                      type="checkbox"
+                      checked={tvvnOnlyParentBold}
+                      onChange={(e) => setTvvnOnlyParentBold(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300"
+                    />
+                    <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.onlyParentBoldLabel}</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="mt-2.5 grid max-h-64 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredCategories.map((cat) => {
+                  const checked = selectedCategories.includes(cat.code);
+                  return (
+                    <label
+                      key={cat.code}
+                      className={`flex min-h-[38px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                        checked
+                          ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                          : 'border-[#E2E8F0] bg-white text-[#0F172A]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={running}
+                          onChange={() => toggleCategory(cat.code)}
+                          className="h-4 w-4 shrink-0 rounded border-slate-300"
+                        />
+                        <span className={`truncate ${cat.isParentBold ? 'font-bold' : 'font-normal'}`}>
+                          {cat.name}
+                        </span>
+                      </span>
+                      {typeof cat.companyCount === 'number' && cat.companyCount > 0 && (
+                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                          ({cat.companyCount.toLocaleString('vi-VN')})
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+                {filteredCategories.length === 0 && (
+                  <p className="col-span-full py-3 text-center text-xs text-slate-500">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.noCatalogHint}
+                  </p>
+                )}
+              </div>
+
+              <div className="mt-3 border-t border-[#E2E8F0] pt-2.5 text-xs">
+                <div className="font-semibold text-[#0F172A]">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeModeTitle}
+                </div>
+                <div className="mt-1.5 flex flex-wrap gap-3">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="tvvn-scope-mode"
+                      checked={tvvnProvinceScopeMode === 'NATIONWIDE'}
+                      onChange={() => setTvvnProvinceScopeMode('NATIONWIDE')}
+                      className="h-4 w-4"
+                    />
+                    <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeNationwideLabel}</span>
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="tvvn-scope-mode"
+                      checked={tvvnProvinceScopeMode === 'BY_PROVINCE'}
+                      onChange={() => setTvvnProvinceScopeMode('BY_PROVINCE')}
+                      className="h-4 w-4"
+                    />
+                    <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeByProvinceLabel}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeViewSource === 'CONGDONGDOANHNGHIEP' && (
+          <div className="mt-4 flex flex-col gap-2 rounded-xl border border-indigo-200 bg-indigo-50/30 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h3 className="text-xs font-bold text-[#0F172A]">
+                {UI_CONFIG.harvest.sources.nativeCatalog.cddn.title}
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-600">
+                {UI_CONFIG.harvest.sources.nativeCatalog.cddn.autoCollapseNote} ({UI_CONFIG.harvest.sources.nativeCatalog.cddn.totalProfilesPrefix}{' '}
+                <strong>{cddnTotalProfiles}</strong>)
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={cddnSyncingNative || running}
+              onClick={() => void handleSyncCddnNative()}
+              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-4 w-4 ${cddnSyncingNative ? 'animate-spin' : ''}`} />
+              <span>
+                {cddnSyncingNative
+                  ? UI_CONFIG.harvest.sources.nativeCatalog.cddn.syncingBtn
+                  : UI_CONFIG.harvest.sources.nativeCatalog.cddn.syncBtn}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Region + Category Dual Selectors (Hidden for ONLINEGOV IndexTimKiem modes and TVVN Nationwide /findex mode) */}
+        {((activeViewSource === 'TRANGVANG247') ||
+          (activeViewSource === 'CONGDONGDOANHNGHIEP') ||
+          (activeViewSource === 'ONLINEGOV' && ogovMode === 'PROVINCE_PORTAL') ||
+          (activeViewSource === 'TRANGVANGVIETNAM' && tvvnProvinceScopeMode === 'BY_PROVINCE')) && (
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1182,6 +1857,7 @@ export function DirectoryHarvestTab({
             </div>
           </div>
         </div>
+        )}
 
         {/* Keyword, Direct URLs, and Max Pages */}
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">

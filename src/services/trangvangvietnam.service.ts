@@ -31,6 +31,7 @@ import type {
   DirectorySourceHealthItem,
   PreviewBusinessItem,
   TaxonomyItemData,
+  TvvnFindexItem,
 } from '@/types/tv247';
 import type {
   TurboDiscoveredDirectEmail,
@@ -38,8 +39,252 @@ import type {
 } from '@/services/trangvang247.service';
 
 export const TVVN_ORIGIN = 'https://www.trangvangvietnam.com';
+export const TVVN_MIRROR_ORIGIN = 'https://www.yellowpages.vn';
 export const TVVN_REGION_PREFIX = 'TVVN_REGION_';
 export const TVVN_CAT_PREFIX = 'TVVN_CAT_';
+export const TVVN_FINDEX_PREFIX = 'TVVN_FINDEX_';
+export const TVVN_FINDEX_LETTERS = [
+  'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'K', 'L', 'M',
+  'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+] as const;
+
+export function encodeFindexMeta(meta: {
+  letter: string;
+  companyCount: number;
+  isParentBold: boolean;
+}): string {
+  const safeLetter = (meta.letter || 'A').toUpperCase().slice(0, 1);
+  const safeCount = Math.max(0, Math.floor(Number(meta.companyCount) || 0));
+  return `FINDEX|L=${safeLetter}|C=${safeCount}|P=${meta.isParentBold ? 1 : 0}`;
+}
+
+export function parseFindexMeta(parentCode?: string | null): {
+  letter: string | null;
+  companyCount: number | null;
+  isParentBold: boolean;
+} {
+  if (!parentCode || !parentCode.startsWith('FINDEX|')) {
+    return { letter: null, companyCount: null, isParentBold: false };
+  }
+  const lm = parentCode.match(/\|L=([A-Z])/i);
+  const cm = parentCode.match(/\|C=(\d+)/i);
+  const pm = parentCode.match(/\|P=([01])/i);
+  return {
+    letter: lm?.[1]?.toUpperCase() || null,
+    companyCount: cm?.[1] ? Number(cm[1]) : 0,
+    isParentBold: pm?.[1] === '1',
+  };
+}
+
+export function toTvvnMirrorUrl(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl, TVVN_ORIGIN);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'yellowpages.vn') return u.toString();
+    if (host !== 'trangvangvietnam.com') return null;
+
+    const p = u.pathname;
+    if (/^\/findex\/?$/i.test(p)) {
+      return `${TVVN_MIRROR_ORIGIN}/cate${u.search}`;
+    }
+    const findexLetterMatch = p.match(/^\/findex\/([A-Za-z])\/?$/i);
+    if (findexLetterMatch?.[1]) {
+      return `${TVVN_MIRROR_ORIGIN}/cate/${findexLetterMatch[1].toUpperCase()}/${u.search}`;
+    }
+    const catMatch = p.match(/^\/categories\/(\d+)\/([^/?#]+)/i);
+    if (catMatch) {
+      return `${TVVN_MIRROR_ORIGIN}/cls/${catMatch[1]}/${catMatch[2]}${u.search}`;
+    }
+    const cpMatch = p.match(/^\/cateprovinces\/(\d+)\/([^/?#]+)/i);
+    if (cpMatch) {
+      return `${TVVN_MIRROR_ORIGIN}/class/${cpMatch[1]}/${cpMatch[2]}${u.search}`;
+    }
+    const listMatch = p.match(/^\/listings\/(\d+)\/([^/?#]+)/i);
+    if (listMatch) {
+      return `${TVVN_MIRROR_ORIGIN}/lgs/${listMatch[1]}/${listMatch[2]}${u.search}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function toTvvnCanonicalUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl, TVVN_ORIGIN);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'trangvangvietnam.com') return u.toString();
+    if (host !== 'yellowpages.vn') return u.toString();
+
+    const p = u.pathname;
+    if (/^\/cate\/?$/i.test(p)) {
+      return `${TVVN_ORIGIN}/findex${u.search}`;
+    }
+    const cateLetterMatch = p.match(/^\/cate\/([A-Za-z])\/?$/i);
+    if (cateLetterMatch?.[1]) {
+      return `${TVVN_ORIGIN}/findex/${cateLetterMatch[1].toUpperCase()}${u.search}`;
+    }
+    const clsMatch = p.match(/^\/cls\/(\d+)\/([^/?#]+)/i);
+    if (clsMatch) {
+      return `${TVVN_ORIGIN}/categories/${clsMatch[1]}/${clsMatch[2]}${u.search}`;
+    }
+    const classMatch = p.match(/^\/class\/(\d+)\/([^/?#]+)/i);
+    if (classMatch) {
+      return `${TVVN_ORIGIN}/cateprovinces/${classMatch[1]}/${classMatch[2]}${u.search}`;
+    }
+    const lgsMatch = p.match(/^\/lgs\/(\d+)\/([^/?#]+)/i);
+    if (lgsMatch) {
+      return `${TVVN_ORIGIN}/listings/${lgsMatch[1]}/${lgsMatch[2]}${u.search}`;
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+async function fetchTvvnOrMirrorHtml(
+  url: string,
+  options: {
+    useChrome9222?: boolean;
+    allowBridge?: boolean;
+    maxRetries?: number;
+    headerTimeoutMs?: number;
+    totalTimeoutMs?: number;
+    signal?: AbortSignal;
+    onRetryLog?: (msg: string) => void;
+    actionLabel?: string;
+    mode?: 'LIST_NAV' | 'DETAIL_FETCH';
+  } = {}
+): Promise<{
+  ok: boolean;
+  status: number;
+  body: string;
+  finalUrl: string;
+  usedMirror: boolean;
+  usedBridge: boolean;
+  error?: string;
+}> {
+  if (options.useChrome9222 === true) {
+    const bRes = await fetchTvvnViaChromeBridge(url, {
+      mode: options.mode || 'LIST_NAV',
+      actionLabel: options.actionLabel,
+    });
+    if (bRes.ok && !isTvvnCloudflareBlocked(bRes.status, bRes.body)) {
+      return {
+        ok: true,
+        status: bRes.status,
+        body: bRes.body,
+        finalUrl: bRes.finalUrl,
+        usedMirror: bRes.finalUrl.includes('yellowpages.vn'),
+        usedBridge: true,
+      };
+    }
+    // If Chrome bridge blocked or failed, try mirror HTTP
+    const mirrorUrl = toTvvnMirrorUrl(url);
+    if (mirrorUrl && !mirrorUrl.includes('trangvangvietnam.com')) {
+      const mRes = await fetchTvvnResilient(mirrorUrl, {
+        maxRetries: 0,
+        headerTimeoutMs: options.headerTimeoutMs ?? 12000,
+        totalTimeoutMs: options.totalTimeoutMs ?? 16000,
+        signal: options.signal,
+      });
+      if (mRes.ok && mRes.body.length > 1000 && !isTvvnCloudflareBlocked(mRes.status, mRes.body)) {
+        return {
+          ok: true,
+          status: mRes.status,
+          body: mRes.body,
+          finalUrl: mirrorUrl,
+          usedMirror: true,
+          usedBridge: false,
+        };
+      }
+    }
+    return {
+      ok: bRes.ok,
+      status: bRes.status,
+      body: bRes.body,
+      finalUrl: bRes.finalUrl,
+      usedMirror: false,
+      usedBridge: true,
+      error: bRes.error,
+    };
+  }
+
+  const mirrorUrl = toTvvnMirrorUrl(url);
+  // If yellowpages.vn mirror exists, try it directly when primary returns 403/CF
+  const primaryRes = await fetchTvvnResilient(url, {
+    maxRetries: options.maxRetries ?? 1,
+    headerTimeoutMs: options.headerTimeoutMs ?? 9000,
+    totalTimeoutMs: options.totalTimeoutMs ?? 14000,
+    signal: options.signal,
+    onRetryLog: options.onRetryLog,
+  });
+
+  if (
+    primaryRes.ok &&
+    primaryRes.body.length > 1000 &&
+    !isTvvnCloudflareBlocked(primaryRes.status, primaryRes.body)
+  ) {
+    return {
+      ok: true,
+      status: primaryRes.status,
+      body: primaryRes.body,
+      finalUrl: url,
+      usedMirror: url.includes('yellowpages.vn'),
+      usedBridge: false,
+    };
+  }
+
+  if (mirrorUrl && mirrorUrl !== url) {
+    const mirrorRes = await fetchTvvnResilient(mirrorUrl, {
+      maxRetries: 1,
+      headerTimeoutMs: options.headerTimeoutMs ?? 12000,
+      totalTimeoutMs: options.totalTimeoutMs ?? 18000,
+      signal: options.signal,
+      onRetryLog: options.onRetryLog,
+    });
+    if (
+      mirrorRes.ok &&
+      mirrorRes.body.length > 1000 &&
+      !isTvvnCloudflareBlocked(mirrorRes.status, mirrorRes.body)
+    ) {
+      return {
+        ok: true,
+        status: mirrorRes.status,
+        body: mirrorRes.body,
+        finalUrl: mirrorUrl,
+        usedMirror: true,
+        usedBridge: false,
+      };
+    }
+  }
+
+  if (options.allowBridge !== false && isTvvnCloudflareBlocked(primaryRes.status, primaryRes.body)) {
+    const bRes = await fetchTvvnViaChromeBridge(url, {
+      mode: options.mode || 'LIST_NAV',
+      actionLabel: options.actionLabel,
+    });
+    return {
+      ok: bRes.ok,
+      status: bRes.status,
+      body: bRes.body,
+      finalUrl: bRes.finalUrl,
+      usedMirror: false,
+      usedBridge: true,
+      error: bRes.error,
+    };
+  }
+
+  return {
+    ok: false,
+    status: primaryRes.status,
+    body: primaryRes.body,
+    finalUrl: url,
+    usedMirror: false,
+    usedBridge: false,
+    error: primaryRes.error,
+  };
+}
 
 export const TVVN_PRIORITY_REGIONS: Array<{ code: string; name: string; slug: string }> = [
   { code: 'tp-ho-chi-minh', name: 'TP. Hồ Chí Minh (TPHCM)', slug: 'tp._hồ_chí_minh_(tphcm)' },
@@ -314,14 +559,14 @@ export function parseTrangVangVietNamUrl(rawUrl: string): ParsedTvvnEntry {
   }
 
   const host = u.hostname.toLowerCase().replace(/^www\./, '');
-  if (host !== 'trangvangvietnam.com') {
+  if (host !== 'trangvangvietnam.com' && host !== 'yellowpages.vn') {
     return { kind: 'INVALID' };
   }
 
   const page = Math.max(1, Number(u.searchParams.get('page') || '1') || 1);
   const pathLower = u.pathname.toLowerCase();
 
-  if (pathLower.includes('/listings/')) {
+  if (pathLower.includes('/listings/') || pathLower.includes('/lgs/')) {
     return { kind: 'DETAIL', detailUrl: u.toString() };
   }
 
@@ -346,6 +591,10 @@ export function parseTrangVangVietNamUrl(rawUrl: string): ParsedTvvnEntry {
     pathLower.startsWith('/cateprovinces/') ||
     pathLower.startsWith('/tagprovince/') ||
     pathLower.startsWith('/categories/') ||
+    pathLower.startsWith('/cls/') ||
+    pathLower.startsWith('/class/') ||
+    pathLower.startsWith('/findex') ||
+    pathLower.startsWith('/cate') ||
     pathLower.startsWith('/psearch/')
   ) {
     return {
@@ -471,27 +720,31 @@ export function parseTvvnListingCardsHtml(
   const seenListingUrls = new Set<string>();
   const items: TvvnParsedCompanyCard[] = [];
 
-  $('a[href*="/listings/"]').each((_, anchor) => {
+  $('a[href*="/listings/"], a[href*="/lgs/"]').each((_, anchor) => {
     const rawHref = $(anchor).attr('href')?.trim() || '';
     if (!rawHref) return;
     let absListingUrl = '';
     try {
-      absListingUrl = new URL(rawHref, TVVN_ORIGIN).toString().split('#')[0];
+      const baseOrigin = pageUrl.includes('yellowpages.vn') ? TVVN_MIRROR_ORIGIN : TVVN_ORIGIN;
+      absListingUrl = new URL(rawHref, baseOrigin).toString().split('#')[0];
     } catch {
       return;
     }
-    if (!absListingUrl.includes('/listings/') || seenListingUrls.has(absListingUrl)) {
+    if (
+      (!absListingUrl.includes('/listings/') && !absListingUrl.includes('/lgs/')) ||
+      seenListingUrls.has(absListingUrl)
+    ) {
       return;
     }
 
     const titleFromAnchor = cleanTvvnText($(anchor).text());
-    if (titleFromAnchor.length < 3 || /^(xem thêm|chi tiết|liên hệ)$/i.test(titleFromAnchor)) {
+    if (titleFromAnchor.length < 3 || /^(xem thêm|chi tiết|liên hệ|chi tiết →)$/i.test(titleFromAnchor)) {
       return;
     }
 
     // Climb to nearest card container wrapping 1-2 listing anchors cleanly
     let cardEl = $(anchor).closest(
-      '.w-100.h-auto.shadow, .listings_center, .listing_box, .div_list_cty, article'
+      '.ypx-card, .yp_noidunglistings, .w-100.h-auto.shadow, .listings_center, .listing_box, .div_list_cty, article'
     );
     if (cardEl.length === 0) {
       let parent = $(anchor).parent();
@@ -499,7 +752,7 @@ export function parseTvvnListingCardsHtml(
         if (!parent.length) break;
         const distinctListings = new Set(
           parent
-            .find('a[href*="/listings/"]')
+            .find('a[href*="/listings/"], a[href*="/lgs/"]')
             .map((__, el) => $(el).attr('href') || '')
             .get()
         );
@@ -522,7 +775,7 @@ export function parseTvvnListingCardsHtml(
 
     seenListingUrls.add(absListingUrl);
 
-    const slugMatch = absListingUrl.match(/\/listings\/([^?#]+)/i);
+    const slugMatch = absListingUrl.match(/\/(?:listings|lgs)\/([^?#]+)/i);
     const slug = slugMatch ? slugMatch[1].replace(/\.html$/i, '') : absListingUrl;
 
     let rawWebsiteUrl: string | null = null;
@@ -587,6 +840,173 @@ export function parseTvvnListingCardsHtml(
   });
 
   return { items, hasNextPage, totalEstimate };
+}
+
+function normalizeProvinceMatchKey(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/\btp\.?\s*/g, '')
+    .replace(/\(tphcm\)/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Parses the authentic A-Z industry directory (/findex on trangvangvietnam.com
+ * or /cate on yellowpages.vn mirror), preserving parent bold flags and listed
+ * company counts in parentheses (N).
+ */
+export function parseTvvnFindexHtml(
+  html: string,
+  pageUrl = `${TVVN_ORIGIN}/findex`,
+  explicitLetter?: string
+): {
+  items: TvvnFindexItem[];
+  totalPages: number;
+  letters: string[];
+} {
+  const $ = cheerio.load(html || '');
+  const baseOrigin = pageUrl.includes('yellowpages.vn') ? TVVN_MIRROR_ORIGIN : TVVN_ORIGIN;
+  const byId = new Map<string, TvvnFindexItem>();
+
+  $('a[href*="/categories/"], a[href*="/cls/"]').each((_, anchor) => {
+    const rawHref = ($(anchor).attr('href') || '').trim();
+    if (!rawHref) return;
+    let absUrl = '';
+    try {
+      absUrl = new URL(rawHref, baseOrigin).toString().split('#')[0];
+    } catch {
+      return;
+    }
+
+    const m = absUrl.match(/\/(?:categories|cls)\/(\d+)\/([^/?#]+?)\.html/i);
+    if (!m?.[1] || !m?.[2]) return;
+    const catId = m[1];
+    const slug = m[2].toLowerCase();
+    if (byId.has(catId)) return;
+
+    const parentEl = $(anchor).parent();
+    const rawAnchorText = cleanTvvnText($(anchor).text());
+    const rawParentText = cleanTvvnText(parentEl.text());
+    if (rawAnchorText.length < 2) return;
+
+    // Extract count (N) from .counter_number or trailing parentheses
+    let companyCount = 0;
+    const counterSpan = $(anchor).find('.counter_number').first().text() ||
+      parentEl.find('.counter_number').first().text();
+    const counterMatch =
+      counterSpan.match(/(\d[\d.,]*)/) ||
+      rawAnchorText.match(/\((\d[\d.,]*)\)\s*$/) ||
+      rawParentText.match(/\((\d[\d.,]*)\)\s*$/);
+    if (counterMatch?.[1]) {
+      const parsed = Number(counterMatch[1].replace(/[.,]/g, ''));
+      if (Number.isFinite(parsed) && parsed >= 0) companyCount = parsed;
+    }
+
+    const name = rawAnchorText.replace(/\s*\(\d[\d.,]*\)\s*$/, '').trim();
+    if (name.length < 2) return;
+
+    const classBundle = `${$(anchor).attr('class') || ''} ${parentEl.attr('class') || ''} ${parentEl.parent().attr('class') || ''}`;
+    const isParentBold =
+      $(anchor).find('strong, b').length > 0 ||
+      $(anchor).closest('strong, b').length > 0 ||
+      /\b(?:fw-semibold|fw-bold|font-bold|bold)\b/i.test(classBundle);
+
+    const firstChar = (explicitLetter || name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd').charAt(0) || 'A')
+      .toUpperCase()
+      .replace(/[^A-Z]/, 'A');
+
+    const canonicalUrl = `${TVVN_ORIGIN}/categories/${catId}/${slug}.html`;
+    const mirrorUrl = `${TVVN_MIRROR_ORIGIN}/cls/${catId}/${slug}.html`;
+
+    byId.set(catId, {
+      catId,
+      code: `${TVVN_FINDEX_PREFIX}${catId}`,
+      slug,
+      name,
+      url: canonicalUrl,
+      mirrorUrl,
+      companyCount,
+      letter: firstChar,
+      isParentBold,
+    });
+  });
+
+  let totalPages = 1;
+  const pageIndMatch = $('body')
+    .text()
+    .match(/Trang\s*\d+\s*\/\s*(\d+)/i);
+  if (pageIndMatch?.[1]) {
+    const n = Number(pageIndMatch[1]);
+    if (Number.isFinite(n) && n > totalPages) totalPages = n;
+  }
+  $('a[href*="page="]').each((_, a) => {
+    const href = $(a).attr('href') || '';
+    const pm = href.match(/[?&]page=(\d+)/i);
+    if (pm?.[1]) {
+      const n = Number(pm[1]);
+      if (Number.isFinite(n) && n > totalPages) totalPages = n;
+    }
+  });
+
+  const lettersSet = new Set<string>();
+  $('a[href*="/findex/"], a[href*="/cate/"]').each((_, a) => {
+    const txt = cleanTvvnText($(a).text());
+    if (/^[A-Z]$/i.test(txt)) lettersSet.add(txt.toUpperCase());
+  });
+
+  return {
+    items: Array.from(byId.values()),
+    totalPages,
+    letters: lettersSet.size > 0 ? Array.from(lettersSet) : [...TVVN_FINDEX_LETTERS],
+  };
+}
+
+/**
+ * Extracts real province-filtered links (/cateprovinces/ or /class/) present
+ * inside a Trang Vang category page so non-existent province combinations are
+ * skipped with zero empty /srch/ requests.
+ */
+export function extractTvvnCateProvinceLinks(
+  html: string,
+  pageUrl = TVVN_ORIGIN
+): Array<{ provinceCode: string | null; provinceName: string; url: string }> {
+  if (!html) return [];
+  const $ = cheerio.load(html);
+  const baseOrigin = pageUrl.includes('yellowpages.vn') ? TVVN_MIRROR_ORIGIN : TVVN_ORIGIN;
+  const byUrl = new Map<string, { provinceCode: string | null; provinceName: string; url: string }>();
+
+  $('a[href*="/cateprovinces/"], a[href*="/class/"]').each((_, a) => {
+    const rawHref = ($(a).attr('href') || '').trim();
+    if (!rawHref) return;
+    let absUrl = '';
+    try {
+      absUrl = new URL(rawHref, baseOrigin).toString().split('#')[0];
+    } catch {
+      return;
+    }
+    if (byUrl.has(absUrl)) return;
+
+    const rawText = cleanTvvnText($(a).text());
+    if (!rawText || rawText.length < 2) return;
+
+    const normText = normalizeProvinceMatchKey(rawText);
+    const matchedReg = TVVN_PRIORITY_REGIONS.find((r) => {
+      const rKey = normalizeProvinceMatchKey(r.name);
+      return normText === rKey || normText.endsWith(` ${rKey}`) || normText.includes(rKey);
+    });
+
+    byUrl.set(absUrl, {
+      provinceCode: matchedReg?.code || null,
+      provinceName: matchedReg?.name || rawText,
+      url: absUrl,
+    });
+  });
+
+  return Array.from(byUrl.values());
 }
 
 /**
@@ -707,6 +1127,150 @@ export function parseTvvnDetailHtml(
   };
 }
 
+export async function syncTvvnFindexCatalog(options: {
+  letter?: string;
+  maxPages?: number;
+  fullSync?: boolean;
+  useChrome9222?: boolean;
+} = {}): Promise<{
+  regions: TaxonomyItemData[];
+  categories: TaxonomyItemData[];
+  syncedCount: number;
+  totalPagesDetected: number;
+  usedMirror: boolean;
+}> {
+  const maxPages = Math.max(1, Math.min(95, options.maxPages ?? (options.fullSync ? 91 : 6)));
+  const cleanLetter = options.letter?.trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 1) || '';
+  const allFound = new Map<string, TvvnFindexItem>();
+  let totalPagesDetected = 1;
+  let usedMirror = false;
+
+  const baseEntry = cleanLetter
+    ? `${TVVN_ORIGIN}/findex/${cleanLetter}`
+    : `${TVVN_ORIGIN}/findex`;
+
+  const pagesToFetch: string[] = [];
+  if (cleanLetter || options.fullSync) {
+    pagesToFetch.push(baseEntry);
+  } else {
+    // Quick curated sync: first 2 global pages + letter pages covering major VN B2B sectors
+    pagesToFetch.push(`${TVVN_ORIGIN}/findex?page=1`, `${TVVN_ORIGIN}/findex?page=2`);
+    for (const ltr of ['B', 'C', 'D', 'G', 'I', 'K', 'M', 'N', 'T', 'V', 'X']) {
+      pagesToFetch.push(`${TVVN_ORIGIN}/findex/${ltr}`);
+    }
+  }
+
+  // Fetch initial batch
+  for (let i = 0; i < Math.min(pagesToFetch.length, maxPages + 11); i += 1) {
+    const targetUrl = pagesToFetch[i];
+    const ltrMatch = targetUrl.match(/\/findex\/([A-Z])/i);
+    const res = await fetchTvvnOrMirrorHtml(targetUrl, {
+      useChrome9222: options.useChrome9222,
+      allowBridge: false,
+      maxRetries: 0,
+      headerTimeoutMs: 10000,
+      totalTimeoutMs: 14000,
+    });
+    if (!res.ok) continue;
+    if (res.usedMirror) usedMirror = true;
+    const parsed = parseTvvnFindexHtml(res.body, res.finalUrl, ltrMatch?.[1]);
+    if (i === 0 && parsed.totalPages > 1) {
+      totalPagesDetected = parsed.totalPages;
+    }
+    for (const item of parsed.items) {
+      const prev = allFound.get(item.catId);
+      if (!prev || item.companyCount > prev.companyCount) {
+        allFound.set(item.catId, item);
+      }
+    }
+    // If single letter or full sync, paginate subsequent pages of that view
+    if (i === 0 && (cleanLetter || options.fullSync) && parsed.totalPages > 1) {
+      const limit = Math.min(maxPages, parsed.totalPages);
+      for (let p = 2; p <= limit; p += 1) {
+        const pageUrl = `${baseEntry}?page=${p}`;
+        const pRes = await fetchTvvnOrMirrorHtml(pageUrl, {
+          useChrome9222: options.useChrome9222,
+          allowBridge: false,
+          maxRetries: 0,
+          headerTimeoutMs: 10000,
+          totalTimeoutMs: 14000,
+        });
+        if (!pRes.ok) continue;
+        if (pRes.usedMirror) usedMirror = true;
+        const pParsed = parseTvvnFindexHtml(pRes.body, pRes.finalUrl, cleanLetter || undefined);
+        for (const item of pParsed.items) {
+          const prev = allFound.get(item.catId);
+          if (!prev || item.companyCount > prev.companyCount) {
+            allFound.set(item.catId, item);
+          }
+        }
+      }
+    }
+  }
+
+  // Save regions & synced /findex categories into TaxonomyItem without schema changes
+  await prisma.$transaction(async (tx) => {
+    for (const r of TVVN_PRIORITY_REGIONS) {
+      const code = `${TVVN_REGION_PREFIX}${r.code}`;
+      await tx.taxonomyItem.upsert({
+        where: { type_code: { type: 'REGION', code } },
+        update: { name: r.name, url: `${TVVN_ORIGIN}/srch/${encodeURIComponent(r.slug)}/doanh_nghi%E1%BB%87p.html?page=1` },
+        create: {
+          type: 'REGION',
+          code,
+          name: r.name,
+          url: `${TVVN_ORIGIN}/srch/${encodeURIComponent(r.slug)}/doanh_nghi%E1%BB%87p.html?page=1`,
+        },
+      });
+    }
+
+    await tx.taxonomyItem.upsert({
+      where: { type_code: { type: 'CATEGORY', code: `${TVVN_CAT_PREFIX}psearch-email` } },
+      update: {
+        name: 'Danh bạ công ty có Email (/psearch/email.html)',
+        url: `${TVVN_ORIGIN}/psearch/email.html?page=1`,
+      },
+      create: {
+        type: 'CATEGORY',
+        code: `${TVVN_CAT_PREFIX}psearch-email`,
+        name: 'Danh bạ công ty có Email (/psearch/email.html)',
+        url: `${TVVN_ORIGIN}/psearch/email.html?page=1`,
+      },
+    });
+
+    for (const item of Array.from(allFound.values())) {
+      const meta = encodeFindexMeta({
+        letter: item.letter,
+        companyCount: item.companyCount,
+        isParentBold: item.isParentBold,
+      });
+      await tx.taxonomyItem.upsert({
+        where: { type_code: { type: 'CATEGORY', code: item.code } },
+        update: {
+          name: item.name,
+          url: item.url,
+          parentCode: meta,
+        },
+        create: {
+          type: 'CATEGORY',
+          code: item.code,
+          name: item.name,
+          url: item.url,
+          parentCode: meta,
+        },
+      });
+    }
+  });
+
+  const grouped = await getTvvnTaxonomyGrouped();
+  return {
+    ...grouped,
+    syncedCount: allFound.size,
+    totalPagesDetected,
+    usedMirror,
+  };
+}
+
 export async function getTvvnTaxonomyGrouped(): Promise<{
   regions: TaxonomyItemData[];
   categories: TaxonomyItemData[];
@@ -715,6 +1279,7 @@ export async function getTvvnTaxonomyGrouped(): Promise<{
     where: {
       OR: [
         { type: 'REGION', code: { startsWith: TVVN_REGION_PREFIX } },
+        { type: 'CATEGORY', code: { startsWith: TVVN_FINDEX_PREFIX } },
         { type: 'CATEGORY', code: { startsWith: TVVN_CAT_PREFIX } },
       ],
     },
@@ -725,25 +1290,54 @@ export async function getTvvnTaxonomyGrouped(): Promise<{
     return syncTrangVangVietNamTaxonomy();
   }
 
+  const regions: TaxonomyItemData[] = rows
+    .filter((r) => r.type === 'REGION')
+    .map((r) => ({
+      id: r.id,
+      type: 'REGION',
+      code: r.code,
+      name: r.name,
+      url: r.url,
+    }));
+
+  const findexRows: TaxonomyItemData[] = rows
+    .filter((r) => r.type === 'CATEGORY' && r.code.startsWith(TVVN_FINDEX_PREFIX))
+    .map((r) => {
+      const meta = parseFindexMeta(r.parentCode);
+      return {
+        id: r.id,
+        type: 'CATEGORY' as const,
+        code: r.code,
+        name: r.name,
+        url: r.url,
+        companyCount: meta.companyCount ?? 0,
+        letter: meta.letter,
+        isParentBold: meta.isParentBold,
+      };
+    })
+    .sort((a, b) => (b.companyCount ?? 0) - (a.companyCount ?? 0));
+
+  const legacyRows: TaxonomyItemData[] = rows
+    .filter(
+      (r) =>
+        r.type === 'CATEGORY' &&
+        r.code.startsWith(TVVN_CAT_PREFIX) &&
+        (findexRows.length === 0 || r.code === `${TVVN_CAT_PREFIX}psearch-email`)
+    )
+    .map((r) => ({
+      id: r.id,
+      type: 'CATEGORY' as const,
+      code: r.code,
+      name: r.name,
+      url: r.url,
+      companyCount: null,
+      letter: null,
+      isParentBold: false,
+    }));
+
   return {
-    regions: rows
-      .filter((r) => r.type === 'REGION')
-      .map((r) => ({
-        id: r.id,
-        type: 'REGION',
-        code: r.code,
-        name: r.name,
-        url: r.url,
-      })),
-    categories: rows
-      .filter((r) => r.type === 'CATEGORY')
-      .map((r) => ({
-        id: r.id,
-        type: 'CATEGORY',
-        code: r.code,
-        name: r.name,
-        url: r.url,
-      })),
+    regions,
+    categories: findexRows.length > 0 ? [...legacyRows, ...findexRows] : legacyRows,
   };
 }
 
@@ -1062,6 +1656,9 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   batchId: string;
   provinceSlug?: string;
   categorySlug?: string;
+  categoryUrl?: string;
+  tvvnProvinceCodes?: string[];
+  tvvnFindexAutoSweep?: boolean;
   keyword?: string;
   directUrl?: string;
   maxPages?: number;
@@ -1089,9 +1686,129 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   await ensureSqliteWalMode();
   tvvnOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
 
+  // Auto-sweep authentic /findex catalog (prioritizing bold parent industries with largest (N))
+  if (params.tvvnFindexAutoSweep) {
+    let totalPagesScanned = 0;
+    let totalCompaniesSaved = 0;
+    let totalWebsitesQueued = 0;
+    let totalDirectGmailsSaved = 0;
+
+    let findexCatRows = await prisma.taxonomyItem.findMany({
+      where: { type: 'CATEGORY', code: { startsWith: TVVN_FINDEX_PREFIX } },
+    });
+    if (findexCatRows.length < 20) {
+      params.onLog?.(formatTimeLog('[TVVN /findex] Chưa có đủ mục lục -> Đang đồng bộ nhanh từ /findex (mirror /cate)...'));
+      await syncTvvnFindexCatalog({ maxPages: 4, useChrome9222: params.useChrome9222 });
+      findexCatRows = await prisma.taxonomyItem.findMany({
+        where: { type: 'CATEGORY', code: { startsWith: TVVN_FINDEX_PREFIX } },
+      });
+    }
+
+    const sortedCats = findexCatRows
+      .filter((c) => Boolean(c.url))
+      .map((c) => ({ ...c, meta: parseFindexMeta(c.parentCode) }))
+      .sort((a, b) => {
+        if (a.meta.isParentBold !== b.meta.isParentBold) return a.meta.isParentBold ? -1 : 1;
+        return (b.meta.companyCount ?? 0) - (a.meta.companyCount ?? 0);
+      })
+      .slice(0, 15);
+
+    params.onLog?.(
+      formatTimeLog(
+        `[TVVN /findex AUTO] Bắt đầu quét vét ${sortedCats.length} ngành cấp cha đông doanh nghiệp nhất (tối đa ${params.maxPages ?? 5} trang/ngành).`
+      )
+    );
+
+    for (const cat of sortedCats) {
+      if (params.signal?.aborted || isGlobalStopRequested()) break;
+      const subRes = await streamHarvestTrangVangVietNamForTurbo({
+        ...params,
+        tvvnFindexAutoSweep: false,
+        categorySlug: cat.code,
+        categoryUrl: cat.url || undefined,
+        directUrl: undefined,
+      });
+      totalPagesScanned += subRes.pagesScanned;
+      totalCompaniesSaved += subRes.companiesSaved;
+      totalWebsitesQueued += subRes.websitesQueued;
+      totalDirectGmailsSaved += subRes.directGmailsSaved;
+    }
+
+    return {
+      pagesScanned: totalPagesScanned,
+      companiesSaved: totalCompaniesSaved,
+      websitesQueued: totalWebsitesQueued,
+      directGmailsSaved: totalDirectGmailsSaved,
+    };
+  }
+
+  // Native /categories/{id}/{slug}.html + optional real /cateprovinces/ filter (zero fake /srch/)
+  let resolvedCatUrl = params.categoryUrl?.trim() || '';
+  if (!resolvedCatUrl && params.categorySlug?.startsWith(TVVN_FINDEX_PREFIX)) {
+    const dbCat = await prisma.taxonomyItem.findUnique({
+      where: { type_code: { type: 'CATEGORY', code: params.categorySlug } },
+    });
+    if (dbCat?.url) resolvedCatUrl = dbCat.url;
+  }
+
   const maxPages = Math.max(1, params.maxPages ?? 50);
   const deepFetchDetail = params.deepFetchListingDetail !== false;
   const allowBridge = params.allowTvvnCfBridge !== false;
+
+  if (
+    resolvedCatUrl &&
+    params.tvvnProvinceCodes &&
+    params.tvvnProvinceCodes.length > 0 &&
+    !params.directUrl?.trim()
+  ) {
+    const firstRes = await fetchTvvnOrMirrorHtml(resolvedCatUrl, {
+      useChrome9222: params.useChrome9222,
+      allowBridge,
+      maxRetries: 0,
+      signal: params.signal,
+    });
+    if (!firstRes.ok) {
+      params.onLog?.(formatTimeLog(`[TVVN] Không tải được trang ngành gốc ${resolvedCatUrl} (HTTP ${firstRes.status}).`));
+      return { pagesScanned: 0, companiesSaved: 0, websitesQueued: 0, directGmailsSaved: 0 };
+    }
+    const provinceLinks = extractTvvnCateProvinceLinks(firstRes.body, firstRes.finalUrl);
+    const wantedBare = new Set(
+      params.tvvnProvinceCodes.map((c) => c.replace(TVVN_REGION_PREFIX, '').trim().toLowerCase())
+    );
+    const matchedLinks = provinceLinks.filter((pl) => pl.provinceCode && wantedBare.has(pl.provinceCode));
+
+    if (matchedLinks.length === 0) {
+      diagnosticLogger.log({
+        level: 'INFO',
+        lane: 'LANE1_DIR',
+        source: 'TRANGVANGVIETNAM',
+        code: 'TVVN_PROVINCE_LINK_SKIPPED',
+        message: `Trang ngành ${resolvedCatUrl} không có link /cateprovinces/ khớp với các tỉnh đã chọn -> Bỏ qua tức thì (0 URL /srch/ rỗng).`,
+        url: resolvedCatUrl,
+      });
+      return { pagesScanned: 0, companiesSaved: 0, websitesQueued: 0, directGmailsSaved: 0 };
+    }
+
+    let pScanned = 0;
+    let cSaved = 0;
+    let wQueued = 0;
+    let dSaved = 0;
+    for (const ml of matchedLinks) {
+      if (params.signal?.aborted || isGlobalStopRequested()) break;
+      const r = await streamHarvestTrangVangVietNamForTurbo({
+        ...params,
+        tvvnProvinceCodes: undefined,
+        categoryUrl: undefined,
+        directUrl: ml.url,
+      });
+      pScanned += r.pagesScanned;
+      cSaved += r.companiesSaved;
+      wQueued += r.websitesQueued;
+      dSaved += r.directGmailsSaved;
+    }
+    return { pagesScanned: pScanned, companiesSaved: cSaved, websitesQueued: wQueued, directGmailsSaved: dSaved };
+  }
+
   const initialBridge = allowBridge ? await isTvvnChromeBridgeReady() : { open: false, hasTvvnTab: false };
   let usingCfBridge = Boolean(
     params.useChrome9222 === true || (allowBridge && initialBridge.open && initialBridge.hasTvvnTab)
@@ -1116,13 +1833,14 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
   let prevPageListingSig = '';
   let activeEntryUrlOverride: string | null = null;
+  const effectiveDirectUrl = params.directUrl?.trim() || resolvedCatUrl || undefined;
 
   const resolvePageEntry = (pageNum: number) => {
     const base = buildTvvnEntryUrl({
       provinceSlug: params.provinceSlug,
       categorySlug: params.categorySlug,
       keyword: params.keyword,
-      directUrl: params.directUrl,
+      directUrl: effectiveDirectUrl,
       page: pageNum,
     });
     if (activeEntryUrlOverride) {
@@ -1145,15 +1863,20 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
     let entry = resolvePageEntry(page);
 
-    let listRes = usingCfBridge
-      ? await fetchTvvnViaChromeBridge(entry.url, {
-          mode: 'LIST_NAV',
-          actionLabel: `[TVVN] Trang ${page}: ${entry.categoryLabel}`,
-        })
-      : await fetchTvvnResilient(entry.url, {
-          signal: params.signal,
-          onRetryLog: params.onLog,
-        });
+    const smartRes = await fetchTvvnOrMirrorHtml(entry.url, {
+      useChrome9222: usingCfBridge,
+      allowBridge,
+      mode: 'LIST_NAV',
+      actionLabel: `[TVVN] Trang ${page}: ${entry.categoryLabel}`,
+      signal: params.signal,
+      onRetryLog: params.onLog,
+    });
+    let listRes: { ok: boolean; status: number; body: string; error?: string } = smartRes;
+    if (smartRes.usedBridge) usingCfBridge = true;
+    if (smartRes.usedMirror && smartRes.finalUrl) {
+      entry = { ...entry, url: smartRes.finalUrl };
+      if (!activeEntryUrlOverride) activeEntryUrlOverride = smartRes.finalUrl;
+    }
 
     if (isTvvnCloudflareBlocked(listRes.status, listRes.body) && allowBridge && !usingCfBridge) {
       usingCfBridge = true;
@@ -1198,7 +1921,13 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       entry.categoryLabel
     );
 
-    if (parsed.items.length === 0 && page === 1 && !params.directUrl?.trim()) {
+    if (
+      parsed.items.length === 0 &&
+      page === 1 &&
+      !params.directUrl?.trim() &&
+      !resolvedCatUrl &&
+      !params.categorySlug?.startsWith(TVVN_FINDEX_PREFIX)
+    ) {
       const fallbackUrls: string[] = [];
       const discoveredLinks = extractTvvnCategoryLinksFromHtml(listRes.body);
       const cateProvinceLink = discoveredLinks.find((l) => l.url.includes('/cateprovinces/'));

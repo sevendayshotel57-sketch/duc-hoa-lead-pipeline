@@ -24,6 +24,7 @@ const EMPTY_FUNNEL = {
   workEmailOnlyCount: 0,
   webDeadCount: 0,
   totalGmailsCount: 0,
+  totalRawGmailsCount: 0,
   corporateEmailsCount: 0,
   gmailOnlyCount: 0,
   otherProviderEmailsCount: 0,
@@ -281,6 +282,7 @@ export default function HomePage() {
         {activeTab === 'gmails' && (
           <LiveGmailsExportTab
             gmails={dashboard?.gmails ?? []}
+            totalRawGmailsCount={funnel.totalRawGmailsCount ?? funnel.totalGmailsCount}
             batches={dashboard?.batches ?? []}
             emailTypeFilter={gmailEmailType}
             regionFilter={gmailRegion}

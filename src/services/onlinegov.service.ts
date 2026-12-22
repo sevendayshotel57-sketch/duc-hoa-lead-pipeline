@@ -24,6 +24,9 @@ import {
 } from '@/lib/entity-email-guard';
 import type {
   DirectorySourceHealthItem,
+  OnlineGovIndexPreviewResult,
+  OnlineGovIndexRow,
+  OnlineGovRadioSearch,
   PreviewBusinessItem,
   TaxonomyItemData,
 } from '@/types/tv247';
@@ -35,6 +38,54 @@ import type {
 export const ONLINEGOV_ORIGIN = 'https://dichvucong.online.gov.vn';
 export const OGOV_REGION_PREFIX = 'OGOV_REGION_';
 export const OGOV_CAT_PREFIX = 'OGOV_CAT_';
+export const APP_KEY_OGOV_LAST_PAGE = 'onlinegov_last_page';
+
+export const ONLINEGOV_MST_PROVINCE_PREFIXES: Array<{ prefix: string; name: string }> = [
+  { prefix: '03', name: 'TP. Hồ Chí Minh' },
+  { prefix: '39', name: 'Tây Ninh' },
+  { prefix: '11', name: 'Long An' },
+  { prefix: '37', name: 'Bình Dương' },
+  { prefix: '36', name: 'Đồng Nai' },
+  { prefix: '01', name: 'Hà Nội' },
+  { prefix: '35', name: 'Bà Rịa - Vũng Tàu' },
+  { prefix: '04', name: 'Đà Nẵng' },
+  { prefix: '02', name: 'Hải Phòng' },
+  { prefix: '18', name: 'Cần Thơ' },
+  { prefix: '23', name: 'Bắc Ninh' },
+];
+
+const OGOV_MST_PREFIX_MAP = new Map(
+  ONLINEGOV_MST_PROVINCE_PREFIXES.map((m) => [m.prefix, m.name])
+);
+
+export function resolveRegionFromTaxCode(taxCode?: string | null): string {
+  const digits = String(taxCode || '').replace(/\D/g, '');
+  if (digits.length >= 10) {
+    const p2 = digits.slice(0, 2);
+    const matched = OGOV_MST_PREFIX_MAP.get(p2);
+    if (matched) return matched;
+  }
+  return 'Toàn quốc (Bộ Công Thương)';
+}
+
+export async function getOnlineGovLastPage(): Promise<number> {
+  const row = await prisma.appSetting
+    .findUnique({ where: { key: APP_KEY_OGOV_LAST_PAGE } })
+    .catch(() => null);
+  const num = Number(row?.value || '0');
+  return Number.isFinite(num) && num >= 1 ? Math.floor(num) : 0;
+}
+
+export async function saveOnlineGovLastPage(page: number): Promise<void> {
+  const safePage = Math.max(1, Math.floor(page));
+  await prisma.appSetting
+    .upsert({
+      where: { key: APP_KEY_OGOV_LAST_PAGE },
+      update: { value: String(safePage) },
+      create: { key: APP_KEY_OGOV_LAST_PAGE, value: String(safePage) },
+    })
+    .catch(() => {});
+}
 
 export const ONLINEGOV_PRIORITY_PROVINCES: Array<{ id: string; code: string; name: string }> = [
   { id: '79', code: '79', name: 'Hồ Chí Minh' },
@@ -426,6 +477,15 @@ export function parseOnlineGovUrl(rawUrl: string): {
       listUrl: u.toString(),
       tinhId: u.searchParams.get('tinhId') || '79',
       catCode: 'all-sct',
+    };
+  }
+
+  if (/searchProfile\/IndexTimKiem/i.test(p)) {
+    return {
+      kind: 'LIST',
+      listUrl: u.toString(),
+      tinhId: '00',
+      catCode: 'index-tim-kiem',
     };
   }
 
@@ -883,6 +943,416 @@ export async function previewOnlineGov(params: {
       directoryGmails: c.directGmails,
       directoryWorkEmails: c.directWorkEmails,
     })),
+  };
+}
+
+export function parseOnlineGovIndexTimKiemHtml(
+  html: string,
+  pageUrl: string,
+  currentPage = 1
+): {
+  totalWebsites: number;
+  maxPage: number;
+  rows: OnlineGovIndexRow[];
+} {
+  const $ = cheerio.load(html || '');
+
+  // Extract total count from "Danh sách website Số lượng: 54795"
+  let totalWebsites = 0;
+  const fullText = cleanText($('body').text());
+  const totalMatch = fullText.match(/Danh\s+sách\s+website[\s\S]{0,60}?Số\s+lượng\s*:?\s*([\d.,]+)/i);
+  if (totalMatch?.[1]) {
+    const parsedTotal = Number(totalMatch[1].replace(/[.,]/g, ''));
+    if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
+      totalWebsites = parsedTotal;
+    }
+  }
+
+  // Strictly select the Website table (ignore App table whose header is "Tên Ứng dụng")
+  let webScope = $('#BoxWeb');
+  let targetTable = webScope.find('table').first();
+  if (targetTable.length === 0) {
+    $('table').each((_, tbl) => {
+      if (targetTable.length > 0) return;
+      const headText = cleanText($(tbl).find('tr').first().text()).toLowerCase();
+      if (headText.includes('địa chỉ miền') && !headText.includes('tên ứng dụng')) {
+        targetTable = $(tbl);
+        webScope = $(tbl).parent();
+      }
+    });
+  }
+
+  const rows: OnlineGovIndexRow[] = [];
+  if (targetTable.length > 0) {
+    targetTable.find('tr').each((_, tr) => {
+      const tds = $(tr).find('td');
+      if (tds.length < 5) return;
+
+      const sttRaw = cleanText(tds.eq(0).text()).replace(/\D/g, '');
+      const rawDomain = cleanText(tds.eq(1).text());
+      const companyName = cleanText(tds.eq(2).text());
+      const taxCodeRaw = cleanText(tds.eq(3).text());
+      const websiteType = cleanText(tds.eq(4).text()) || 'TMĐT bán hàng';
+      const detailHref = tds.eq(5).find('a[href]').first().attr('href') || '';
+      const detailUrl = detailHref
+        ? new URL(detailHref, ONLINEGOV_ORIGIN).toString()
+        : pageUrl;
+
+      if (!rawDomain && !companyName) return;
+
+      const domInfo = extractBestDomainFromText(rawDomain);
+      const taxCode = taxCodeRaw || null;
+      const regionName = resolveRegionFromTaxCode(taxCode);
+
+      rows.push({
+        stt: sttRaw ? Number(sttRaw) : (currentPage - 1) * 10 + rows.length + 1,
+        rawDomain,
+        websiteUrl: domInfo.websiteUrl,
+        cleanDomain: domInfo.cleanDomain,
+        websiteStatus: domInfo.websiteStatus,
+        companyName: companyName || domInfo.cleanDomain || rawDomain,
+        taxCode,
+        websiteType,
+        detailUrl,
+        regionName,
+      });
+    });
+  }
+
+  let maxPage = currentPage;
+  const pagerNodes = webScope.find('a[onclick*="GetSearchResultWeb"]');
+  const nodesToCheck = pagerNodes.length > 0 ? pagerNodes : $('a[onclick*="GetSearchResultWeb"]');
+  nodesToCheck.each((_, a) => {
+    const oc = $(a).attr('onclick') || '';
+    const m = oc.match(/GetSearchResultWeb\(\s*['"]?(\d+)['"]?\s*\)/i);
+    if (m?.[1]) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxPage) maxPage = n;
+    }
+  });
+
+  if (totalWebsites === 0 && maxPage > 1) {
+    totalWebsites = maxPage * 10;
+  }
+
+  return { totalWebsites, maxPage, rows };
+}
+
+export async function previewOnlineGovIndexTimKiem(params: {
+  keySearch?: string;
+  btnRadioSearch?: OnlineGovRadioSearch;
+  page?: number;
+} = {}): Promise<OnlineGovIndexPreviewResult> {
+  const jar = getSharedOnlineGovCookieJar();
+  const keySearch = String(params.keySearch ?? '').trim();
+  const btnRadioSearch: OnlineGovRadioSearch = params.btnRadioSearch || 'opt-domain-web-name-app';
+  const page = Math.max(1, Math.floor(params.page || 1));
+
+  const initUrl = `${ONLINEGOV_ORIGIN}/searchProfile/IndexTimKiem?KeySearch=${encodeURIComponent(keySearch)}&btnRadioSearch=${encodeURIComponent(btnRadioSearch)}`;
+  const initRes = await fetchOnlineGovResilient(initUrl, {
+    cookieJar: jar,
+    timeoutMs: 18000,
+    maxRetries: 1,
+  });
+
+  if (!initRes.ok) {
+    throw new Error(
+      `Không kết nối được kho 54.795 Website Bộ Công Thương (HTTP ${initRes.status}${initRes.error ? ` - ${initRes.error}` : ''}).`
+    );
+  }
+
+  const initParsed = parseOnlineGovIndexTimKiemHtml(initRes.body, initUrl, 1);
+  let finalParsed = initParsed;
+  let finalUrl = initUrl;
+
+  if (page > 1) {
+    const postUrl = `${ONLINEGOV_ORIGIN}/SearchProfile/PanigationSearchWeb`;
+    const body = `KeySearch=${encodeURIComponent(keySearch)}&page=${page}&btnRadioSearch=${encodeURIComponent(btnRadioSearch)}`;
+    const postRes = await fetchOnlineGovResilient(postUrl, {
+      method: 'POST',
+      body,
+      referer: initUrl,
+      cookieJar: jar,
+      timeoutMs: 15000,
+      maxRetries: 1,
+    });
+    if (!postRes.ok) {
+      throw new Error(
+        `Không tải được trang ${page} của IndexTimKiem (HTTP ${postRes.status}${postRes.error ? ` - ${postRes.error}` : ''}).`
+      );
+    }
+    const p2 = parseOnlineGovIndexTimKiemHtml(postRes.body, postUrl, page);
+    finalParsed = {
+      totalWebsites: p2.totalWebsites || initParsed.totalWebsites,
+      maxPage: Math.max(p2.maxPage, initParsed.maxPage),
+      rows: p2.rows,
+    };
+    finalUrl = postUrl;
+  }
+
+  const lastSavedPage = await getOnlineGovLastPage();
+  return {
+    totalWebsites: finalParsed.totalWebsites,
+    maxPage: finalParsed.maxPage,
+    page,
+    pageUrl: finalUrl,
+    lastSavedPage,
+    rows: finalParsed.rows,
+  };
+}
+
+export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
+  batchId: string;
+  keySearch?: string;
+  btnRadioSearch?: OnlineGovRadioSearch;
+  startPage?: number;
+  endPage?: number;
+  tv247PaceMode?: Tv247PaceMode;
+  signal?: AbortSignal;
+  isPaused?: () => boolean;
+  onLog?: (line: string) => void;
+  onPageDone?: (info: {
+    page: number;
+    totalPages: number;
+    companiesSaved: number;
+    pageCompaniesSaved?: number;
+  }) => void;
+  onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
+  onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
+}): Promise<{
+  pagesScanned: number;
+  companiesSaved: number;
+  websitesQueued: number;
+  skippedPlatformCount: number;
+  lastPageCompleted: number;
+}> {
+  await ensureSqliteWalMode();
+  onlineGovOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+
+  const jar = getSharedOnlineGovCookieJar();
+  const keySearch = String(params.keySearch ?? '').trim();
+  const btnRadioSearch: OnlineGovRadioSearch = params.btnRadioSearch || 'opt-domain-web-name-app';
+  const startPage = Math.max(1, Math.floor(params.startPage || 1));
+  const requestedEndPage = Math.max(startPage, Math.floor(params.endPage || startPage + 9));
+
+  let pagesScanned = 0;
+  let companiesSaved = 0;
+  let websitesQueued = 0;
+  let skippedPlatformCount = 0;
+  let lastPageCompleted = startPage - 1;
+
+  const [existingSites] = await Promise.all([
+    prisma.businessSite.findMany({ select: { id: true, dedupeKey: true } }),
+  ]);
+  const siteIdByDedupeKey = new Map(existingSites.map((s) => [s.dedupeKey, s.id]));
+  const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
+    async (task) => {
+      await task();
+    },
+    { concurrency: 1, signal: params.signal }
+  );
+
+  const initUrl = `${ONLINEGOV_ORIGIN}/searchProfile/IndexTimKiem?KeySearch=${encodeURIComponent(keySearch)}&btnRadioSearch=${encodeURIComponent(btnRadioSearch)}`;
+  const initRes = await fetchOnlineGovResilient(initUrl, {
+    cookieJar: jar,
+    timeoutMs: 18000,
+    maxRetries: 1,
+    signal: params.signal,
+    onRetryLog: params.onLog,
+  });
+
+  if (!initRes.ok) {
+    params.onLog?.(
+      formatTimeLog(
+        `[ONLINEGOV INDEXTIMKIEM HTTP ${initRes.status}] Không mở được phiên tra cứu: ${initRes.error || 'NET_ERR'}`
+      )
+    );
+    return { pagesScanned, companiesSaved, websitesQueued, skippedPlatformCount, lastPageCompleted };
+  }
+
+  const initParsed = parseOnlineGovIndexTimKiemHtml(initRes.body, initUrl, 1);
+  let detectedMaxPage = initParsed.maxPage > 1 ? initParsed.maxPage : requestedEndPage;
+  const effectiveEndPage = Math.min(requestedEndPage, detectedMaxPage);
+  const totalTargetPages = Math.max(1, effectiveEndPage - startPage + 1);
+
+  params.onLog?.(
+    formatTimeLog(
+      `[ONLINEGOV INDEXTIMKIEM] Tổng kho: ${initParsed.totalWebsites.toLocaleString('vi-VN')} website (${initParsed.maxPage} trang). Quét trang ${startPage} -> ${effectiveEndPage}${keySearch ? ` | KeySearch="${keySearch}" (${btnRadioSearch})` : ''}.`
+    )
+  );
+
+  const postUrl = `${ONLINEGOV_ORIGIN}/SearchProfile/PanigationSearchWeb`;
+  let prevPageSig = '';
+
+  for (let page = startPage; page <= effectiveEndPage; page += 1) {
+    if (params.signal?.aborted || isGlobalStopRequested()) break;
+    while (params.isPaused?.() && !params.signal?.aborted) {
+      await sleep(150);
+    }
+
+    let parsed = initParsed;
+    if (page > 1) {
+      const postBody = `KeySearch=${encodeURIComponent(keySearch)}&page=${page}&btnRadioSearch=${encodeURIComponent(btnRadioSearch)}`;
+      let postRes = await fetchOnlineGovResilient(postUrl, {
+        method: 'POST',
+        body: postBody,
+        referer: initUrl,
+        cookieJar: jar,
+        timeoutMs: 15000,
+        maxRetries: 1,
+        signal: params.signal,
+        onRetryLog: params.onLog,
+      });
+
+      if (!postRes.ok && !params.signal?.aborted && !isGlobalStopRequested()) {
+        const refreshRes = await fetchOnlineGovResilient(initUrl, {
+          cookieJar: jar,
+          timeoutMs: 14000,
+          maxRetries: 0,
+          signal: params.signal,
+        });
+        if (refreshRes.ok && !params.signal?.aborted && !isGlobalStopRequested()) {
+          postRes = await fetchOnlineGovResilient(postUrl, {
+            method: 'POST',
+            body: postBody,
+            referer: initUrl,
+            cookieJar: jar,
+            timeoutMs: 15000,
+            maxRetries: 0,
+            signal: params.signal,
+            onRetryLog: params.onLog,
+          });
+        }
+      }
+
+      if (!postRes.ok) {
+        params.onLog?.(
+          formatTimeLog(
+            `[ONLINEGOV INDEXTIMKIEM HTTP ${postRes.status}] Bỏ qua trang ${page}: ${postRes.error || 'NET_ERR'}`
+          )
+        );
+        break;
+      }
+
+      parsed = parseOnlineGovIndexTimKiemHtml(postRes.body, postUrl, page);
+      if (parsed.maxPage > detectedMaxPage) detectedMaxPage = parsed.maxPage;
+    }
+
+    if (parsed.rows.length === 0) {
+      diagnosticLogger.log({
+        level: 'INFO',
+        lane: 'LANE1_DIR',
+        source: 'ONLINEGOV',
+        code: 'ZERO_COMPANIES_ON_PAGE',
+        message: `IndexTimKiem trang ${page} (KeySearch="${keySearch}") không có dòng nào.`,
+        url: page === 1 ? initUrl : postUrl,
+      });
+      break;
+    }
+
+    const curSig = parsed.rows
+      .map((r) => `${r.rawDomain}|${r.taxCode || ''}`)
+      .sort()
+      .join(';');
+    if (prevPageSig && curSig === prevPageSig) break;
+    prevPageSig = curSig;
+
+    pagesScanned += 1;
+    lastPageCompleted = page;
+    let pageCompaniesSaved = 0;
+
+    await new Promise<void>((resolveDone) => {
+      const onAbort = () => resolveDone();
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+      ramWriteQueue.push(async () => {
+        try {
+          const newWebsites: TurboDiscoveredWebsiteItem[] = [];
+          await prisma.$transaction(async (tx) => {
+            for (const row of parsed.rows) {
+              if (row.websiteStatus !== 'VALID' || !row.cleanDomain || !row.websiteUrl) {
+                skippedPlatformCount += 1;
+                continue;
+              }
+              const dedupeKey = row.cleanDomain;
+              if (siteIdByDedupeKey.has(dedupeKey)) continue;
+
+              const created = await tx.businessSite
+                .create({
+                  data: {
+                    dedupeKey,
+                    batchId: params.batchId,
+                    sourceDirectory: 'ONLINEGOV',
+                    companyName: row.companyName,
+                    regionName: row.regionName,
+                    categoryName: row.websiteType,
+                    address: row.taxCode ? `MST: ${row.taxCode}` : null,
+                    phone: null,
+                    tv247ListingUrl: row.detailUrl,
+                    rawWebsiteUrl: row.rawDomain,
+                    websiteUrl: row.websiteUrl,
+                    cleanDomain: row.cleanDomain,
+                    directoryEmail: null,
+                    webCrawlStatus: 'PENDING',
+                    workEmailsNote: null,
+                  },
+                })
+                .catch(() => null);
+
+              if (created) {
+                siteIdByDedupeKey.set(dedupeKey, created.id);
+                companiesSaved += 1;
+                pageCompaniesSaved += 1;
+                websitesQueued += 1;
+                newWebsites.push({
+                  id: created.id,
+                  batchId: params.batchId,
+                  companyName: created.companyName,
+                  regionName: created.regionName,
+                  categoryName: created.categoryName,
+                  phone: created.phone,
+                  address: created.address,
+                  websiteUrl: created.websiteUrl!,
+                  cleanDomain: created.cleanDomain,
+                  workEmailsNote: created.workEmailsNote,
+                });
+              }
+            }
+          });
+          if (newWebsites.length > 0) {
+            params.onSitesDiscovered?.(newWebsites);
+          }
+        } finally {
+          params.signal?.removeEventListener('abort', onAbort);
+          resolveDone();
+        }
+      });
+    });
+
+    if (!keySearch) {
+      await saveOnlineGovLastPage(page);
+    }
+
+    params.onPageDone?.({
+      page: pagesScanned,
+      totalPages: totalTargetPages,
+      companiesSaved,
+      pageCompaniesSaved,
+    });
+    params.onLog?.(
+      formatTimeLog(
+        `[ONLINEGOV INDEXTIMKIEM] Trang ${page}/${effectiveEndPage}: ${parsed.rows.length} dòng, +${pageCompaniesSaved} web mới đẩy Làn 2 (bỏ qua ${skippedPlatformCount} nền tảng chung).`
+      )
+    );
+  }
+
+  ramWriteQueue.markProducerDone();
+  await ramWriteQueue.waitIdle();
+  return {
+    pagesScanned,
+    companiesSaved,
+    websitesQueued,
+    skippedPlatformCount,
+    lastPageCompleted,
   };
 }
 

@@ -5,6 +5,7 @@ import { UI_CONFIG } from '@/config/ui-config';
 
 import type {
   GmailFoundOriginFilter,
+  PmsExportMode,
   PmsExportOptions,
   PmsExportPreviewSummary,
   PmsRecipientNameMode,
@@ -359,6 +360,10 @@ const PMS_EMAIL_SHEET_NAME = 'Danh sách Email';
 const PMS_EMAIL_HEADERS = ['Email *', 'Họ tên', 'Số điện thoại', 'Loại trừ (true/false)'];
 const PMS_EMAIL_COL_WIDTHS = [32, 26, 18, 22];
 const PMS_EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
+const PMS_EXCLUDED_DIRECTORY_EMAILS = new Set([
+  'contact@trangvangvietnam.com',
+  'cddoanhnghiepvietnam@gmail.com',
+]);
 const PMS_MOBILE_REGEX = /^0(?:3|5|7|8|9)\d{8}$/;
 const PMS_HOTLINE_REGEX = /^1[89]00\d{4,6}$/;
 const PMS_LANDLINE_OR_PHONE_REGEX = /^0\d{8,10}$/;
@@ -517,6 +522,45 @@ export function buildPmsExportWhereClause(
   pmsOptions: PmsExportOptions = {}
 ): Prisma.BusinessGmailWhereInput {
   const andConditions: Prisma.BusinessGmailWhereInput[] = [];
+  const exportMode: PmsExportMode =
+    pmsOptions.pmsMode === 'ALL_RAW_NO_CHECK' ? 'ALL_RAW_NO_CHECK' : 'FILTERED_SAFE';
+
+  if (pmsOptions.selectedIds && pmsOptions.selectedIds.length > 0) {
+    andConditions.push({ id: { in: pmsOptions.selectedIds } });
+  }
+
+  if (exportMode === 'ALL_RAW_NO_CHECK') {
+    if (!pmsOptions.ignoreUiFilters) {
+      if (filter.emailType && filter.emailType !== 'ALL') {
+        andConditions.push({ emailType: filter.emailType });
+      }
+      if (filter.regionName && filter.regionName !== 'ALL') {
+        andConditions.push({ regionName: filter.regionName });
+      }
+      if (filter.categoryName && filter.categoryName !== 'ALL') {
+        andConditions.push({ categoryName: filter.categoryName });
+      }
+      if (filter.origin && filter.origin !== 'ALL') {
+        andConditions.push({ foundOrigin: filter.origin });
+      }
+      const q = filter.q?.trim();
+      if (q) {
+        andConditions.push({
+          OR: [
+            { email: { contains: q } },
+            { emailDomain: { contains: q } },
+            { companyName: { contains: q } },
+            { regionName: { contains: q } },
+            { categoryName: { contains: q } },
+            { phone: { contains: q } },
+            { address: { contains: q } },
+            { websiteUrl: { contains: q } },
+          ],
+        });
+      }
+    }
+    return andConditions.length > 0 ? { AND: andConditions } : {};
+  }
 
   if (filter.emailType && filter.emailType !== 'ALL') {
     andConditions.push({ emailType: filter.emailType });
@@ -531,11 +575,7 @@ export function buildPmsExportWhereClause(
     andConditions.push({ foundOrigin: filter.origin });
   }
 
-  if (pmsOptions.selectedIds && pmsOptions.selectedIds.length > 0) {
-    andConditions.push({ id: { in: pmsOptions.selectedIds } });
-  }
-
-  // Always protect sending reputation: exclude confirmed dead / invalid / junk rows
+  // Always protect sending reputation in FILTERED_SAFE mode
   andConditions.push({
     verifyStatus: { notIn: ['DEAD', 'DEAD_550', 'INVALID_SYNTAX', 'NO_MX'] },
   });
@@ -594,7 +634,10 @@ export function buildPmsMarketingWorkbookFromRows(
 
   for (const r of records) {
     const normalizedEmail = String(r.email || '').trim().toLowerCase();
-    if (!PMS_EMAIL_REGEX.test(normalizedEmail)) continue;
+    if (!normalizedEmail || !normalizedEmail.includes('@') || !PMS_EMAIL_REGEX.test(normalizedEmail)) {
+      continue;
+    }
+    if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(normalizedEmail)) continue;
     if (seenEmails.has(normalizedEmail)) continue;
     seenEmails.add(normalizedEmail);
 
@@ -654,7 +697,8 @@ export async function previewPmsMarketingExportStats(
   const seenEmails = new Set<string>();
   for (const r of rows) {
     const email = String(r.email || '').trim().toLowerCase();
-    if (!PMS_EMAIL_REGEX.test(email)) continue;
+    if (!email || !email.includes('@') || !PMS_EMAIL_REGEX.test(email)) continue;
+    if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(email)) continue;
     seenEmails.add(email);
   }
 
@@ -667,7 +711,7 @@ export async function previewPmsMarketingExportStats(
     totalEligible,
     totalChunks,
     chunkSize,
-    regionSlug: slugifyRegionForFilename(filter.regionName),
+    regionSlug: pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName),
   };
 }
 
@@ -695,10 +739,13 @@ export async function exportPmsMarketingExcelBuffer(
   });
 
   const built = buildPmsMarketingWorkbookFromRows(records, pmsOptions);
-  const regionSlug = slugifyRegionForFilename(filter.regionName);
+  const isAllRaw = pmsOptions.pmsMode === 'ALL_RAW_NO_CHECK';
+  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
   const stamp = formatLocalTimestampForFilename();
 
-  const filename = `pms-7days-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`;
+  const filename = isAllRaw
+    ? `pms-7days-all-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`
+    : `pms-7days-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`;
 
   return {
     buffer: built.buffer,

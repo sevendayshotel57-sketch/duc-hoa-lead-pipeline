@@ -791,7 +791,9 @@ export async function fetchTvvnViaChromeBridge(
             .catch(() => '');
           const fallbackHtml = rescuedHtml || (await page.content().catch(() => ''));
           if (
-            fallbackHtml.includes('/listings/') &&
+            /(?:\/listings\/|\/lgs\/|\/categories\/|\/cateprovinces\/|\/cls\/|\/class\/|\/findex)/i.test(
+              fallbackHtml
+            ) &&
             fallbackHtml.length > 500 &&
             !isCloudflareChallengeHtml(200, fallbackHtml)
           ) {

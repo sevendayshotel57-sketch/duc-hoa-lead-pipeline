@@ -56,6 +56,9 @@ export interface TaxonomyItemData {
   code: string;
   name: string;
   url: string | null;
+  companyCount?: number | null;
+  letter?: string | null;
+  isParentBold?: boolean;
 }
 
 export interface FunnelStatsData {
@@ -65,6 +68,7 @@ export interface FunnelStatsData {
   workEmailOnlyCount: number;
   webDeadCount: number;
   totalGmailsCount: number;
+  totalRawGmailsCount?: number;
   corporateEmailsCount: number;
   gmailOnlyCount: number;
   otherProviderEmailsCount: number;
@@ -485,13 +489,54 @@ export type PmsRecipientNameMode = 'COMPANY_FULL' | 'COMPANY_SHORT' | 'BLANK';
 
 export type PmsSafetyTier = 'LIVE_AND_VALID_MX' | 'STRICT_LIVE_ONLY';
 
+export type PmsExportMode = 'FILTERED_SAFE' | 'ALL_RAW_NO_CHECK';
+
 export interface PmsExportOptions {
+  pmsMode?: PmsExportMode;
+  ignoreUiFilters?: boolean;
   recipientNameMode?: PmsRecipientNameMode;
   pmsSafetyTier?: PmsSafetyTier;
   chunkSize?: number;
   chunkPage?: number;
   selectedIds?: string[];
   fallbackName?: string;
+}
+
+export type OnlineGovCrawlMode = 'INDEX_TIMKIEM_ALL' | 'INDEX_TIMKIEM_SEARCH' | 'PROVINCE_PORTAL';
+export type OnlineGovRadioSearch = 'opt-domain-web-name-app' | 'opt-company-personal' | 'opt-mst';
+
+export interface OnlineGovIndexRow {
+  stt: number;
+  rawDomain: string;
+  websiteUrl: string | null;
+  cleanDomain: string | null;
+  websiteStatus: 'VALID' | 'SOCIAL_SKIPPED' | 'MISSING';
+  companyName: string;
+  taxCode: string | null;
+  websiteType: string;
+  detailUrl: string;
+  regionName: string;
+}
+
+export interface OnlineGovIndexPreviewResult {
+  totalWebsites: number;
+  maxPage: number;
+  page: number;
+  pageUrl: string;
+  lastSavedPage: number;
+  rows: OnlineGovIndexRow[];
+}
+
+export interface TvvnFindexItem {
+  catId: string;
+  code: string;
+  slug: string;
+  name: string;
+  url: string;
+  mirrorUrl: string;
+  companyCount: number;
+  letter: string;
+  isParentBold: boolean;
 }
 
 export interface PmsExportPreviewSummary {

@@ -42,6 +42,7 @@ export async function GET(request: NextRequest) {
       workEmailOnlyCount,
       webDeadCount,
       totalGmailsCount,
+      totalRawGmailsCount,
       corporateEmailsCount,
       gmailOnlyCount,
       otherProviderEmailsCount,
@@ -68,6 +69,7 @@ export async function GET(request: NextRequest) {
       prisma.businessSite.count({ where: { webCrawlStatus: 'DONE_WORK_EMAIL_ONLY' } }),
       prisma.businessSite.count({ where: { webCrawlStatus: 'WEB_DEAD' } }),
       prisma.businessGmail.count({ where: { verifyStatus: { not: 'DEAD' } } }),
+      prisma.businessGmail.count(),
       prisma.businessGmail.count({
         where: { emailType: 'CORPORATE', verifyStatus: { not: 'DEAD' } },
       }),
@@ -177,6 +179,7 @@ export async function GET(request: NextRequest) {
         workEmailOnlyCount,
         webDeadCount,
         totalGmailsCount,
+        totalRawGmailsCount,
         corporateEmailsCount,
         gmailOnlyCount,
         otherProviderEmailsCount,

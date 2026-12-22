@@ -171,6 +171,21 @@ const WEB_AGENCY_HOSTING_DOMAINS = [
   'nhanhoa.com',
   'zozo.vn',
   'ladipage.vn',
+  'systeme.io',
+  'wixsite.com',
+  'blogspot.com',
+  'wordpress.com',
+  'sites.google.com',
+  'myshopify.com',
+  'myharavan.com',
+  'mysapo.net',
+  'weebly.com',
+  'carrd.co',
+  'canva.site',
+  'linktr.ee',
+  'beacons.ai',
+  'bio.link',
+  'notion.site',
 ];
 
 export const NON_COMPANY_WEBSITE_DOMAINS: string[] = Array.from(

@@ -20,6 +20,7 @@ import {
   sortOnlineGovCategoryCodes,
   sortOnlineGovRegionCodes,
   streamHarvestOnlineGovForTurbo,
+  streamHarvestOnlineGovIndexTimKiemForTurbo,
 } from '@/services/onlinegov.service';
 import {
   getGlobalGeminiKeyPoolManager,
@@ -34,6 +35,7 @@ import {
 import {
   TVVN_CAT_PREFIX,
   TVVN_DEFAULT_CATEGORIES,
+  TVVN_FINDEX_PREFIX,
   TVVN_PRIORITY_REGIONS,
   TVVN_REGION_PREFIX,
   streamHarvestTrangVangVietNamForTurbo,
@@ -52,7 +54,13 @@ import {
 } from '@/services/website-crawler.service';
 import { DualLaneVerifierPool } from '@/services/gmail-verifier.service';
 import { TURBO_SPEED_PROFILES, type TurboSpeedProfileId } from '@/config/ui-config';
-import type { DirectorySourceId, TurboEngineRunState, TurboEngineStatus } from '@/types/tv247';
+import type {
+  DirectorySourceId,
+  OnlineGovCrawlMode,
+  OnlineGovRadioSearch,
+  TurboEngineRunState,
+  TurboEngineStatus,
+} from '@/types/tv247';
 
 export interface TurboStartInput {
   mode?: 'FULL_PIPELINE' | 'PENDING_ONLY';
@@ -66,6 +74,14 @@ export interface TurboStartInput {
   autoGeminiAudit?: boolean;
   deepFetchTvvnDetail?: boolean;
   allowTvvnCfBridge?: boolean;
+  tvvnFindexAutoSweep?: boolean;
+  tvvnSelectedProvinces?: string[];
+  tvvnIncludePsearchEmail?: boolean;
+  onlineGovMode?: OnlineGovCrawlMode;
+  onlineGovStartPage?: number;
+  onlineGovEndPage?: number;
+  onlineGovRadioSearch?: OnlineGovRadioSearch;
+  onlineGovKeywords?: string[];
   cddnScanSitemap?: boolean;
   cddnGmailOnlyUnlock?: boolean;
   regionCodes?: string[];
@@ -82,6 +98,13 @@ export interface TurboComboTask {
   provinceSlug?: string;
   categorySlug?: string;
   directUrl?: string;
+  tvvnFindexAutoSweep?: boolean;
+  tvvnProvinceCodes?: string[];
+  onlineGovMode?: OnlineGovCrawlMode;
+  onlineGovKeySearch?: string;
+  onlineGovRadioSearch?: OnlineGovRadioSearch;
+  onlineGovStartPage?: number;
+  onlineGovEndPage?: number;
   label: string;
 }
 
@@ -269,6 +292,42 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
 
   for (const src of explicitSources) {
     if (src === 'ONLINEGOV') {
+      if (input.onlineGovMode === 'INDEX_TIMKIEM_ALL') {
+        const sPage = Math.max(1, Math.floor(input.onlineGovStartPage || 1));
+        const ePage = Math.max(sPage, Math.floor(input.onlineGovEndPage || sPage + (input.maxPages || 10) - 1));
+        ogovCombos.push({
+          source: 'ONLINEGOV',
+          onlineGovMode: 'INDEX_TIMKIEM_ALL',
+          onlineGovKeySearch: '',
+          onlineGovRadioSearch: 'opt-domain-web-name-app',
+          onlineGovStartPage: sPage,
+          onlineGovEndPage: ePage,
+          label: `[ONLINEGOV IndexTimKiem] Kho tổng 54.795 web (Trang ${sPage} -> ${ePage})`,
+        });
+        continue;
+      }
+
+      if (input.onlineGovMode === 'INDEX_TIMKIEM_SEARCH') {
+        const kws = (input.onlineGovKeywords || [])
+          .map((k) => k.trim())
+          .filter(Boolean);
+        const effKws = kws.length > 0 ? kws : ['03'];
+        const radio: OnlineGovRadioSearch = input.onlineGovRadioSearch || 'opt-mst';
+        const pagesPerKw = Math.max(1, Math.min(200, input.maxPages || 5));
+        for (const kw of effKws) {
+          ogovCombos.push({
+            source: 'ONLINEGOV',
+            onlineGovMode: 'INDEX_TIMKIEM_SEARCH',
+            onlineGovKeySearch: kw,
+            onlineGovRadioSearch: radio,
+            onlineGovStartPage: 1,
+            onlineGovEndPage: pagesPerKw,
+            label: `[ONLINEGOV IndexTimKiem] ${radio}="${kw}" (1 -> ${pagesPerKw})`,
+          });
+        }
+        continue;
+      }
+
       let srcRegions = regions.filter((r) => r.startsWith(OGOV_REGION_PREFIX));
       if (srcRegions.length === 0 && regions.length > 0) {
         srcRegions = mapSelectedProvincesAcrossSources(regions, 'ONLINEGOV');
@@ -285,6 +344,7 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
         for (const r of effRegions) {
           ogovCombos.push({
             source: 'ONLINEGOV',
+            onlineGovMode: 'PROVINCE_PORTAL',
             provinceSlug: r,
             categorySlug: c,
             label: `[ONLINEGOV] ${r.replace(OGOV_REGION_PREFIX, 'Mã tỉnh ')} x ${c.replace(OGOV_CAT_PREFIX, '')}`,
@@ -327,7 +387,60 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
 
     if (src === 'TRANGVANGVIETNAM') {
-      let srcRegions = regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX));
+      const explicitTvvnProvinces = Array.from(
+        new Set(
+          (input.tvvnSelectedProvinces && input.tvvnSelectedProvinces.length > 0
+            ? input.tvvnSelectedProvinces
+            : regions.filter((r) => r.startsWith(TVVN_REGION_PREFIX))
+          ).filter(Boolean)
+        )
+      );
+
+      if (input.tvvnIncludePsearchEmail) {
+        tvvnCombos.push({
+          source: src,
+          provinceSlug: undefined,
+          categorySlug: `${TVVN_CAT_PREFIX}psearch-email`,
+          label: `[${src}] Toàn quốc x /psearch/email.html`,
+        });
+      }
+
+      if (input.tvvnFindexAutoSweep) {
+        tvvnCombos.push({
+          source: src,
+          tvvnFindexAutoSweep: true,
+          tvvnProvinceCodes: explicitTvvnProvinces.length > 0 ? explicitTvvnProvinces : undefined,
+          label: `[${src}] Quét vét mục lục gốc /findex (ưu tiên ngành cấp cha đông DN)`,
+        });
+        continue;
+      }
+
+      const findexCats = categories.filter((c) => c.startsWith(TVVN_FINDEX_PREFIX));
+      if (findexCats.length > 0) {
+        // Strictly 1 combo per real /categories/{id}/{slug}.html (NO Cartesian Tỉnh x Ngành!)
+        for (const fc of findexCats) {
+          tvvnCombos.push({
+            source: src,
+            categorySlug: fc,
+            tvvnProvinceCodes: explicitTvvnProvinces.length > 0 ? explicitTvvnProvinces : undefined,
+            label: `[${src}] Ngành gốc ${fc.replace(TVVN_FINDEX_PREFIX, '#')}${
+              explicitTvvnProvinces.length > 0 ? ` (${explicitTvvnProvinces.length} tỉnh lọc /cateprovinces/)` : ' (Toàn quốc)'
+            }`,
+          });
+        }
+        const hasPsearch = categories.includes(`${TVVN_CAT_PREFIX}psearch-email`);
+        if (hasPsearch && !input.tvvnIncludePsearchEmail) {
+          tvvnCombos.push({
+            source: src,
+            provinceSlug: undefined,
+            categorySlug: `${TVVN_CAT_PREFIX}psearch-email`,
+            label: `[${src}] Toàn quốc x /psearch/email.html`,
+          });
+        }
+        continue;
+      }
+
+      let srcRegions = explicitTvvnProvinces;
       if (srcRegions.length === 0 && regions.length > 0) {
         srcRegions = mapSelectedProvincesAcrossSources(regions, 'TRANGVANGVIETNAM');
       }
@@ -1169,6 +1282,42 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
 
           try {
             if (combo.source === 'ONLINEGOV') {
+              if (
+                combo.onlineGovMode === 'INDEX_TIMKIEM_ALL' ||
+                combo.onlineGovMode === 'INDEX_TIMKIEM_SEARCH'
+              ) {
+                const resIdx = await streamHarvestOnlineGovIndexTimKiemForTurbo({
+                  batchId,
+                  keySearch: combo.onlineGovKeySearch || '',
+                  btnRadioSearch: combo.onlineGovRadioSearch || 'opt-domain-web-name-app',
+                  startPage: combo.onlineGovStartPage || 1,
+                  endPage: combo.onlineGovEndPage || maxPages,
+                  tv247PaceMode,
+                  signal: comboController.signal,
+                  isPaused: isPausedFn,
+                  onLog: (line) => {
+                    rt.lastActivityAtMs = Date.now();
+                    appendTurboLog(rt, line);
+                  },
+                  onPageDone: ({ page, totalPages, pageCompaniesSaved }) => {
+                    rt.lastActivityAtMs = Date.now();
+                    rt.lane1.pagesScanned += 1;
+                    rt.lane1.companiesSaved += pageCompaniesSaved ?? 0;
+                    rt.currentScopeLabel = `${combo.label} (${page}/${totalPages})`;
+                  },
+                  onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
+                  onDirectEmailsSaved: pushDirectEmailsToLane3,
+                });
+                rt.completedCombinations = idx + 1;
+                appendTurboLog(
+                  rt,
+                  formatTimeLog(
+                    `[LÀN 1 XONG] ${combo.label}: ${resIdx.pagesScanned} trang, +${resIdx.companiesSaved} Web mới đẩy Làn 2, bỏ qua ${resIdx.skippedPlatformCount} nền tảng chung.`
+                  )
+                );
+                continue;
+              }
+
               const resOgov = await streamHarvestOnlineGovForTurbo({
                 batchId,
                 provinceSlug: combo.provinceSlug,
@@ -1206,6 +1355,8 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                 batchId,
                 provinceSlug: combo.provinceSlug,
                 categorySlug: combo.categorySlug,
+                tvvnProvinceCodes: combo.tvvnProvinceCodes,
+                tvvnFindexAutoSweep: combo.tvvnFindexAutoSweep,
                 keyword: input.keyword?.trim() || undefined,
                 directUrl: combo.directUrl,
                 maxPages,

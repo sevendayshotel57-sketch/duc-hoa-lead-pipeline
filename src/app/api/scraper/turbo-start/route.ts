@@ -7,7 +7,11 @@ import {
 import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
 import { UI_CONFIG, type TurboSpeedProfileId } from '@/config/ui-config';
 import type { Tv247PaceMode } from '@/lib/async-queue';
-import type { DirectorySourceId } from '@/types/tv247';
+import type {
+  DirectorySourceId,
+  OnlineGovCrawlMode,
+  OnlineGovRadioSearch,
+} from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -27,6 +31,14 @@ export async function POST(request: NextRequest) {
       autoGeminiAudit?: boolean;
       deepFetchTvvnDetail?: boolean;
       allowTvvnCfBridge?: boolean;
+      tvvnFindexAutoSweep?: boolean;
+      tvvnSelectedProvinces?: string[];
+      tvvnIncludePsearchEmail?: boolean;
+      onlineGovMode?: OnlineGovCrawlMode;
+      onlineGovStartPage?: number;
+      onlineGovEndPage?: number;
+      onlineGovRadioSearch?: OnlineGovRadioSearch;
+      onlineGovKeywords?: string[];
       cddnScanSitemap?: boolean;
       cddnGmailOnlyUnlock?: boolean;
       regionCodes?: string[];
@@ -68,6 +80,18 @@ export async function POST(request: NextRequest) {
       autoGeminiAudit: Boolean(body.autoGeminiAudit),
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,
       allowTvvnCfBridge,
+      tvvnFindexAutoSweep: Boolean(body.tvvnFindexAutoSweep),
+      tvvnSelectedProvinces: Array.isArray(body.tvvnSelectedProvinces)
+        ? body.tvvnSelectedProvinces.map((v) => String(v || '').trim()).filter(Boolean)
+        : undefined,
+      tvvnIncludePsearchEmail: Boolean(body.tvvnIncludePsearchEmail),
+      onlineGovMode: body.onlineGovMode,
+      onlineGovStartPage: Number(body.onlineGovStartPage || 0) || undefined,
+      onlineGovEndPage: Number(body.onlineGovEndPage || 0) || undefined,
+      onlineGovRadioSearch: body.onlineGovRadioSearch,
+      onlineGovKeywords: Array.isArray(body.onlineGovKeywords)
+        ? body.onlineGovKeywords.map((v) => String(v || '').trim()).filter(Boolean)
+        : undefined,
       cddnScanSitemap: body.cddnScanSitemap,
       cddnGmailOnlyUnlock: body.cddnGmailOnlyUnlock,
       regionCodes: body.regionCodes,

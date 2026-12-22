@@ -29,7 +29,9 @@ import { diagnosticLogger } from '../src/lib/diagnostic-logger';
 import {
   OGOV_CAT_PREFIX,
   OGOV_REGION_PREFIX,
+  parseOnlineGovIndexTimKiemHtml,
   previewOnlineGov,
+  previewOnlineGovIndexTimKiem,
   sortOnlineGovCategoryCodes,
   sortOnlineGovRegionCodes,
 } from '../src/services/onlinegov.service';
@@ -98,15 +100,20 @@ import {
   testAllGeminiPoolKeys,
 } from '../src/services/google-ai-audit.service';
 import {
+  TVVN_FINDEX_PREFIX,
+  TVVN_REGION_PREFIX,
   buildTvvnEntryUrl,
   checkTvvnHealth,
+  extractTvvnCateProvinceLinks,
   extractTvvnCategoryLinksFromHtml,
   isTvvnCloudflareBlocked,
   parseTrangVangVietNamUrl,
   parseTvvnDetailHtml,
+  parseTvvnFindexHtml,
   parseTvvnListingCardsHtml,
 } from '../src/services/trangvangvietnam.service';
 import {
+  CDDN_DEFAULT_CATEGORIES,
   buildCddnOptimizedCombos,
   checkCddnHealth,
   normalizeCookieHeaderInput,
@@ -1931,7 +1938,139 @@ async function main() {
     `13. PASS: V2.7.2 (AQ. pool ${poolHealth.readyCount}/${poolHealth.totalCount} ready, failover=${failoverElapsed}ms, parked guard OK, TVVN .html OK, ONLINEGOV priority OK, DB intact ${group13SitesCount}/${group13EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 13 NHOM NGHIEM THU DA DAT 100% ===');
+  // 14. V2.8.0: PMS All-Raw Export (No Check) + 3 Native Catalogs (/findex, /doanh-nghiep, IndexTimKiem 54.795 web)
+  // Test 14.1: PMS ALL_RAW_NO_CHECK includes UNVERIFIED & UNCHECKED rows
+  const [unverifiedDbCount, rawAllCount] = await Promise.all([
+    prisma.businessGmail.count({ where: { verifyStatus: 'UNVERIFIED' } }),
+    prisma.businessGmail.count(),
+  ]);
+  const allRawExport = await exportPmsMarketingExcelBuffer(
+    { statusMode: 'LIVE', regionName: 'NonExistentRegionXYZ' },
+    { pmsMode: 'ALL_RAW_NO_CHECK', ignoreUiFilters: true, chunkSize: 0, chunkPage: 1 }
+  );
+  assert.ok(
+    allRawExport.filename.startsWith('pms-7days-all-emails-all-'),
+    `Ten file all-raw phai dung tien to (thuc te: ${allRawExport.filename})`
+  );
+  assert.ok(
+    allRawExport.totalRows >= unverifiedDbCount,
+    `ALL_RAW_NO_CHECK phai bao gom ca UNVERIFIED (${allRawExport.totalRows} < ${unverifiedDbCount})`
+  );
+  assert.ok(
+    allRawExport.totalRows >= rawAllCount - 200,
+    `ALL_RAW_NO_CHECK phai xuat gan nhu toan bo kho (${allRawExport.totalRows} vs DB ${rawAllCount})`
+  );
+  const allRawWb = XLSX.read(allRawExport.buffer, { type: 'buffer' });
+  assert.deepEqual(allRawWb.SheetNames, ['Danh sách Email']);
+  const allRawWs = allRawWb.Sheets['Danh sách Email'];
+  assert.equal(allRawWs['A1']?.v, 'Email *');
+  assert.equal(allRawWs['B1']?.v, 'Họ tên');
+  assert.equal(allRawWs['C1']?.v, 'Số điện thoại');
+  assert.equal(allRawWs['D1']?.v, 'Loại trừ (true/false)');
+  assert.equal(allRawWs['D2']?.t, 's');
+  assert.equal(allRawWs['D2']?.v, 'false');
+
+  // Verify excluded directory emails never appear in PMS export
+  const syntheticAllRaw = buildPmsMarketingWorkbookFromRows(
+    [
+      { email: 'contact@trangvangvietnam.com', companyName: 'TVVN Admin', phone: '1900545580' },
+      { email: 'cddoanhnghiepvietnam@gmail.com', companyName: 'VBC Admin', phone: '0900000000' },
+      { email: '  Unverified.Lead@ExampleVN.COM ', companyName: 'Cty Mau', phone: '+84 912.345.678' },
+      { email: 'invalid-no-at', companyName: 'Bad', phone: '' },
+    ],
+    { pmsMode: 'ALL_RAW_NO_CHECK' }
+  );
+  assert.equal(syntheticAllRaw.totalEligible, 1, 'Phai loai email quan tri san va chuoi thieu @');
+  const synWs = XLSX.read(syntheticAllRaw.buffer, { type: 'buffer' }).Sheets['Danh sách Email'];
+  assert.equal(synWs['A2']?.v, 'unverified.lead@examplevn.com');
+  assert.equal(synWs['C2']?.t, 's');
+  assert.equal(synWs['C2']?.v, '0912345678');
+  assert.equal(synWs['D2']?.v, 'false');
+
+  // Test 14.2: Platform domain filter (systeme.io skipped, toancars.com/tecnic.vn kept)
+  assert.equal(sanitizeOfficialCompanyWebsite('https://tipsyguide.systeme.io/welcome').cleanDomain, null);
+  assert.equal(sanitizeOfficialCompanyWebsite('toancars.com').cleanDomain, 'toancars.com');
+  assert.equal(sanitizeOfficialCompanyWebsite('tecnic.vn').cleanDomain, 'tecnic.vn');
+
+  // Test 14.3: ONLINEGOV IndexTimKiem HTML parser + Live check
+  const sampleOgovHtml = `<html><body>
+    <div>Danh sách website Số lượng: 54795</div>
+    <div id="BoxWeb">
+      <table>
+        <thead><tr><th>STT</th><th>Địa chỉ miền</th><th>Doanh nghiệp, cá nhân</th><th>Mã số thuế</th><th>Loại</th><th>Xem chi tiết</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>https://tipsyguide.systeme.io/welcome</td><td>Hộ KD TIPSY</td><td>079303004265</td><td>TMĐT bán hàng</td><td><a href="/Home/WebDetails/144299">Xem</a></td></tr>
+          <tr><td>2</td><td>toancars.com</td><td>CÔNG TY TNHH TM TOÀN CARS</td><td>3703436719</td><td>TMĐT bán hàng</td><td><a href="/Home/WebDetails/144294">Xem</a></td></tr>
+          <tr><td>3</td><td>tecnic.vn</td><td>CÔNG TY CP TECNIC</td><td>0110912898</td><td>TMĐT bán hàng</td><td><a href="/Home/WebDetails/144291">Xem</a></td></tr>
+        </tbody>
+      </table>
+      <ul class="pagination"><li><a onclick="GetSearchResultWeb(5480)">5480</a></li></ul>
+    </div>
+  </body></html>`;
+  const parsedOgovSample = parseOnlineGovIndexTimKiemHtml(sampleOgovHtml, 'https://dichvucong.online.gov.vn/searchProfile/IndexTimKiem?KeySearch=');
+  assert.equal(parsedOgovSample.totalWebsites, 54795);
+  assert.equal(parsedOgovSample.maxPage, 5480);
+  assert.equal(parsedOgovSample.rows[0]?.websiteStatus, 'SOCIAL_SKIPPED', 'systeme.io phai bi loai');
+  assert.equal(parsedOgovSample.rows[1]?.websiteStatus, 'VALID');
+  assert.equal(parsedOgovSample.rows[1]?.cleanDomain, 'toancars.com');
+  assert.equal(parsedOgovSample.rows[1]?.regionName, 'Bình Dương');
+  assert.equal(parsedOgovSample.rows[2]?.cleanDomain, 'tecnic.vn');
+
+  const liveOgovIndex = await previewOnlineGovIndexTimKiem({ keySearch: '', page: 1 });
+  assert.ok(liveOgovIndex.totalWebsites >= 50000, `Kho IndexTimKiem phai >= 50000 (thuc te ${liveOgovIndex.totalWebsites})`);
+  assert.ok(liveOgovIndex.rows.length >= 5, `Trang 1 IndexTimKiem phai co >= 5 dong (thuc te ${liveOgovIndex.rows.length})`);
+
+  // Test 14.4: TVVN /findex parser + zero Cartesian product
+  const sampleFindexHtml = `<html><body>
+    <div>Trang 1 / 69</div>
+    <p class="p-0 m-0 pb-2 fw-semibold"><a href="https://www.yellowpages.vn/cls/257460/vat-lieu-chong-tham.html">Vật Liệu Chống Thấm <span class="counter_number">(457)</span></a></p>
+    <p class="p-0 m-0 pb-2"><a href="https://www.trangvangvietnam.com/categories/246510/cong-ty-du-lich.html"><strong>Công Ty Du Lịch</strong> (3778)</a></p>
+  </body></html>`;
+  const parsedFindex = parseTvvnFindexHtml(sampleFindexHtml, 'https://www.yellowpages.vn/cate');
+  assert.equal(parsedFindex.totalPages, 69);
+  assert.equal(parsedFindex.items.length, 2);
+  assert.equal(parsedFindex.items[0]?.companyCount, 457);
+  assert.equal(parsedFindex.items[0]?.isParentBold, true);
+  assert.equal(parsedFindex.items[0]?.url, 'https://www.trangvangvietnam.com/categories/257460/vat-lieu-chong-tham.html');
+  assert.equal(parsedFindex.items[1]?.companyCount, 3778);
+  assert.equal(parsedFindex.items[1]?.isParentBold, true);
+
+  const sampleCateProvLinks = extractTvvnCateProvinceLinks(
+    `<a href="https://www.yellowpages.vn/class/246510/cong-ty-du-lich-o_tp.-ho-chi-minh.html">TP. Hồ Chí Minh (TPHCM)</a>
+     <a href="https://www.trangvangvietnam.com/cateprovinces/246510/cong-ty-du-lich-o-tai-long-an.html">Long An</a>`
+  );
+  assert.equal(sampleCateProvLinks.length, 2);
+  assert.equal(sampleCateProvLinks[0]?.provinceCode, 'tp-ho-chi-minh');
+  assert.equal(sampleCateProvLinks[1]?.provinceCode, 'long-an');
+
+  const tvvnNoCross = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['TRANGVANGVIETNAM'],
+    regionCodes: [`${TVVN_REGION_PREFIX}tp-ho-chi-minh`, `${TVVN_REGION_PREFIX}long-an`, `${TVVN_REGION_PREFIX}tay-ninh`],
+    categoryCodes: [`${TVVN_FINDEX_PREFIX}257460`, `${TVVN_FINDEX_PREFIX}246510`],
+  });
+  assert.equal(tvvnNoCross.combos.length, 2, 'TVVN_FINDEX_* khong duoc nhan cheo tinh x nganh');
+
+  // Test 14.5: CDDN 19 exact industries + zero Cartesian product
+  assert.ok(CDDN_DEFAULT_CATEGORIES.length >= 20, `CDDN phai co du 19 nganh goc + sitemap (thuc te ${CDDN_DEFAULT_CATEGORIES.length})`);
+  const cddnMulti = buildCddnOptimizedCombos({
+    regionCodes: ['CDDN_REGION_ho-chi-minh', 'CDDN_REGION_ha-noi'],
+    categoryCodes: ['CDDN_CAT_bat-dong-san', 'CDDN_CAT_co-khi-che-tao'],
+  });
+  assert.equal(cddnMulti.length, 1, 'CDDN chon nhieu muc phai gop 1 luot quet tong');
+
+  const [group14SitesCount, group14EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group14SitesCount, sitesBefore);
+  assert.equal(group14EmailsCount, emailsBefore);
+
+  console.log(
+    `14. PASS: V2.8.0 (PMS ALL_RAW=${allRawExport.totalRows} rows incl. ${unverifiedDbCount} UNVERIFIED, ONLINEGOV IndexTimKiem live=${liveOgovIndex.totalWebsites} web/${liveOgovIndex.rows.length} rows, TVVN /findex OK no-Cartesian, CDDN ${CDDN_DEFAULT_CATEGORIES.length - 1} native industries OK, DB intact ${group14SitesCount}/${group14EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 14 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

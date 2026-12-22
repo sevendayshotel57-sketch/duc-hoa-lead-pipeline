@@ -45,35 +45,62 @@ const SAMPLE_VERIFY_PROFILE_URL = `${CDDN_ORIGIN}/doanh-nghiep/dich-vu-bao-ve-ba
 export const CDDN_DEFAULT_REGIONS: Array<{ code: string; name: string; kvName: string }> = [
   { code: 'ho-chi-minh', name: 'TP. Hồ Chí Minh', kvName: 'Hồ Chí Minh' },
   { code: 'tay-ninh', name: 'Tây Ninh', kvName: 'Tây Ninh' },
-  { code: 'long-an', name: 'Long An', kvName: 'Long An' },
-  { code: 'binh-duong', name: 'Bình Dương', kvName: 'Bình Dương' },
   { code: 'dong-nai', name: 'Đồng Nai', kvName: 'Đồng Nai' },
   { code: 'ha-noi', name: 'Hà Nội', kvName: 'Hà Nội' },
   { code: 'hai-phong', name: 'Hải Phòng', kvName: 'Hải Phòng' },
-  { code: 'ninh-binh', name: 'Ninh Bình', kvName: 'Ninh Bình' },
   { code: 'da-nang', name: 'Đà Nẵng', kvName: 'Đà Nẵng' },
   { code: 'can-tho', name: 'Cần Thơ', kvName: 'Cần Thơ' },
+  { code: 'bac-ninh', name: 'Bắc Ninh', kvName: 'Bắc Ninh' },
+  { code: 'an-giang', name: 'An Giang', kvName: 'An Giang' },
+  { code: 'ca-mau', name: 'Cà Mau', kvName: 'Cà Mau' },
+  { code: 'cao-bang', name: 'Cao Bằng', kvName: 'Cao Bằng' },
+  { code: 'dak-lak', name: 'Đắk Lắk', kvName: 'Đắk Lắk' },
+  { code: 'dien-bien', name: 'Điện Biên', kvName: 'Điện Biên' },
+  { code: 'dong-thap', name: 'Đồng Tháp', kvName: 'Đồng Tháp' },
+  { code: 'gia-lai', name: 'Gia Lai', kvName: 'Gia Lai' },
+  { code: 'ha-tinh', name: 'Hà Tĩnh', kvName: 'Hà Tĩnh' },
+  { code: 'hue', name: 'Huế', kvName: 'Huế' },
+  { code: 'hung-yen', name: 'Hưng Yên', kvName: 'Hưng Yên' },
+  { code: 'khanh-hoa', name: 'Khánh Hòa', kvName: 'Khánh Hòa' },
+  { code: 'lai-chau', name: 'Lai Châu', kvName: 'Lai Châu' },
+  { code: 'lam-dong', name: 'Lâm Đồng', kvName: 'Lâm Đồng' },
+  { code: 'lang-son', name: 'Lạng Sơn', kvName: 'Lạng Sơn' },
+  { code: 'lao-cai', name: 'Lào Cai', kvName: 'Lào Cai' },
+  { code: 'nghe-an', name: 'Nghệ An', kvName: 'Nghệ An' },
+  { code: 'ninh-binh', name: 'Ninh Bình', kvName: 'Ninh Bình' },
+  { code: 'phu-tho', name: 'Phú Thọ', kvName: 'Phú Thọ' },
+  { code: 'quang-ngai', name: 'Quảng Ngãi', kvName: 'Quảng Ngãi' },
+  { code: 'quang-ninh', name: 'Quảng Ninh', kvName: 'Quảng Ninh' },
+  { code: 'quang-tri', name: 'Quảng Trị', kvName: 'Quảng Trị' },
+  { code: 'son-la', name: 'Sơn La', kvName: 'Sơn La' },
+  { code: 'thai-nguyen', name: 'Thái Nguyên', kvName: 'Thái Nguyên' },
+  { code: 'thanh-hoa', name: 'Thanh Hóa', kvName: 'Thanh Hóa' },
+  { code: 'tuyen-quang', name: 'Tuyên Quang', kvName: 'Tuyên Quang' },
+  { code: 'vinh-long', name: 'Vĩnh Long', kvName: 'Vĩnh Long' },
 ];
 
 export const CDDN_DEFAULT_CATEGORIES: Array<{ code: string; name: string }> = [
-  { code: 'CDDN_FULL_SITEMAP', name: 'Quét vét toàn bộ hồ sơ từ Sitemap VBC (/sitemap.xml)' },
-  { code: 'cong-nghe-thong-tin', name: 'Công nghệ thông tin' },
-  { code: 'co-khi-che-tao', name: 'Cơ khí - Chế tạo' },
-  { code: 'hoa-chat-nhua', name: 'Hóa chất - Nhựa' },
-  { code: 'logistics-van-tai', name: 'Logistics - Vận tải' },
-  { code: 'nong-nghiep-thuc-pham', name: 'Nông nghiệp - Thực phẩm' },
-  { code: 'xay-dung-vat-lieu', name: 'Xây dựng - Vật liệu' },
-  { code: 'dien-dien-tu', name: 'Điện - Điện tử' },
-  { code: 'do-go-noi-that', name: 'Đồ gỗ - Nội thất' },
-  { code: 'thuong-mai-ban-le', name: 'Thương mại - Bán lẻ' },
-  { code: 'tu-van-dich-vu-doanh-nghiep', name: 'Tư vấn - Dịch vụ doanh nghiệp' },
-  { code: 'y-te-duoc-pham', name: 'Y tế - Dược phẩm' },
-  { code: 'tai-chinh-ngan-hang', name: 'Tài chính - Ngân hàng' },
+  { code: 'CDDN_FULL_SITEMAP', name: 'Tất cả - Quét vét /doanh-nghiep & Sitemap VBC (/sitemap.xml)' },
   { code: 'bat-dong-san', name: 'Bất động sản' },
+  { code: 'cong-nghe-thong-tin', name: 'Công nghệ thông tin' },
+  { code: 'co-khi-che-tao', name: 'Cơ khí – Chế tạo' },
+  { code: 'du-lich-khach-san', name: 'Du lịch – Khách sạn' },
+  { code: 'det-may-da-giay', name: 'Dệt may – Da giày' },
+  { code: 'giao-duc-dao-tao', name: 'Giáo dục – Đào tạo' },
+  { code: 'hoa-chat-nhua', name: 'Hóa chất – Nhựa' },
+  { code: 'khac', name: 'Khác' },
+  { code: 'logistics-van-tai', name: 'Logistics – Vận tải' },
+  { code: 'nong-nghiep-thuc-pham', name: 'Nông nghiệp – Thực phẩm' },
   { code: 'nang-luong', name: 'Năng lượng' },
-  { code: 'du-lich-khach-san', name: 'Du lịch - Khách sạn' },
-  { code: 'truyen-thong-quang-cao', name: 'Truyền thông - Quảng cáo' },
-  { code: 'khac', name: 'Ngành nghề khác' },
+  { code: 'thuong-mai-ban-le', name: 'Thương mại – Bán lẻ' },
+  { code: 'thuy-san', name: 'Thủy sản' },
+  { code: 'truyen-thong-quang-cao', name: 'Truyền thông – Quảng cáo' },
+  { code: 'tai-chinh-ngan-hang', name: 'Tài chính – Ngân hàng' },
+  { code: 'tu-van-dich-vu-doanh-nghiep', name: 'Tư vấn – Dịch vụ doanh nghiệp' },
+  { code: 'xay-dung-vat-lieu', name: 'Xây dựng – Vật liệu' },
+  { code: 'y-te-duoc-pham', name: 'Y tế – Dược phẩm' },
+  { code: 'dien-dien-tu', name: 'Điện – Điện tử' },
+  { code: 'do-go-noi-that', name: 'Đồ gỗ – Nội thất' },
 ];
 
 export interface ParsedCddnEntry {
@@ -735,6 +762,7 @@ export async function fetchCddnSitemapUrls(): Promise<{
 export async function syncCddnTaxonomy(): Promise<{
   regions: TaxonomyItemData[];
   categories: TaxonomyItemData[];
+  totalProfiles: number;
 }> {
   const regionMap = new Map<string, { type: 'REGION'; code: string; name: string; url: string }>();
   for (const r of CDDN_DEFAULT_REGIONS) {
@@ -742,7 +770,7 @@ export async function syncCddnTaxonomy(): Promise<{
       type: 'REGION',
       code: `${CDDN_REGION_PREFIX}${r.code}`,
       name: r.name,
-      url: `${CDDN_ORIGIN}/doanh-nghiep-tai/${r.code}`,
+      url: `${CDDN_ORIGIN}/doanh-nghiep?tinh=${encodeURIComponent(r.code)}`,
     });
   }
 
@@ -754,41 +782,57 @@ export async function syncCddnTaxonomy(): Promise<{
       name: c.name,
       url:
         c.code === 'CDDN_FULL_SITEMAP'
-          ? `${CDDN_ORIGIN}/sitemap.xml`
-          : `${CDDN_ORIGIN}/nganh-nghe/${c.code}`,
+          ? `${CDDN_ORIGIN}/doanh-nghiep`
+          : `${CDDN_ORIGIN}/doanh-nghiep?nganh=${encodeURIComponent(c.code)}`,
     });
   }
 
+  let totalProfiles = 174;
   try {
-    const sm = await fetchCddnSitemapUrls();
-    for (const pUrl of sm.provinces) {
-      const slug = pUrl.split('/').pop() || '';
-      if (!slug) continue;
-      const code = `${CDDN_REGION_PREFIX}${slug}`;
-      if (!regionMap.has(code)) {
-        regionMap.set(code, {
-          type: 'REGION',
-          code,
-          name: slug.replace(/-/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase()),
-          url: pUrl,
-        });
+    const liveRes = await fetchCddnResilient(`${CDDN_ORIGIN}/doanh-nghiep`, {
+      maxRetries: 1,
+      headerTimeoutMs: 10000,
+      minGateDelayOverrideMs: 0,
+      maxGateDelayOverrideMs: 0,
+    });
+    if (liveRes.ok && liveRes.body.length > 2000) {
+      const $ = cheerio.load(liveRes.body);
+      const countMatch = $('body')
+        .text()
+        .match(/(\d[\d.,]*)\s*(?:hồ sơ|doanh nghiệp)/i);
+      if (countMatch?.[1]) {
+        const parsed = Number(countMatch[1].replace(/[.,]/g, ''));
+        if (Number.isFinite(parsed) && parsed > 0) totalProfiles = parsed;
       }
-    }
-    for (const iUrl of sm.industries) {
-      const slug = iUrl.split('/').pop() || '';
-      if (!slug) continue;
-      const code = `${CDDN_CAT_PREFIX}${slug}`;
-      if (!catMap.has(code)) {
+
+      $('select[name="nganh"] option').each((_, opt) => {
+        const val = ($(opt).attr('value') || '').trim();
+        const label = cleanCddnText($(opt).text());
+        if (!val || !label) return;
+        const code = `${CDDN_CAT_PREFIX}${val}`;
         catMap.set(code, {
           type: 'CATEGORY',
           code,
-          name: slug.replace(/-/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase()),
-          url: iUrl,
+          name: label,
+          url: `${CDDN_ORIGIN}/doanh-nghiep?nganh=${encodeURIComponent(val)}`,
         });
-      }
+      });
+
+      $('select[name="tinh"] option').each((_, opt) => {
+        const val = ($(opt).attr('value') || '').trim();
+        const label = cleanCddnText($(opt).text());
+        if (!val || !label) return;
+        const code = `${CDDN_REGION_PREFIX}${val}`;
+        regionMap.set(code, {
+          type: 'REGION',
+          code,
+          name: label,
+          url: `${CDDN_ORIGIN}/doanh-nghiep?tinh=${encodeURIComponent(val)}`,
+        });
+      });
     }
   } catch {
-    // Keep curated defaults
+    // Keep curated exact dropdown defaults
   }
 
   const allItems = [...Array.from(regionMap.values()), ...Array.from(catMap.values())];
@@ -819,6 +863,7 @@ export async function syncCddnTaxonomy(): Promise<{
     categories: saved
       .filter((r) => r.type === 'CATEGORY')
       .map((r) => ({ id: r.id, type: 'CATEGORY', code: r.code, name: r.name, url: r.url })),
+    totalProfiles,
   };
 }
 
@@ -867,31 +912,35 @@ export function buildCddnOptimizedCombos(params: {
   const hasSitemap =
     Boolean(params.scanSitemap) || srcCats.includes(`${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`);
   const localCats = srcCats.filter((c) => c !== `${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`);
-  const trimmedKeyword = params.keyword?.trim() || '';
 
   const result: Array<{ provinceSlug?: string; categorySlug?: string; label: string }> = [];
 
-  if (hasSitemap || srcRegions.length >= 3) {
+  // Never create Cartesian M x N combinations on /doanh-nghiep (~174 profiles nationwide)
+  if (
+    hasSitemap ||
+    (srcRegions.length === 0 && localCats.length === 0) ||
+    srcRegions.length >= 3 ||
+    localCats.length >= 3 ||
+    (srcRegions.length >= 2 && localCats.length >= 2)
+  ) {
     result.push({
       provinceSlug: undefined,
       categorySlug: `${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`,
-      label: '[CONGDONGDOANHNGHIEP] Toàn quốc x CDDN_FULL_SITEMAP',
+      label: '[CONGDONGDOANHNGHIEP] Toàn quốc /doanh-nghiep + Sitemap VBC',
     });
-    if (trimmedKeyword) {
-      const kwRegions =
-        srcRegions.length > 0 ? srcRegions.slice(0, 3) : [`${CDDN_REGION_PREFIX}ho-chi-minh`];
-      for (const r of kwRegions) {
-        result.push({
-          provinceSlug: r,
-          categorySlug: undefined,
-          label: `[CONGDONGDOANHNGHIEP] ${r} (${trimmedKeyword})`,
-        });
-      }
-    }
     return result;
   }
 
-  if (srcRegions.length > 0) {
+  if (srcRegions.length === 1 && localCats.length === 1) {
+    result.push({
+      provinceSlug: srcRegions[0],
+      categorySlug: localCats[0],
+      label: `[CONGDONGDOANHNGHIEP] ${srcRegions[0]} x ${localCats[0]}`,
+    });
+    return result;
+  }
+
+  if (srcRegions.length > 0 && localCats.length === 0) {
     for (const r of srcRegions) {
       result.push({
         provinceSlug: r,
@@ -902,7 +951,7 @@ export function buildCddnOptimizedCombos(params: {
     return result;
   }
 
-  if (localCats.length > 0) {
+  if (localCats.length > 0 && srcRegions.length === 0) {
     for (const c of localCats) {
       result.push({
         provinceSlug: undefined,
@@ -913,10 +962,11 @@ export function buildCddnOptimizedCombos(params: {
     return result;
   }
 
+  // Fallback for 1x2 or 2x1: scan single nationwide pass to avoid redundant requests
   result.push({
-    provinceSlug: `${CDDN_REGION_PREFIX}ho-chi-minh`,
-    categorySlug: undefined,
-    label: `[CONGDONGDOANHNGHIEP] ${CDDN_REGION_PREFIX}ho-chi-minh`,
+    provinceSlug: undefined,
+    categorySlug: `${CDDN_CAT_PREFIX}CDDN_FULL_SITEMAP`,
+    label: '[CONGDONGDOANHNGHIEP] Toàn quốc /doanh-nghiep + Sitemap VBC',
   });
   return result;
 }
@@ -953,6 +1003,7 @@ function buildCddnListEntryUrl(params: {
   const rawProv = (params.provinceSlug || '').replace(CDDN_REGION_PREFIX, '').trim();
   const rawCat = (params.categorySlug || '').replace(CDDN_CAT_PREFIX, '').trim();
   const regObj = CDDN_DEFAULT_REGIONS.find((r) => r.code === rawProv);
+  const catObj = CDDN_DEFAULT_CATEGORIES.find((c) => c.code === rawCat);
 
   if (rawCat === 'CDDN_FULL_SITEMAP') {
     return {
@@ -963,7 +1014,7 @@ function buildCddnListEntryUrl(params: {
     };
   }
 
-  if (params.keyword?.trim() && regObj) {
+  if (params.keyword?.trim() && regObj && !rawCat) {
     return {
       url: `${CDDN_ORIGIN}/ma-so-thue?kv=${encodeURIComponent(regObj.kvName)}&trang=${page}`,
       regionLabel: regObj.name,
@@ -971,34 +1022,22 @@ function buildCddnListEntryUrl(params: {
     };
   }
 
-  if (rawProv && rawCat && !rawCat.startsWith('CDDN_')) {
-    return {
-      url: `${CDDN_ORIGIN}/doanh-nghiep-tai/${rawProv}/${rawCat}${page > 1 ? `?trang=${page}` : ''}`,
-      regionLabel: regObj?.name || rawProv,
-      categoryLabel: rawCat,
-    };
+  const query = new URLSearchParams();
+  if (rawCat && !rawCat.startsWith('CDDN_')) {
+    query.set('nganh', rawCat);
   }
-
-  if (rawProv) {
-    return {
-      url: `${CDDN_ORIGIN}/doanh-nghiep-tai/${rawProv}${page > 1 ? `?trang=${page}` : ''}`,
-      regionLabel: regObj?.name || rawProv,
-      categoryLabel: rawCat || 'Tất cả ngành',
-    };
+  if (rawProv && rawProv !== 'toan-quoc') {
+    query.set('tinh', rawProv);
   }
-
-  if (rawCat) {
-    return {
-      url: `${CDDN_ORIGIN}/nganh-nghe/${rawCat}${page > 1 ? `?trang=${page}` : ''}`,
-      regionLabel: 'Toàn quốc VBC',
-      categoryLabel: rawCat,
-    };
+  if (page > 1) {
+    query.set('trang', String(page));
   }
+  const qs = query.toString();
 
   return {
-    url: `${CDDN_ORIGIN}/doanh-nghiep${page > 1 ? `?trang=${page}` : ''}`,
-    regionLabel: 'Toàn quốc VBC',
-    categoryLabel: 'Tất cả doanh nghiệp VBC',
+    url: `${CDDN_ORIGIN}/doanh-nghiep${qs ? `?${qs}` : ''}`,
+    regionLabel: regObj?.name || (rawProv ? rawProv : 'Toàn quốc VBC'),
+    categoryLabel: catObj?.name || (rawCat ? rawCat : 'Tất cả doanh nghiệp VBC'),
   };
 }
 

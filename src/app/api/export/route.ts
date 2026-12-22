@@ -8,6 +8,7 @@ import {
 import { UI_CONFIG } from '@/config/ui-config';
 import type {
   GmailFoundOriginFilter,
+  PmsExportMode,
   PmsExportOptions,
   PmsRecipientNameMode,
   PmsSafetyTier,
@@ -56,6 +57,11 @@ function parseNameMode(raw: unknown): PmsRecipientNameMode {
 function parseSafetyTier(raw: unknown): PmsSafetyTier {
   if (raw === 'STRICT_LIVE_ONLY') return raw;
   return 'LIVE_AND_VALID_MX';
+}
+
+function parsePmsMode(raw: unknown): PmsExportMode {
+  if (raw === 'ALL_RAW_NO_CHECK') return 'ALL_RAW_NO_CHECK';
+  return 'FILTERED_SAFE';
 }
 
 async function handleExport(params: {
@@ -123,6 +129,8 @@ export async function GET(request: NextRequest) {
         q: sp.get('q') || '',
       },
       pmsOptions: {
+        pmsMode: parsePmsMode(sp.get('pmsMode')),
+        ignoreUiFilters: sp.get('ignoreUiFilters') === '1' || sp.get('ignoreUiFilters') === 'true',
         recipientNameMode: parseNameMode(sp.get('recipientNameMode')),
         pmsSafetyTier: parseSafetyTier(sp.get('pmsSafetyTier')),
         chunkSize: Number(sp.get('chunkSize') || 0),
@@ -159,6 +167,8 @@ export async function POST(request: NextRequest) {
         q: typeof body.q === 'string' ? body.q : '',
       },
       pmsOptions: {
+        pmsMode: parsePmsMode(body.pmsMode),
+        ignoreUiFilters: body.ignoreUiFilters === true || body.ignoreUiFilters === '1',
         recipientNameMode: parseNameMode(body.recipientNameMode),
         pmsSafetyTier: parseSafetyTier(body.pmsSafetyTier),
         chunkSize: Number(body.chunkSize || 0),
