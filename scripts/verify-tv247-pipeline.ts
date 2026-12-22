@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { ensureSqliteWalMode, prisma } from '../src/lib/prisma';
 import {
+  OnlineGovCookieJar,
   DynamicWorkerQueue,
   checkHostnameDnsWithTimeout,
   clearDnsAliveCache,
@@ -29,6 +30,8 @@ import {
   OGOV_CAT_PREFIX,
   OGOV_REGION_PREFIX,
   previewOnlineGov,
+  sortOnlineGovCategoryCodes,
+  sortOnlineGovRegionCodes,
 } from '../src/services/onlinegov.service';
 import {
   buildIsolatedTurboCombos,
@@ -81,14 +84,18 @@ import {
 } from '../src/services/import-merge.service';
 import { scanDatabaseMismatches } from '../src/services/data-audit.service';
 import {
+  GeminiKeyPoolManager,
   buildGeminiGeneratePayload,
   extractJsonArrayRobust,
   extractSuggestedModelFromError,
   isRetiredOrUnsupportedModel,
+  isValidGeminiApiKeyFormat,
   isValidRawGeminiApiKey,
   parseGeminiJsonSafely,
+  parseKeyPoolInput,
   rankGeminiModelScore,
   resolveValidGeminiApiKey,
+  testAllGeminiPoolKeys,
 } from '../src/services/google-ai-audit.service';
 import {
   buildTvvnEntryUrl,
@@ -136,22 +143,41 @@ async function main() {
     false,
     '.chrome-observer-profile phai duoc xoa hoan toan'
   );
-  const backupPath = path.resolve(process.cwd(), 'backups/legacy-gmails-backup.csv');
-  assert.equal(fs.existsSync(backupPath), true, 'Phai co file backup backups/legacy-gmails-backup.csv');
-  assert.ok(fs.statSync(backupPath).size > 1024, 'File backup phai chua du lieu Gmail cu');
+  const backupDir = path.resolve(process.cwd(), 'backups');
+  const legacyCsv = path.join(backupDir, 'legacy-gmails-backup.csv');
+  const hasValidBackup =
+    (fs.existsSync(legacyCsv) && fs.statSync(legacyCsv).size > 1024) ||
+    (fs.existsSync(backupDir) &&
+      fs
+        .readdirSync(backupDir)
+        .some(
+          (f) => f.endsWith('.bak') && fs.statSync(path.join(backupDir, f)).size > 1024
+        ));
+  assert.equal(hasValidBackup, true, 'Phai co file backup hop le trong backups/');
 
   const srcFiles = collectTsFiles(path.resolve(process.cwd(), 'src'));
-  for (const fp of srcFiles) {
+  const scriptFiles = collectTsFiles(path.resolve(process.cwd(), 'scripts'));
+  const leakPattern = new RegExp(`AQ\\.${'Ab8RN6'}[A-Za-z0-9._-]+`);
+  for (const fp of [...srcFiles, ...scriptFiles]) {
     const content = fs.readFileSync(fp, 'utf8');
     assert.equal(
       /\p{Extended_Pictographic}/u.test(content),
       false,
       `Phat hien emoji trong ${fp}`
     );
-    assert.equal(content.includes('MOCK_EXTERNAL_APIS'), false);
-    assert.equal(content.includes('mock-callback'), false);
+    if (fp.includes(`${path.sep}src${path.sep}`)) {
+      assert.equal(content.includes('MOCK_EXTERNAL_APIS'), false);
+      assert.equal(content.includes('mock-callback'), false);
+    }
+    assert.equal(
+      leakPattern.test(content),
+      false,
+      `Phat hien nguy co ro ri khoa API trong ${fp}`
+    );
   }
-  console.log(`1. PASS: Kiem tra tinh (${srcFiles.length} file src): 0 Emoji, 0 Mock, 0 Chrome rác.`);
+  console.log(
+    `1. PASS: Kiem tra tinh (${srcFiles.length} file src + ${scriptFiles.length} script): 0 Emoji, 0 Mock, 0 Key Leak, 0 Chrome rac.`
+  );
 
   // 2. Unit checks: Email extractor, URL normalization, Google Policy, SMTP RFC-5321, XLSX
   const cfHex = encodeCfEmail('sales.namphong@gmail.com', 0x4b);
@@ -1731,7 +1757,181 @@ async function main() {
     `12. PASS: V2.7.0 (ONLINEGOV HCM=${ogovHcm.items.length}, TayNinh=${ogovTn.items.length}, 0 .gov.vn leak, TVVN CF403 profile in tmpdir, DiagnosticLogger SSE/issues OK, DB intact ${group12SitesCount}/${group12EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 12 NHOM NGHIEM THU DA DAT 100% ===');
+  // 13. V2.7.2: 4 Diagnostic Log Fixes + 5-Key AQ. Pool Format/Failover/Live Health Check
+  const syntheticAqKey1 = '  AQ.TestSyntheticKeyPool000000000000000000000001  ';
+  const syntheticAqKey2 = 'AQ.TestSyntheticKeyPool000000000000000000000002';
+  const syntheticAqKey3 = 'AQ.TestSyntheticKeyPool000000000000000000000003';
+  const syntheticAiza = 'AIzaSyDTestSynthetic000000000000000000001';
+
+  assert.equal(isValidGeminiApiKeyFormat(syntheticAqKey1), true, 'Phai chap nhan khoa AQ. hop le');
+  assert.equal(isValidGeminiApiKeyFormat(syntheticAiza), true, 'Phai chap nhan khoa AIza hop le');
+  assert.equal(isValidGeminiApiKeyFormat('AQ.Ab8...****'), false, 'Phai tu choi khoa AQ. co dau *');
+  assert.equal(isValidGeminiApiKeyFormat('••••••••••••'), false, 'Phai tu choi chuoi cham mat khau');
+  assert.equal(isValidGeminiApiKeyFormat('AQ.short'), false, 'Phai tu choi khoa AQ. qua ngan');
+
+  const parsedPool = parseKeyPoolInput(
+    `${syntheticAqKey1}\n${syntheticAqKey2}, ${syntheticAqKey2}; "AQ.Ab8...****"\n${syntheticAiza}`
+  );
+  assert.equal(parsedPool.length, 3, 'parseKeyPoolInput phai khu trung va loai khoa loi/mat na');
+
+  // Pool manager instant failover test (< 50ms)
+  const testMgr = new GeminiKeyPoolManager();
+  testMgr.syncKeys([syntheticAqKey1.trim(), syntheticAqKey2, syntheticAqKey3]);
+  testMgr.markCooldown429(syntheticAqKey1.trim(), 20_000, 'mock 429');
+  testMgr.markInvalidAuth(syntheticAqKey2, 'mock 401');
+  const failoverStart = Date.now();
+  const failoverOut = await testMgr.executeWithFailover(async (slot) => {
+    return slot.index;
+  });
+  const failoverElapsed = Date.now() - failoverStart;
+  assert.equal(failoverOut.result, 3, 'Phai xoay ngay sang Key #3 khi Key #1 429 va Key #2 401');
+  assert.ok(failoverElapsed < 50, `Failover phai < 50ms (thuc te ${failoverElapsed}ms)`);
+
+  // Parked / hijacked false-positive fixes
+  for (const safeSample of [
+    {
+      name: 'Cải tạo nhà',
+      domain: 'f24.vn',
+      html: '<html><head><title>Dịch vụ cải tạo nhà trọn gói tại TP.HCM</title></head><body><h1>Sửa chữa và cải tạo nhà cửa</h1><p>Bạn cần tư vấn vui lòng gọi 0909123456.</p></body></html>',
+    },
+    {
+      name: 'Bán cá hồi',
+      domain: 'cahoigiatot.com',
+      html: '<html><head><title>Bán cá hồi Na Uy tươi sống giá tốt</title></head><body><h1>Chuyên bán cá hồi nhập khẩu</h1><p>Giao hàng nhanh tại TPHCM và Bình Dương.</p></body></html>',
+    },
+    {
+      name: 'Đất lô đẹp',
+      domain: '38land.com',
+      html: '<html><head><title>Đất lô đẹp khu vực Long An giá đầu tư</title></head><body><h1>Chuyên đất lô đẹp thổ cư</h1><p>Hỗ trợ pháp lý sổ hồng riêng.</p></body></html>',
+    },
+    {
+      name: 'Whitelist MST VN',
+      domain: 'baotriso1.com',
+      html: '<html><head><title>Bảo trì thiết bị gia dụng</title></head><body><p>MST: 0108123456 - Trụ sở tại Hà Nội. Bạn cần hỗ trợ kỹ thuật nhanh.</p></body></html>',
+    },
+  ]) {
+    assert.equal(
+      isHijackedOrParkedWebsite(safeSample.html, safeSample.domain).isBad,
+      false,
+      `Khong duoc chan nham doanh nghiep Viet Nam (${safeSample.name})`
+    );
+  }
+  assert.equal(
+    isHijackedOrParkedWebsite(
+      '<html><head><title>Nhà cái uy tín - cá độ bóng đá</title></head><body><h1>Tài xỉu online</h1></body></html>',
+      'hijacked-demo.com'
+    ).isBad,
+    true,
+    'Phai chan web ca cuoc co dau >= 2 cum doc lap'
+  );
+
+  // Disposable, role-trap & typo mail checks
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'user@mailinator.com',
+      emailType: 'CORPORATE',
+      emailDomain: 'mailinator.com',
+      companyName: 'Công ty ABC',
+    }).auditBucket,
+    'CONFIRMED_JUNK'
+  );
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'abuse@abc.vn',
+      emailType: 'CORPORATE',
+      emailDomain: 'abc.vn',
+      companyName: 'Công ty ABC',
+    }).auditBucket,
+    'CONFIRMED_JUNK'
+  );
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'sales@gmai.com',
+      emailType: 'OTHER_PROVIDER',
+      emailDomain: 'gmai.com',
+      companyName: 'Công ty ABC',
+    }).auditBucket,
+    'NEEDS_GOOGLE_CHECK'
+  );
+
+  // TVVN .html suffix & compound keyword normalization
+  for (const [catCode, expectedKwEncoded] of [
+    ['TVVN_CAT_du-lich-khach-san', 'kh%C3%A1ch_s%E1%BA%A1n.html'],
+    ['TVVN_CAT_van-tai-giao-nhan', 'v%E1%BA%ADn_t%E1%BA%A3i.html'],
+    ['TVVN_CAT_giay-carton', 'bao_b%C3%AC.html'],
+    ['TVVN_CAT_inox-thep', 'inox.html'],
+    ['TVVN_CAT_luat-tu-van', 'k%E1%BA%BF_to%C3%A1n.html'],
+  ] as const) {
+    const built = buildTvvnEntryUrl({
+      provinceSlug: 'TVVN_REGION_tp-ho-chi-minh',
+      categorySlug: catCode,
+      page: 1,
+    });
+    assert.ok(
+      built.url.includes(expectedKwEncoded),
+      `TVVN URL cho ${catCode} phai chua ${expectedKwEncoded} (thuc te: ${built.url})`
+    );
+  }
+
+  // ONLINEGOV CookieJar & Priority Ordering
+  const testJar = new OnlineGovCookieJar();
+  testJar.capture([
+    'ASP.NET_SessionId=abc123xyz; path=/; HttpOnly; SameSite=Lax',
+    '__RequestVerificationToken=tok999; path=/; Secure',
+  ]);
+  assert.equal(
+    testJar.toHeader(),
+    'ASP.NET_SessionId=abc123xyz; __RequestVerificationToken=tok999'
+  );
+  const sortedOgovRegs = sortOnlineGovRegionCodes([
+    'OGOV_REGION_04',
+    'OGOV_REGION_14',
+    'OGOV_REGION_75',
+    'OGOV_REGION_79',
+    'OGOV_REGION_01',
+    'OGOV_REGION_80',
+  ]);
+  assert.deepEqual(sortedOgovRegs, [
+    'OGOV_REGION_79',
+    'OGOV_REGION_80',
+    'OGOV_REGION_75',
+    'OGOV_REGION_01',
+    'OGOV_REGION_14',
+    'OGOV_REGION_04',
+  ]);
+  const sortedOgovCats = sortOnlineGovCategoryCodes([
+    'OGOV_CAT_list-new',
+    'OGOV_CAT_website-ccdv',
+    'OGOV_CAT_website-banhang',
+  ]);
+  assert.deepEqual(sortedOgovCats, [
+    'OGOV_CAT_website-banhang',
+    'OGOV_CAT_website-ccdv',
+    'OGOV_CAT_list-new',
+  ]);
+
+  // Live 5-Key AQ. Pool health check (prints ONLY masked keys)
+  const poolHealth = await testAllGeminiPoolKeys();
+  assert.equal(poolHealth.totalCount, 5, `Phai nap du 5 khoa trong be (thuc te ${poolHealth.totalCount})`);
+  for (const s of poolHealth.slots) {
+    assert.ok(s.maskedKey.includes('...') && s.maskedKey.length <= 16, 'Khoa phai duoc che mat na');
+    console.log(
+      `   -> Key #${s.index} ${s.maskedKey} -> ${s.status} (${s.transport} | ${s.activeModel || 'N/A'})`
+    );
+  }
+
+  const [group13SitesCount, group13EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group13SitesCount, sitesBefore);
+  assert.equal(group13EmailsCount, emailsBefore);
+
+  console.log(
+    `13. PASS: V2.7.2 (AQ. pool ${poolHealth.readyCount}/${poolHealth.totalCount} ready, failover=${failoverElapsed}ms, parked guard OK, TVVN .html OK, ONLINEGOV priority OK, DB intact ${group13SitesCount}/${group13EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 13 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

@@ -294,80 +294,145 @@ export function stripVietnameseAccentsLower(input: string): string {
   return toAsciiSlug(input);
 }
 
-const PARKED_OR_HIJACKED_PHRASES = [
+function decodeBasicHtmlEntities(raw: string): string {
+  return (raw || '')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code < 0x110000
+        ? String.fromCodePoint(code)
+        : ' ';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code < 0x110000
+        ? String.fromCodePoint(code)
+        : ' ';
+    });
+}
+
+const PARKED_EXACT_PHRASES = [
   'domain is for sale',
   'buy this domain',
-  'this domain may be for sale',
+  'sedoparking.com',
   'sedoparking',
-  'afternic',
+  'hugedomains.com',
   'hugedomains',
-  'parked free',
-  'domain parking',
-  'inquire about this domain',
+  'afternic.com',
+  'afternic',
+  'dan.com/buy-domain',
+  'expired domain',
 ] as const;
 
-const HIJACKED_GAMBLING_PATTERNS: RegExp[] = [
-  /\bnha cai\b/,
-  /\bca cuoc\b/,
-  /\btai xiu\b/,
-  /\bno hu\b/,
-  /\bxoc dia\b/,
-  /\bban ca doi thuong\b/,
-  /\bcasino truc tuyen\b/,
-  /\bsoi cau lo de\b/,
-  /\bkubet\b/,
-  /\bjun88\b/,
-  /\bhi88\b/,
-  /\bnew88\b/,
-  /\bbet88\b/,
-  /\b789bet\b/,
-];
+const HIJACKED_GAMBLING_PHRASES_ACCENTED = [
+  'nhà cái uy tín',
+  'cá cược thể thao',
+  'cá độ bóng đá',
+  'tài xỉu online',
+  'nổ hũ đổi thưởng',
+  'bắn cá đổi thưởng',
+  'xóc đĩa online',
+  'soi cầu lô đề',
+  'sòng bài casino',
+] as const;
+
+const HIJACKED_GAMBLING_BRAND_REGEX =
+  /\b(kubet|jun88|hi88|new88|789bet|f8bet|shbet|mb66|ok9|8kbet)\b/i;
+
+const VN_TAX_CODE_REGEX =
+  /(?:mã\s*số\s*thuế|mst|m\.s\.t)\s*[:\-]?\s*\d{10}(?:-\d{3})?/iu;
+
+const VN_COMPANY_ENTITY_REGEX =
+  /(?:công\s+ty\s+(?:tnhh|cổ\s+phần|cp|mtv|một\s+thành\s+viên|trách\s+nhiệm\s+hữu\s+hạn)|cty\s+(?:tnhh|cp|cổ\s+phần))/iu;
+
+const VN_MOIT_BADGE_REGEX = /bộ\s+công\s+thương|online\.gov\.vn/iu;
+
+const VN_ADDRESS_HINT_REGEX =
+  /(?:địa\s*chỉ|trụ\s*sở|tp\.?\s*hcm|hồ\s*chí\s*minh|hà\s*nội|đà\s*nẵng|bình\s*dương|đồng\s*nai|long\s*an|tây\s*ninh|cần\s*thơ|hải\s*phòng|phường|quận|huyện|tỉnh)/iu;
 
 /**
- * Detects expired business domains hijacked for gambling/casino spam or domain parking
- * by inspecting <title>, <meta name="description">, and the first 1,500 chars of visible text.
+ * Detects expired business domains hijacked for gambling/casino spam or domain parking.
+ * Keeps Vietnamese diacritics intact (never matches stripped substrings like "nha cai" in "cai tao nha"),
+ * whitelists legitimate Vietnamese legal entities, and checks only <title>, <meta description>, and <h1>.
  */
 export function isHijackedOrParkedWebsite(
   html: string,
-  _cleanDomain?: string | null
+  cleanDomain?: string | null
 ): { isBad: boolean; reason?: string } {
   if (!html) return { isBad: false };
 
+  const visibleText = decodeBasicHtmlEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!visibleText) return { isBad: false };
+
+  // Whitelist legitimate Vietnamese legal entities immediately
+  const domainLower = (cleanDomain || '').toLowerCase().trim();
+  const isComVnWithAddress = domainLower.endsWith('.com.vn') && VN_ADDRESS_HINT_REGEX.test(visibleText);
+  if (
+    VN_TAX_CODE_REGEX.test(visibleText) ||
+    VN_COMPANY_ENTITY_REGEX.test(visibleText) ||
+    VN_MOIT_BADGE_REGEX.test(visibleText) ||
+    isComVnWithAddress
+  ) {
+    return { isBad: false };
+  }
+
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const titleText = titleMatch?.[1] || '';
+  const titleText = decodeBasicHtmlEntities(titleMatch?.[1] || '');
 
   const metaDescMatch =
     html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([\s\S]*?)["']/i) ||
     html.match(/<meta[^>]+content=["']([\s\S]*?)["'][^>]+name=["']description["']/i);
-  const metaDesc = metaDescMatch?.[1] || '';
+  const metaDesc = decodeBasicHtmlEntities(metaDescMatch?.[1] || '');
 
-  const visibleHead = html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;|&#160;/gi, ' ')
+  const h1Matches = Array.from(html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi));
+  const h1Text = decodeBasicHtmlEntities(
+    h1Matches.map((m) => (m[1] || '').replace(/<[^>]+>/g, ' ')).join(' ')
+  );
+
+  const headerText = `${titleText} ${metaDesc} ${h1Text}`
+    .toLowerCase()
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 1500);
+    .trim();
 
-  const combinedRaw = `${titleText} ${metaDesc} ${visibleHead}`;
-  if (/\bdan\.com\b/i.test(combinedRaw)) {
-    return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
-  }
-
-  const normalized = toAsciiSlug(combinedRaw);
-  if (!normalized) return { isBad: false };
-
-  for (const phrase of PARKED_OR_HIJACKED_PHRASES) {
-    if (normalized.includes(phrase)) {
-      return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+  // Parked domain check ONLY when visible page text is very short (< 600 chars)
+  if (visibleText.length < 600) {
+    const parkedSpace = `${headerText} ${visibleText.toLowerCase()}`;
+    for (const phrase of PARKED_EXACT_PHRASES) {
+      if (parkedSpace.includes(phrase)) {
+        return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+      }
     }
   }
 
-  for (const pat of HIJACKED_GAMBLING_PATTERNS) {
-    if (pat.test(normalized)) {
-      return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+  if (!headerText) return { isBad: false };
+
+  // Known gambling brand names matched strictly on word boundaries inside headerText
+  if (HIJACKED_GAMBLING_BRAND_REGEX.test(headerText)) {
+    return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+  }
+
+  // Require >= 2 independent exact Vietnamese accented gambling phrases in headerText
+  let gamblingHits = 0;
+  for (const phrase of HIJACKED_GAMBLING_PHRASES_ACCENTED) {
+    if (headerText.includes(phrase)) {
+      gamblingHits += 1;
+      if (gamblingHits >= 2) {
+        return { isBad: true, reason: 'PARKED_OR_HIJACKED_DOMAIN' };
+      }
     }
   }
 
@@ -794,6 +859,58 @@ const SYSTEM_OR_WEB_AGENCY_SUBSTRINGS = [
 
 const SYSTEM_OR_WEB_AGENCY_EXACT_TOKENS = ['nina', 'sapo', 'chili', 'wix', 'noreply'];
 
+const DISPOSABLE_EMAIL_DOMAINS = [
+  'mailinator.com',
+  'guerrillamail.com',
+  'tempmail.com',
+  'temp-mail.org',
+  '10minutemail.com',
+  'yopmail.com',
+  'sharklasers.com',
+  'trashmail.com',
+  'getnada.com',
+  'mohmal.com',
+  'fakeinbox.com',
+  'dispostable.com',
+  'maildrop.cc',
+  'throwawaymail.com',
+];
+
+const ROLE_TRAP_EXACT_LOCALS = new Set([
+  'postmaster',
+  'hostmaster',
+  'abuse',
+  'spam',
+  'spamtrap',
+  'blackhole',
+  'devnull',
+  'bounce',
+  'bounces',
+  'unsubscribe',
+  'root',
+  'daemon',
+  'null',
+  'test',
+  'demo',
+  'example',
+  'sample',
+  'fake',
+  'nobody',
+]);
+
+const TYPO_MAIL_DOMAINS = new Set([
+  'gmai.com',
+  'gnail.com',
+  'gmial.com',
+  'gamil.com',
+  'gmail.con',
+  'gmail.cm',
+  'yaho.com',
+  'yahoo.con',
+  'outlok.com',
+  'hotmial.com',
+]);
+
 export type CoherenceSeverity = 'OK' | 'HARD_MISMATCH' | 'SUSPECT_MISMATCH';
 export type AuditBucket = 'LOCAL_MATCH_OK' | 'CONFIRMED_JUNK' | 'NEEDS_GOOGLE_CHECK';
 
@@ -924,6 +1041,36 @@ export function evaluateEntityEmailCoherence(params: {
       auditBucket: 'CONFIRMED_JUNK',
       ruleCode: 'PLACEHOLDER_JUNK_EMAIL',
       reason: 'Email mẫu mặc định của giao diện website',
+    };
+  }
+
+  if (matchesDomainList(emailDomain, DISPOSABLE_EMAIL_DOMAINS)) {
+    return {
+      valid: false,
+      severity: 'HARD_MISMATCH',
+      auditBucket: 'CONFIRMED_JUNK',
+      ruleCode: 'DISPOSABLE_TEMP_EMAIL',
+      reason: 'Dịch vụ email ảo dùng 1 lần (disposable email)',
+    };
+  }
+
+  if (ROLE_TRAP_EXACT_LOCALS.has(rawLocal)) {
+    return {
+      valid: false,
+      severity: 'HARD_MISMATCH',
+      auditBucket: 'CONFIRMED_JUNK',
+      ruleCode: 'ROLE_TRAP_OR_TEST_EMAIL',
+      reason: 'Hộp thư hệ thống/role-trap hoặc tài khoản test/demo',
+    };
+  }
+
+  if (TYPO_MAIL_DOMAINS.has(emailDomain)) {
+    return {
+      valid: true,
+      severity: 'SUSPECT_MISMATCH',
+      auditBucket: 'NEEDS_GOOGLE_CHECK',
+      ruleCode: 'TYPO_MAIL_DOMAIN',
+      reason: 'Tên miền email nghi gõ sai chính tả (ví dụ @gmai.com/@gnail.com), cần Google API xác nhận',
     };
   }
 

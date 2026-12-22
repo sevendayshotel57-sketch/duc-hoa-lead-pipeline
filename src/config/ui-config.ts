@@ -245,6 +245,8 @@ export const UI_CONFIG = {
         'Cào thông minh ưu tiên trang Liên hệ (vẫn mở /lien-he nếu Trang chủ chưa có @gmail.com hoặc chỉ có info@)',
       skipVerifyLabel:
         'Chế độ Máy Vệ Tinh: Bỏ qua kiểm tra Sống/Chết khi cào (Để dành sang bước sau hoặc gửi về Máy Chính)',
+      autoGeminiAuditLabel:
+        'Tự động dùng Bể Key Google API kiểm chứng email nghi vấn trong lúc quét (chạy nền nhẹ khi Làn 3 rảnh)',
       gaugeTitle: 'Đồng Hồ Tốc Độ & Trạng Thái 3 Làn Turbo',
       websitesPerMinLabel: 'Website / phút',
       emailsPerMinLabel: 'Email / phút',
@@ -563,16 +565,29 @@ export const UI_CONFIG = {
       SUSPECT_CLUSTER: 'Chờ Google API kiểm tra',
     } as Record<string, string>,
     googleApi: {
-      sectionTitle: 'Cấu Hình Google Gemini API & Google Search Grounding (Đối Chiếu Thực Tế)',
-      keyPlaceholder: 'Nhập Google Gemini API Key (AI Studio: AIza...)',
+      sectionTitle:
+        'Quản Lý Bể Đa Khóa Google Gemini API (Hỗ trợ chuẩn mới AQ. & AIza - Xoay vòng tự động)',
+      keyPlaceholder:
+        'Dán 1 hoặc nhiều khóa Google Gemini API (mỗi dòng 1 khóa, hỗ trợ chuẩn mới AQ.Ab8... và AIza...)',
       savedKeyPlaceholderPrefix: 'Đã lưu khóa ',
       savedKeyPlaceholderSuffix: ' trên máy chủ (Chỉ dán vào đây nếu muốn đổi khóa mới)',
+      poolLoadedPlaceholderPrefix: 'Đã nạp sẵn ',
+      poolLoadedPlaceholderSuffix:
+        ' khóa trong bể máy chủ - Dán danh sách khóa mới (mỗi dòng 1 khóa) nếu muốn thêm hoặc thay thế',
       modelSelectLabel: 'Chọn Model Gemini:',
       autoModelOption: 'Tự động chọn Model 3.x khả dụng (Ưu tiên gemini-3.5-flash-lite)',
       saveTestBtn: 'Lưu & Kiểm Tra Kết Nối Key',
+      addKeysBtn: 'Thêm Vào Bể Khóa',
+      replaceKeysBtn: 'Thay Thế Toàn Bộ Bể',
+      testAllKeysBtn: 'Kiểm Tra Sức Khỏe Tất Cả Khóa',
       testingBtn: 'Đang kiểm tra kết nối...',
-      connectedBadge: 'Đã kết nối key',
+      connectedBadge: 'Đã kết nối bể khóa',
       notConfiguredBadge: 'Chưa cấu hình API Key',
+      poolStatusReady: 'SẴN SÀNG',
+      poolStatusCooldown: 'Đang hồi hạn mức',
+      poolStatusInvalid: 'Từ chối 401/403',
+      parallelSpeedPrefix: 'Tốc độ song song:',
+      autoAuditHint: 'Hậu kiểm tự động trong luồng Turbo có thể bật tại Tab 1 (Động Cơ Turbo).',
       webSearchToggleLabel: 'Cho phép dùng Google Search đối chiếu trực tiếp trên Web (Khuyên dùng)',
       verifySelectedBtn: 'Dùng Google API Kiểm Tra',
       verifySelectedSuffix: 'Dòng Đã Chọn',

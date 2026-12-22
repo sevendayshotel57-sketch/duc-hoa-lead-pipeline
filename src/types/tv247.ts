@@ -333,14 +333,57 @@ export interface AuditScanReport {
   quarantineFiles: QuarantineFileInfo[];
 }
 
+export type GeminiKeyTransport = 'AI_STUDIO' | 'VERTEX_EXPRESS';
+
+export interface GeminiKeySlotStatus {
+  index: number;
+  maskedKey: string;
+  status: 'READY' | 'COOLDOWN_429' | 'INVALID_AUTH';
+  transport: GeminiKeyTransport;
+  cooldownUntil: number;
+  cooldownRemainingSec: number;
+  activeModel: string | null;
+  totalRequests: number;
+  successCount: number;
+  rateLimitHits: number;
+  lastError?: string;
+}
+
 export interface GeminiConfigStatus {
   hasSavedKey: boolean;
   hasKey: boolean;
   keyPreview: string | null;
   maskedKey: string | null;
-  source: 'DB' | 'ENV' | 'NONE';
+  source: 'DB' | 'ENV' | 'BOTH' | 'NONE';
   preferredModel: string;
   availableModels: string[];
+  totalKeys: number;
+  readyKeys: number;
+  poolSlots: GeminiKeySlotStatus[];
+}
+
+export interface GeminiPoolTestResult {
+  ok: boolean;
+  readyCount: number;
+  totalCount: number;
+  activeModel: string;
+  selectedModel: string;
+  groundingSupported: boolean;
+  availableModels: string[];
+  keyPreview: string;
+  maskedKey: string;
+  slots: GeminiKeySlotStatus[];
+  message: string;
+}
+
+export interface GoogleAuditItemOutcome {
+  id: string;
+  email: string;
+  companyName: string;
+  auditStatus: 'GOOGLE_VERIFIED_OK' | 'GOOGLE_SUGGEST_RENAME' | 'CONFIRMED_JUNK' | 'NEEDS_GOOGLE_CHECK';
+  suggestedCompany: string | null;
+  auditNote: string;
+  usedWebSearch: boolean;
 }
 
 export interface GoogleVerifyBatchResult {
@@ -355,6 +398,11 @@ export interface GoogleVerifyBatchResult {
   remainingNeedsCheck: number;
   usedModel: string;
   usedGroundingFallback: boolean;
+  poolSlots?: GeminiKeySlotStatus[];
+  readyKeysCount?: number;
+  totalKeysCount?: number;
+  parallelWorkers?: number;
+  results?: GoogleAuditItemOutcome[];
   logs: string[];
 }
 
@@ -386,6 +434,8 @@ export interface TurboEngineStatus {
   tv247CooldownMessage: string | null;
   earlyExitOnEmail: boolean;
   skipVerification: boolean;
+  autoGeminiAudit?: boolean;
+  autoGeminiAuditedCount?: number;
   currentScopeLabel: string;
   totalCombinations: number;
   completedCombinations: number;

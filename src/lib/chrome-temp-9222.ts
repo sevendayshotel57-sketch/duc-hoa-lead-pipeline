@@ -753,17 +753,85 @@ export async function fetchTvvnViaChromeBridge(
       }
     }
 
-    // LIST_NAV (or DETAIL_FETCH fallback): navigate directly with natural pacing
+    // LIST_NAV (or DETAIL_FETCH fallback): navigate directly with timeout DOM rescue + 1 retry
     await sleep(1200 + Math.floor(Math.random() * 1000));
     st.status.currentUrl = targetUrl;
     st.status.lastAction = options.actionLabel || `[Chrome 9222] ${targetUrl.slice(0, 70)}`;
 
-    const navRes = await page.goto(targetUrl, {
-      waitUntil: 'domcontentloaded',
-      timeout: 20000,
-    });
-    const status = navRes?.status() ?? 200;
-    let html = await page.content().catch(() => '');
+    let status = 200;
+    let html = '';
+    let navSucceeded = false;
+    let lastNavError: unknown = null;
+
+    for (let navAttempt = 0; navAttempt < 2; navAttempt += 1) {
+      try {
+        const navRes = await page.goto(targetUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: 20000,
+        });
+        status = navRes?.status() ?? 200;
+        html = await page.content().catch(() => '');
+        navSucceeded = true;
+        break;
+      } catch (navErr) {
+        lastNavError = navErr;
+        const navErrMsg = navErr instanceof Error ? navErr.message : String(navErr);
+        if (/Navigation timeout|Timeout/i.test(navErrMsg)) {
+          await page
+            .evaluate(() => {
+              try {
+                window.stop();
+              } catch {
+                // ignore stop error
+              }
+            })
+            .catch(() => {});
+          const rescuedHtml = await page
+            .evaluate(() => document.documentElement?.outerHTML || '')
+            .catch(() => '');
+          const fallbackHtml = rescuedHtml || (await page.content().catch(() => ''));
+          if (
+            fallbackHtml.includes('/listings/') &&
+            fallbackHtml.length > 500 &&
+            !isCloudflareChallengeHtml(200, fallbackHtml)
+          ) {
+            status = 200;
+            html = fallbackHtml;
+            navSucceeded = true;
+            diagnosticLogger.log({
+              level: 'INFO',
+              lane: 'CHROME_9222',
+              source: 'CHROME_9222',
+              code: 'CHROME_TIMEOUT_DOM_RESCUED',
+              message: `Quá 20s tải trang nhưng đã gọi window.stop() và cứu thành công DOM danh sách (${fallbackHtml.length} bytes).`,
+              url: targetUrl,
+              httpStatus: 200,
+            });
+            break;
+          }
+          if (navAttempt === 0) {
+            diagnosticLogger.log({
+              level: 'INFO',
+              lane: 'CHROME_9222',
+              source: 'CHROME_9222',
+              code: 'CHROME_TIMEOUT_RETRY',
+              message: 'Hết 20s tải trang chưa thấy thẻ /listings/ -> Nghỉ 2s và thử lại lần 2.',
+              url: targetUrl,
+            });
+            await sleep(2000);
+            continue;
+          }
+        }
+        throw navErr;
+      }
+    }
+
+    if (!navSucceeded) {
+      throw lastNavError instanceof Error
+        ? lastNavError
+        : new Error('Lỗi tải trang trên Cầu nối Chrome 9222');
+    }
+
     const challengeRes = await waitForChallengeClear(status, html);
     html = challengeRes.html;
     const finalUrl = page.url() || targetUrl;

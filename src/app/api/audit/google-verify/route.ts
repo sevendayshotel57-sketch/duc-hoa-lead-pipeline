@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   getGeminiConfigStatus,
   isRetiredOrUnsupportedModel,
-  saveAndTestGeminiKey,
+  saveGeminiKeyPool,
+  testAllGeminiPoolKeys,
   verifyAuditBatchWithGoogle,
 } from '@/services/google-ai-audit.service';
 import { UI_CONFIG } from '@/config/ui-config';
@@ -25,8 +26,16 @@ export async function GET() {
 export async function POST(request: NextRequest) {
   try {
     const body = (await request.json().catch(() => ({}))) as {
-      action?: 'SAVE_AND_TEST_KEY' | 'TEST_CONNECTION' | 'VERIFY_BATCH';
+      action?:
+        | 'ADD_KEYS'
+        | 'REPLACE_KEYS'
+        | 'TEST_ALL_KEYS'
+        | 'SAVE_AND_TEST_KEY'
+        | 'TEST_CONNECTION'
+        | 'VERIFY_BATCH';
       apiKey?: string;
+      apiKeys?: string;
+      poolMode?: 'ADD' | 'REPLACE';
       preferredModel?: string;
       ids?: string[];
       limit?: number;
@@ -41,14 +50,40 @@ export async function POST(request: NextRequest) {
         ? body.preferredModel.trim()
         : undefined;
 
-    if (body.action === 'SAVE_AND_TEST_KEY' || body.action === 'TEST_CONNECTION') {
-      const testRes = await saveAndTestGeminiKey(body.apiKey, cleanRequestedModel);
+    const rawKeysText = body.apiKeys ?? body.apiKey;
+
+    if (body.action === 'ADD_KEYS') {
+      if (rawKeysText?.trim()) {
+        await saveGeminiKeyPool(rawKeysText, 'ADD');
+      }
+      const testRes = await testAllGeminiPoolKeys({ requestedModel: cleanRequestedModel });
+      return NextResponse.json(testRes);
+    }
+
+    if (body.action === 'REPLACE_KEYS') {
+      if (rawKeysText?.trim()) {
+        await saveGeminiKeyPool(rawKeysText, 'REPLACE');
+      }
+      const testRes = await testAllGeminiPoolKeys({ requestedModel: cleanRequestedModel });
+      return NextResponse.json(testRes);
+    }
+
+    if (
+      body.action === 'TEST_ALL_KEYS' ||
+      body.action === 'SAVE_AND_TEST_KEY' ||
+      body.action === 'TEST_CONNECTION'
+    ) {
+      const testRes = await testAllGeminiPoolKeys({
+        rawInputKeys: rawKeysText,
+        mode: body.poolMode || 'ADD',
+        requestedModel: cleanRequestedModel,
+      });
       return NextResponse.json(testRes);
     }
 
     if (body.action === 'VERIFY_BATCH') {
       const verifyRes = await verifyAuditBatchWithGoogle({
-        apiKey: body.apiKey,
+        apiKey: rawKeysText,
         preferredModel: cleanRequestedModel,
         ids: body.ids,
         limit: body.limit,

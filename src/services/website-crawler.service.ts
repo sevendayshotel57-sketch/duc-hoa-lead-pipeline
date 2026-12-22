@@ -888,3 +888,37 @@ export async function retryDeadDnsWebsites(): Promise<{
     pendingTotal,
   };
 }
+
+/**
+ * Recovers websites previously flagged with false-positive PARKED_OR_HIJACKED_DOMAIN
+ * by returning them to PENDING so Lane 2 can re-crawl them safely.
+ */
+export async function recoverFalseParkedWebsites(): Promise<{
+  resetCount: number;
+  pendingTotal: number;
+}> {
+  await ensureSqliteWalMode();
+
+  const updated = await prisma.businessSite.updateMany({
+    where: {
+      errorNote: 'PARKED_OR_HIJACKED_DOMAIN',
+      websiteUrl: { not: null },
+    },
+    data: {
+      webCrawlStatus: 'PENDING',
+      errorNote: null,
+    },
+  });
+
+  const pendingTotal = await prisma.businessSite.count({
+    where: {
+      webCrawlStatus: 'PENDING',
+      websiteUrl: { not: null },
+    },
+  });
+
+  return {
+    resetCount: updated.count,
+    pendingTotal,
+  };
+}

@@ -5,6 +5,7 @@ import {
   OnlineGovCookieJar,
   fetchOnlineGovResilient,
   formatTimeLog,
+  getSharedOnlineGovCookieJar,
   isGlobalStopRequested,
   onlineGovOriginGate,
   runConcurrent,
@@ -37,13 +38,17 @@ export const OGOV_CAT_PREFIX = 'OGOV_CAT_';
 
 export const ONLINEGOV_PRIORITY_PROVINCES: Array<{ id: string; code: string; name: string }> = [
   { id: '79', code: '79', name: 'Hồ Chí Minh' },
-  { id: '80', code: '80', name: 'Tây Ninh' },
-  { id: '01', code: '01', name: 'Hà Nội' },
+  { id: '80', code: '80', name: 'Long An / Tây Ninh' },
+  { id: '72', code: '72', name: 'Tây Ninh' },
+  { id: '74', code: '74', name: 'Bình Dương' },
   { id: '75', code: '75', name: 'Đồng Nai' },
-  { id: '24', code: '24', name: 'Bắc Ninh' },
-  { id: '31', code: '31', name: 'Hải Phòng' },
+  { id: '01', code: '01', name: 'Hà Nội' },
+  { id: '77', code: '77', name: 'Bà Rịa - Vũng Tàu' },
   { id: '48', code: '48', name: 'Đà Nẵng' },
+  { id: '31', code: '31', name: 'Hải Phòng' },
   { id: '92', code: '92', name: 'Cần Thơ' },
+  { id: '27', code: '27', name: 'Bắc Ninh' },
+  { id: '24', code: '24', name: 'Bắc Giang / Bắc Ninh' },
   { id: '33', code: '33', name: 'Hưng Yên' },
   { id: '19', code: '19', name: 'Thái Nguyên' },
   { id: '38', code: '38', name: 'Thanh Hóa' },
@@ -63,13 +68,13 @@ export const ONLINEGOV_PRIORITY_PROVINCES: Array<{ id: string; code: string; nam
   { id: '51', code: '51', name: 'Quảng Ngãi' },
   { id: '44', code: '44', name: 'Quảng Trị' },
   { id: '41', code: '41', name: 'Hà Tĩnh' },
-  { id: '04', code: '04', name: 'Cao Bằng' },
-  { id: '11', code: '11', name: 'Điện Biên' },
-  { id: '12', code: '12', name: 'Lai Châu' },
   { id: '20', code: '20', name: 'Lạng Sơn' },
   { id: '15', code: '15', name: 'Lào Cai' },
   { id: '14', code: '14', name: 'Sơn La' },
+  { id: '12', code: '12', name: 'Lai Châu' },
+  { id: '11', code: '11', name: 'Điện Biên' },
   { id: '08', code: '08', name: 'Tuyên Quang' },
+  { id: '04', code: '04', name: 'Cao Bằng' },
 ];
 
 export const ONLINEGOV_DEFAULT_CATEGORIES: Array<{ code: string; name: string }> = [
@@ -82,14 +87,44 @@ export const ONLINEGOV_DEFAULT_CATEGORIES: Array<{ code: string; name: string }>
     name: 'Website cung cấp dịch vụ / Sàn TMĐT (/website-ccdv-{id})',
   },
   {
-    code: 'list-new',
-    name: 'Website / Ứng dụng TMĐT mới duyệt (/WebDetails/ListNewAppMap/{id})',
-  },
-  {
     code: 'all-sct',
     name: 'Toàn bộ Website Sở Công Thương (/Home/AllWebSCT)',
   },
+  {
+    code: 'list-new',
+    name: 'Website / Ứng dụng TMĐT mới duyệt (/WebDetails/ListNewAppMap/{id})',
+  },
 ];
+
+const OGOV_PROVINCE_PRIORITY_MAP = new Map(
+  ONLINEGOV_PRIORITY_PROVINCES.map((p, idx) => [p.code, idx])
+);
+
+const OGOV_CATEGORY_PRIORITY_MAP = new Map(
+  ONLINEGOV_DEFAULT_CATEGORIES.map((c, idx) => [c.code, idx])
+);
+
+export function sortOnlineGovRegionCodes(codes: string[]): string[] {
+  return [...codes].sort((a, b) => {
+    const bareA = a.replace(OGOV_REGION_PREFIX, '').trim().padStart(2, '0');
+    const bareB = b.replace(OGOV_REGION_PREFIX, '').trim().padStart(2, '0');
+    const rankA = OGOV_PROVINCE_PRIORITY_MAP.get(bareA) ?? 999;
+    const rankB = OGOV_PROVINCE_PRIORITY_MAP.get(bareB) ?? 999;
+    if (rankA !== rankB) return rankA - rankB;
+    return bareA.localeCompare(bareB);
+  });
+}
+
+export function sortOnlineGovCategoryCodes(codes: string[]): string[] {
+  return [...codes].sort((a, b) => {
+    const bareA = a.replace(OGOV_CAT_PREFIX, '').trim().toLowerCase();
+    const bareB = b.replace(OGOV_CAT_PREFIX, '').trim().toLowerCase();
+    const rankA = OGOV_CATEGORY_PRIORITY_MAP.get(bareA) ?? 999;
+    const rankB = OGOV_CATEGORY_PRIORITY_MAP.get(bareB) ?? 999;
+    if (rankA !== rankB) return rankA - rankB;
+    return bareA.localeCompare(bareB);
+  });
+}
 
 export interface OnlineGovParsedCard {
   listingUrl: string;
@@ -629,6 +664,12 @@ export async function getOnlineGovTaxonomyGrouped(): Promise<{
   const sortedRegions = [...regions].sort(
     (a, b) => (priorityRank.get(a.code) ?? 999) - (priorityRank.get(b.code) ?? 999)
   );
+  const catPriorityRank = new Map(
+    ONLINEGOV_DEFAULT_CATEGORIES.map((c, idx) => [`${OGOV_CAT_PREFIX}${c.code}`, idx])
+  );
+  const sortedCategories = [...categories].sort(
+    (a, b) => (catPriorityRank.get(a.code) ?? 999) - (catPriorityRank.get(b.code) ?? 999)
+  );
 
   return {
     regions: sortedRegions.map((r) => ({
@@ -638,7 +679,7 @@ export async function getOnlineGovTaxonomyGrouped(): Promise<{
       name: r.name,
       url: r.url,
     })),
-    categories: categories.map((c) => ({
+    categories: sortedCategories.map((c) => ({
       id: c.id,
       type: 'CATEGORY',
       code: c.code,
@@ -755,7 +796,7 @@ export async function previewOnlineGov(params: {
   pageUrl: string;
   items: PreviewBusinessItem[];
 }> {
-  const jar = new OnlineGovCookieJar();
+  const jar = getSharedOnlineGovCookieJar();
   const spec = buildOnlineGovRequestSpec({
     provinceSlug: params.provinceSlug,
     categorySlug: params.categorySlug,
@@ -874,7 +915,7 @@ export async function streamHarvestOnlineGovForTurbo(params: {
   onlineGovOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
 
   const maxPages = Math.max(1, params.maxPages ?? 30);
-  const jar = new OnlineGovCookieJar();
+  const jar = getSharedOnlineGovCookieJar();
   let pagesScanned = 0;
   let companiesSaved = 0;
   let websitesQueued = 0;
@@ -909,16 +950,43 @@ export async function streamHarvestOnlineGovForTurbo(params: {
       page,
     });
 
-    const res = await fetchOnlineGovResilient(spec.pageUrl, {
+    let res = await fetchOnlineGovResilient(spec.pageUrl, {
       method: spec.method,
       body: spec.body,
       referer: spec.referer,
       cookieJar: jar,
-      timeoutMs: 18000,
-      maxRetries: 2,
+      timeoutMs: spec.method === 'POST' ? 15000 : 18000,
+      maxRetries: spec.method === 'POST' ? 1 : 1,
       signal: params.signal,
       onRetryLog: params.onLog,
     });
+
+    if (
+      !res.ok &&
+      spec.method === 'POST' &&
+      !params.signal?.aborted &&
+      !isGlobalStopRequested()
+    ) {
+      const refreshRes = await fetchOnlineGovResilient(spec.entryUrl, {
+        method: 'GET',
+        cookieJar: jar,
+        timeoutMs: 12000,
+        maxRetries: 0,
+        signal: params.signal,
+      });
+      if (refreshRes.ok && !params.signal?.aborted && !isGlobalStopRequested()) {
+        res = await fetchOnlineGovResilient(spec.pageUrl, {
+          method: spec.method,
+          body: spec.body,
+          referer: spec.referer,
+          cookieJar: jar,
+          timeoutMs: 15000,
+          maxRetries: 0,
+          signal: params.signal,
+          onRetryLog: params.onLog,
+        });
+      }
+    }
 
     if (!res.ok) {
       params.onLog?.(
@@ -942,11 +1010,11 @@ export async function streamHarvestOnlineGovForTurbo(params: {
 
     if (parsed.items.length === 0) {
       diagnosticLogger.log({
-        level: 'WARN',
+        level: spec.catCode === 'list-new' ? 'INFO' : 'WARN',
         lane: 'LANE1_DIR',
         source: 'ONLINEGOV',
         code: 'ZERO_COMPANIES_ON_PAGE',
-        message: `ONLINEGOV trang ${page} (${spec.regionLabel}) trả 0 doanh nghiệp (${res.body.length} bytes).`,
+        message: `ONLINEGOV trang ${page} (${spec.regionLabel} / ${spec.catCode}) trả 0 doanh nghiệp (${res.body.length} bytes).`,
         url: spec.pageUrl,
         httpStatus: res.status,
       });

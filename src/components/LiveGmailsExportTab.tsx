@@ -490,59 +490,73 @@ export function LiveGmailsExportTab({
     setGoogleAuditLogs((prev) => [...lines, ...prev].slice(0, 120));
   };
 
-  const handleSaveAndTestGeminiKey = async () => {
+  const handleManageGeminiKeyPool = async (
+    action: 'ADD_KEYS' | 'REPLACE_KEYS' | 'TEST_ALL_KEYS'
+  ) => {
     setTestingGemini(true);
     setGeminiTestFeedback(null);
     setGoogleVerifyError(null);
     try {
       const candidate = geminiKeyInput.trim();
+      if ((action === 'ADD_KEYS' || action === 'REPLACE_KEYS') && !candidate) {
+        throw new Error(UI_CONFIG.dataAudit.googleApi.keyPlaceholder);
+      }
       const res = await fetch('/api/audit/google-verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'TEST_CONNECTION',
-          apiKey: candidate || undefined,
+          action,
+          apiKeys: candidate || undefined,
           preferredModel:
             selectedGeminiModel && selectedGeminiModel !== 'AUTO' ? selectedGeminiModel : undefined,
         }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
+        readyCount?: number;
+        totalCount?: number;
         keyPreview?: string;
         maskedKey?: string;
         activeModel?: string;
         selectedModel?: string;
         availableModels?: string[];
+        slots?: GeminiConfigStatus['poolSlots'];
         message?: string;
         error?: string;
         detail?: string;
       };
-      if (!res.ok || !data.ok) {
+      if (!res.ok) {
         const errMsg = data.detail || data.error || UI_CONFIG.errors.genericError;
         setGeminiTestFeedback({ ok: false, message: errMsg });
         throw new Error(errMsg);
       }
-      setGeminiKeyInput('');
-      const nextAvailable = data.availableModels || [];
+      if (action === 'ADD_KEYS' || action === 'REPLACE_KEYS') {
+        setGeminiKeyInput('');
+      }
+      const nextAvailable = data.availableModels || availableGeminiModels;
       setAvailableGeminiModels(nextAvailable);
+      const nextSlots = data.slots || [];
       const nextConfig: GeminiConfigStatus = {
-        hasSavedKey: true,
-        hasKey: true,
+        hasSavedKey: (data.totalCount ?? nextSlots.length) > 0,
+        hasKey: (data.totalCount ?? nextSlots.length) > 0,
         keyPreview: data.keyPreview || data.maskedKey || null,
         maskedKey: data.maskedKey || data.keyPreview || null,
         source: 'DB',
         preferredModel: data.activeModel || data.selectedModel || 'gemini-3.5-flash-lite',
         availableModels: nextAvailable,
+        totalKeys: data.totalCount ?? nextSlots.length,
+        readyKeys: data.readyCount ?? nextSlots.filter((s) => s.status === 'READY').length,
+        poolSlots: nextSlots,
       };
       setGeminiConfig(nextConfig);
-      const okMsg = data.message || 'Kết nối Google API thành công.';
-      setGeminiTestFeedback({ ok: true, message: okMsg });
-      appendGoogleLogs([`[KIỂM TRA KEY] ${okMsg}`]);
-      onNotify('success', okMsg);
+      const summaryMsg = data.message || 'Đã kiểm tra sức khỏe bể khóa Google API.';
+      setGeminiTestFeedback({ ok: Boolean(data.ok), message: summaryMsg });
+      appendGoogleLogs([`[BỂ KHÓA] ${summaryMsg}`]);
+      onNotify(data.ok ? 'success' : 'error', summaryMsg);
     } catch (err) {
       const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
       setGeminiTestFeedback({ ok: false, message: msg });
-      appendGoogleLogs([`[LỖI KEY] ${msg}`]);
+      appendGoogleLogs([`[LỖI BỂ KHÓA] ${msg}`]);
       onNotify('error', msg);
     } finally {
       setTestingGemini(false);
@@ -579,15 +593,17 @@ export function LiveGmailsExportTab({
     });
 
     const candidateKey = geminiKeyInput.trim();
+    const batchLimitPerTick = (geminiConfig?.readyKeys ?? 0) >= 2 ? 36 : 20;
+    const interBatchDelayMs = (geminiConfig?.readyKeys ?? 0) >= 2 ? 300 : 1200;
     appendGoogleLogs([
       `[BẮT ĐẦU] Kiểm chứng ${totalToCheck} dòng (Web Search Grounding: ${
         enableGoogleWebSearch ? 'BẬT' : 'TẮT'
-      }).`,
+      } | Cỡ lô song song: ${batchLimitPerTick} dòng/nhịp).`,
     ]);
 
     try {
       while (!googleVerifyStopRef.current) {
-        const nextSliceIds = queueIds ? queueIds.splice(0, 20) : undefined;
+        const nextSliceIds = queueIds ? queueIds.splice(0, batchLimitPerTick) : undefined;
         if (queueIds && (!nextSliceIds || nextSliceIds.length === 0)) {
           break;
         }
@@ -603,7 +619,7 @@ export function LiveGmailsExportTab({
                 ? selectedGeminiModel
                 : undefined,
             ids: nextSliceIds,
-            limit: 20,
+            limit: batchLimitPerTick,
             enableWebSearch: enableGoogleWebSearch,
             fallbackNoSearch: useNoSearchFallback,
           }),
@@ -614,6 +630,19 @@ export function LiveGmailsExportTab({
         };
         if (!res.ok) {
           throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+        }
+
+        if (data.poolSlots && data.poolSlots.length > 0) {
+          setGeminiConfig((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  poolSlots: data.poolSlots || prev.poolSlots,
+                  readyKeys: data.readyKeysCount ?? prev.readyKeys,
+                  totalKeys: data.totalKeysCount ?? prev.totalKeys,
+                }
+              : prev
+          );
         }
 
         if (data.logs && data.logs.length > 0) {
@@ -689,11 +718,11 @@ export function LiveGmailsExportTab({
           break;
         }
 
-        // Throttle 1200ms between micro-batches to respect Google AI Studio free-tier RPM
-        await new Promise((r) => setTimeout(r, 1200));
+        // Adaptive pacing based on healthy key count in pool
+        await new Promise((r) => setTimeout(r, interBatchDelayMs));
       }
 
-      if (candidateKey && candidateKey.startsWith('AIza')) {
+      if (candidateKey && (candidateKey.startsWith('AIza') || candidateKey.startsWith('AQ.'))) {
         setGeminiKeyInput('');
       }
       const finishMsg = googleVerifyStopRef.current
@@ -1473,7 +1502,7 @@ export function LiveGmailsExportTab({
               </button>
             </div>
 
-            {/* Google Gemini API Configuration Bar */}
+            {/* Google Gemini API Multi-Key Pool Configuration Bar */}
             <div className="rounded-lg border border-blue-200 bg-white p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#0F172A]">
@@ -1481,59 +1510,107 @@ export function LiveGmailsExportTab({
                 </span>
                 <span
                   className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                    geminiConfig?.hasSavedKey || geminiConfig?.hasKey
+                    (geminiConfig?.readyKeys ?? 0) > 0
                       ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                      : 'border-amber-200 bg-amber-50 text-amber-900'
+                      : geminiConfig?.hasSavedKey || geminiConfig?.hasKey
+                        ? 'border-amber-200 bg-amber-50 text-amber-900'
+                        : 'border-rose-200 bg-rose-50 text-rose-800'
                   }`}
                 >
-                  {geminiConfig?.hasSavedKey || geminiConfig?.hasKey
-                    ? `${UI_CONFIG.dataAudit.googleApi.connectedBadge} (${
-                        geminiConfig.keyPreview || geminiConfig.maskedKey
-                      } | ${geminiConfig.preferredModel})`
+                  {geminiConfig?.totalKeys
+                    ? `${UI_CONFIG.dataAudit.googleApi.connectedBadge}: ${geminiConfig.readyKeys}/${geminiConfig.totalKeys} ${UI_CONFIG.dataAudit.googleApi.poolStatusReady} | ${UI_CONFIG.dataAudit.googleApi.parallelSpeedPrefix} ${Math.min(3, Math.max(1, geminiConfig.readyKeys))}x (${geminiConfig.preferredModel})`
                     : UI_CONFIG.dataAudit.googleApi.notConfiguredBadge}
                 </span>
               </div>
 
-              <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-                <input
-                  type="password"
+              <div className="mt-2.5 flex flex-col gap-2">
+                <textarea
+                  rows={3}
                   autoComplete="off"
                   value={geminiKeyInput}
                   onChange={(e) => setGeminiKeyInput(e.target.value)}
                   placeholder={
-                    geminiConfig?.hasSavedKey && (geminiConfig.keyPreview || geminiConfig.maskedKey)
-                      ? `${UI_CONFIG.dataAudit.googleApi.savedKeyPlaceholderPrefix}${
-                          geminiConfig.keyPreview || geminiConfig.maskedKey
-                        }${UI_CONFIG.dataAudit.googleApi.savedKeyPlaceholderSuffix}`
+                    (geminiConfig?.totalKeys ?? 0) > 0
+                      ? `${UI_CONFIG.dataAudit.googleApi.poolLoadedPlaceholderPrefix}${geminiConfig?.totalKeys}${UI_CONFIG.dataAudit.googleApi.poolLoadedPlaceholderSuffix}`
                       : UI_CONFIG.dataAudit.googleApi.keyPlaceholder
                   }
-                  className="min-h-[42px] min-w-0 flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:min-w-[240px] sm:text-sm"
+                  className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 font-mono text-xs text-[#0F172A]"
                 />
-                <select
-                  aria-label={UI_CONFIG.dataAudit.googleApi.modelSelectLabel}
-                  value={selectedGeminiModel}
-                  disabled={testingGemini || verifyingWithGoogle}
-                  onChange={(e) => setSelectedGeminiModel(e.target.value)}
-                  className="min-h-[42px] max-w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] disabled:opacity-50 sm:max-w-[300px] sm:text-sm"
-                >
-                  <option value="AUTO">{UI_CONFIG.dataAudit.googleApi.autoModelOption}</option>
-                  {availableGeminiModels.map((modelName) => (
-                    <option key={modelName} value={modelName}>
-                      {modelName}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={testingGemini || verifyingWithGoogle}
-                  onClick={() => void handleSaveAndTestGeminiKey()}
-                  className="min-h-[42px] shrink-0 rounded-lg border border-[#1D4ED8] bg-[#1D4ED8] px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {testingGemini
-                    ? UI_CONFIG.dataAudit.googleApi.testingBtn
-                    : UI_CONFIG.dataAudit.googleApi.saveTestBtn}
-                </button>
+                <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+                  <select
+                    aria-label={UI_CONFIG.dataAudit.googleApi.modelSelectLabel}
+                    value={selectedGeminiModel}
+                    disabled={testingGemini || verifyingWithGoogle}
+                    onChange={(e) => setSelectedGeminiModel(e.target.value)}
+                    className="min-h-[40px] max-w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs text-[#0F172A] disabled:opacity-50 sm:max-w-[300px]"
+                  >
+                    <option value="AUTO">{UI_CONFIG.dataAudit.googleApi.autoModelOption}</option>
+                    {availableGeminiModels.map((modelName) => (
+                      <option key={modelName} value={modelName}>
+                        {modelName}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={testingGemini || verifyingWithGoogle || !geminiKeyInput.trim()}
+                    onClick={() => void handleManageGeminiKeyPool('ADD_KEYS')}
+                    className="min-h-[40px] shrink-0 rounded-lg border border-[#1D4ED8] bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {UI_CONFIG.dataAudit.googleApi.addKeysBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingGemini || verifyingWithGoogle || !geminiKeyInput.trim()}
+                    onClick={() => void handleManageGeminiKeyPool('REPLACE_KEYS')}
+                    className="min-h-[40px] shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    {UI_CONFIG.dataAudit.googleApi.replaceKeysBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingGemini || verifyingWithGoogle}
+                    onClick={() => void handleManageGeminiKeyPool('TEST_ALL_KEYS')}
+                    className="min-h-[40px] shrink-0 rounded-lg border border-[#0F172A] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {testingGemini
+                      ? UI_CONFIG.dataAudit.googleApi.testingBtn
+                      : `${UI_CONFIG.dataAudit.googleApi.testAllKeysBtn} (${geminiConfig?.totalKeys ?? 0})`}
+                  </button>
+                </div>
               </div>
+
+              {(geminiConfig?.poolSlots?.length ?? 0) > 0 && (
+                <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {geminiConfig?.poolSlots.map((slot) => {
+                    const slotCls =
+                      slot.status === 'READY'
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                        : slot.status === 'COOLDOWN_429'
+                          ? 'border-amber-200 bg-amber-50 text-amber-900'
+                          : 'border-rose-200 bg-rose-50 text-rose-900';
+                    const slotStatusText =
+                      slot.status === 'READY'
+                        ? UI_CONFIG.dataAudit.googleApi.poolStatusReady
+                        : slot.status === 'COOLDOWN_429'
+                          ? `${UI_CONFIG.dataAudit.googleApi.poolStatusCooldown} ${slot.cooldownRemainingSec}s`
+                          : UI_CONFIG.dataAudit.googleApi.poolStatusInvalid;
+                    return (
+                      <div key={`${slot.index}-${slot.maskedKey}`} className={`rounded-md border px-2.5 py-1.5 text-[11px] ${slotCls}`}>
+                        <div className="font-semibold">
+                          Key #{slot.index} ({slot.maskedKey}): {slotStatusText}
+                        </div>
+                        <div className="mt-0.5 text-[10px] opacity-90">
+                          {slot.transport} | Model: {slot.activeModel || 'AUTO'} | Đã xử lý: {slot.totalRequests} req
+                        </div>
+                        {slot.status === 'INVALID_AUTH' && slot.lastError && (
+                          <div className="mt-0.5 text-[10px] font-medium">{slot.lastError}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {geminiTestFeedback && (
                 <div
@@ -1547,16 +1624,21 @@ export function LiveGmailsExportTab({
                 </div>
               )}
 
-              <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={enableGoogleWebSearch}
-                  disabled={verifyingWithGoogle}
-                  onChange={(e) => setEnableGoogleWebSearch(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300"
-                />
-                <span>{UI_CONFIG.dataAudit.googleApi.webSearchToggleLabel}</span>
-              </label>
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={enableGoogleWebSearch}
+                    disabled={verifyingWithGoogle}
+                    onChange={(e) => setEnableGoogleWebSearch(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                  <span>{UI_CONFIG.dataAudit.googleApi.webSearchToggleLabel}</span>
+                </label>
+                <span className="text-[11px] text-slate-500">
+                  {UI_CONFIG.dataAudit.googleApi.autoAuditHint}
+                </span>
+              </div>
             </div>
 
             {auditResultNote && (

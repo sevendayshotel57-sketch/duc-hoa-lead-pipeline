@@ -84,6 +84,7 @@ export function DirectoryHarvestTab({
   const [contactFirstCrawl, setContactFirstCrawl] = useState(true);
   const [retryingDeadDns, setRetryingDeadDns] = useState(false);
   const [skipVerification, setSkipVerification] = useState(false);
+  const [autoGeminiAudit, setAutoGeminiAudit] = useState(false);
   const [turboStatus, setTurboStatus] = useState<TurboEngineStatus | null>(null);
   const [turboActiveMode, setTurboActiveMode] = useState(false);
 
@@ -540,6 +541,7 @@ export function DirectoryHarvestTab({
           earlyExitOnEmail,
           contactFirstCrawl,
           skipVerification,
+          autoGeminiAudit,
           deepFetchTvvnDetail,
           allowTvvnCfBridge: true,
           cddnScanSitemap,
@@ -597,6 +599,7 @@ export function DirectoryHarvestTab({
           earlyExitOnEmail,
           contactFirstCrawl,
           skipVerification,
+          autoGeminiAudit,
         }),
       });
       const data = (await res.json()) as {
@@ -1320,6 +1323,17 @@ export function DirectoryHarvestTab({
                 className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
               />
               <span>{UI_CONFIG.harvest.turbo.skipVerifyLabel}</span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50/40 p-2.5 text-xs text-[#0F172A] sm:col-span-3">
+              <input
+                type="checkbox"
+                checked={autoGeminiAudit}
+                disabled={running}
+                onChange={(e) => setAutoGeminiAudit(e.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
+              />
+              <span>{UI_CONFIG.harvest.turbo.autoGeminiAuditLabel}</span>
             </label>
           </div>
         </div>

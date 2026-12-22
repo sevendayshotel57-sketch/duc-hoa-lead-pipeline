@@ -24,6 +24,7 @@ export async function POST(request: NextRequest) {
       earlyExitOnEmail?: boolean;
       contactFirstCrawl?: boolean;
       skipVerification?: boolean;
+      autoGeminiAudit?: boolean;
       deepFetchTvvnDetail?: boolean;
       allowTvvnCfBridge?: boolean;
       cddnScanSitemap?: boolean;
@@ -64,6 +65,7 @@ export async function POST(request: NextRequest) {
       earlyExitOnEmail: body.earlyExitOnEmail,
       contactFirstCrawl: body.contactFirstCrawl,
       skipVerification: body.skipVerification,
+      autoGeminiAudit: Boolean(body.autoGeminiAudit),
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,
       allowTvvnCfBridge,
       cddnScanSitemap: body.cddnScanSitemap,

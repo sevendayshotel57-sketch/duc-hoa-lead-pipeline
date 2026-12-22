@@ -17,8 +17,15 @@ import {
   OGOV_CAT_PREFIX,
   OGOV_REGION_PREFIX,
   ONLINEGOV_PRIORITY_PROVINCES,
+  sortOnlineGovCategoryCodes,
+  sortOnlineGovRegionCodes,
   streamHarvestOnlineGovForTurbo,
 } from '@/services/onlinegov.service';
+import {
+  getGlobalGeminiKeyPoolManager,
+  loadGeminiKeyPool,
+  verifyAuditBatchWithGoogle,
+} from '@/services/google-ai-audit.service';
 import {
   streamHarvestTrangVang247ForTurbo,
   type TurboDiscoveredDirectEmail,
@@ -56,6 +63,7 @@ export interface TurboStartInput {
   earlyExitOnEmail?: boolean;
   contactFirstCrawl?: boolean;
   skipVerification?: boolean;
+  autoGeminiAudit?: boolean;
   deepFetchTvvnDetail?: boolean;
   allowTvvnCfBridge?: boolean;
   cddnScanSitemap?: boolean;
@@ -265,14 +273,16 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       if (srcRegions.length === 0 && regions.length > 0) {
         srcRegions = mapSelectedProvincesAcrossSources(regions, 'ONLINEGOV');
       }
-      const effRegions =
-        srcRegions.length > 0 ? srcRegions : [`${OGOV_REGION_PREFIX}79`];
+      const effRegions = sortOnlineGovRegionCodes(
+        srcRegions.length > 0 ? srcRegions : [`${OGOV_REGION_PREFIX}79`]
+      );
       let srcCats = categories.filter((c) => c.startsWith(OGOV_CAT_PREFIX));
       if (srcCats.length === 0) {
         srcCats = [`${OGOV_CAT_PREFIX}website-banhang`];
       }
-      for (const r of effRegions) {
-        for (const c of srcCats) {
+      const sortedCats = sortOnlineGovCategoryCodes(srcCats);
+      for (const c of sortedCats) {
+        for (const r of effRegions) {
           ogovCombos.push({
             source: 'ONLINEGOV',
             provinceSlug: r,
@@ -446,6 +456,8 @@ interface TurboRuntimeState {
   tv247CooldownMessage: string | null;
   earlyExitOnEmail: boolean;
   skipVerification: boolean;
+  autoGeminiAudit: boolean;
+  autoGeminiAuditedCount: number;
   currentScopeLabel: string;
   totalCombinations: number;
   completedCombinations: number;
@@ -494,6 +506,8 @@ function createEmptyState(): TurboRuntimeState {
     tv247CooldownMessage: null,
     earlyExitOnEmail: true,
     skipVerification: false,
+    autoGeminiAudit: false,
+    autoGeminiAuditedCount: 0,
     currentScopeLabel: 'Sẵn sàng',
     totalCombinations: 0,
     completedCombinations: 0,
@@ -594,6 +608,8 @@ export function getTurboEngineStatus(): TurboEngineStatus {
     tv247CooldownMessage: rt.tv247CooldownMessage,
     earlyExitOnEmail: rt.earlyExitOnEmail,
     skipVerification: rt.skipVerification,
+    autoGeminiAudit: rt.autoGeminiAudit,
+    autoGeminiAuditedCount: rt.autoGeminiAuditedCount,
     currentScopeLabel: rt.currentScopeLabel,
     totalCombinations: rt.totalCombinations,
     completedCombinations: rt.completedCombinations,
@@ -723,6 +739,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   const earlyExitOnEmail = input.earlyExitOnEmail !== false;
   const contactFirstCrawl = input.contactFirstCrawl !== false;
   const skipVerification = Boolean(input.skipVerification);
+  const autoGeminiAudit = Boolean(input.autoGeminiAudit);
   const useChrome9222 = input.useChrome9222 === true;
   const maxPages = Math.max(1, Math.min(200, input.maxPages ?? 5));
 
@@ -762,6 +779,8 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
     tv247CooldownMessage: null,
     earlyExitOnEmail,
     skipVerification,
+    autoGeminiAudit,
+    autoGeminiAuditedCount: 0,
     currentScopeLabel:
       mode === 'PENDING_ONLY'
         ? 'Cào Website đang chờ (PENDING)'
@@ -1017,8 +1036,10 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   rt.runPromise = (async () => {
     let activeComboController: AbortController | null = null;
     let lane3SweepTimer: NodeJS.Timeout | null = null;
+    let autoGeminiTimer: NodeJS.Timeout | null = null;
     let heartbeatTimer: NodeJS.Timeout | null = null;
     let sweepBusy = false;
+    let autoGeminiBusy = false;
 
     const runLane3UnverifiedSweep = async () => {
       if (!verifierPool || sweepBusy || controller.signal.aborted || rt.state !== 'RUNNING') {
@@ -1065,6 +1086,48 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       lane3SweepTimer = setInterval(() => {
         void runLane3UnverifiedSweep();
       }, 4000);
+    }
+
+    if (autoGeminiAudit) {
+      const poolInfo = await loadGeminiKeyPool().catch(() => null);
+      if (poolInfo && poolInfo.keys.length > 0 && getGlobalGeminiKeyPoolManager().getReadyCount() > 0) {
+        appendTurboLog(
+          rt,
+          formatTimeLog(
+            `[BỂ KHÓA GEMINI] Đã bật hậu kiểm tự động email nghi vấn nền (${poolInfo.keys.length} khóa).`
+          )
+        );
+        autoGeminiTimer = setInterval(() => {
+          if (autoGeminiBusy || controller.signal.aborted || rt.state !== 'RUNNING') return;
+          const vStats = verifierPool?.getStats();
+          if (vStats && vStats.laneAPending + vStats.laneBPending >= 40) return;
+          if (getGlobalGeminiKeyPoolManager().getReadyCount() === 0) return;
+          autoGeminiBusy = true;
+          void verifyAuditBatchWithGoogle({
+            limit: 15,
+            enableWebSearch: false,
+            fallbackNoSearch: true,
+          })
+            .then((res) => {
+              if (res.processedCount > 0) {
+                rt.autoGeminiAuditedCount += res.processedCount;
+                diagnosticLogger.log({
+                  level: 'INFO',
+                  lane: 'LANE3_SMTP',
+                  source: 'GEMINI_POOL',
+                  code: 'AUTO_GEMINI_AUDIT',
+                  message: `Hậu kiểm nền Gemini: +${res.processedCount} email (Khớp ${res.verifiedOkCount}, Rác ${res.confirmedJunkCount}, Còn chờ ${res.remainingNeedsCheck}).`,
+                });
+              }
+            })
+            .catch(() => {
+              // Non-fatal background audit failure; never slows Lane 1 / Lane 2
+            })
+            .finally(() => {
+              autoGeminiBusy = false;
+            });
+        }, 12000);
+      }
     }
 
     heartbeatTimer = setInterval(() => {
@@ -1366,6 +1429,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       }
     } finally {
       if (lane3SweepTimer) clearInterval(lane3SweepTimer);
+      if (autoGeminiTimer) clearInterval(autoGeminiTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       rt.lane1.active = false;
       crawlWriter.dispose();

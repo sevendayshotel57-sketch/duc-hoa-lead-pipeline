@@ -2,8 +2,17 @@ import * as cheerio from 'cheerio';
 import { prisma } from '@/lib/prisma';
 import { fastFetchHtml, formatTimeLog, sleep } from '@/lib/async-queue';
 import { scanDatabaseMismatches } from '@/services/data-audit.service';
+import type {
+  GeminiConfigStatus,
+  GeminiKeySlotStatus,
+  GeminiKeyTransport,
+  GeminiPoolTestResult,
+  GoogleVerifyBatchResult,
+} from '@/types/tv247';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const VERTEX_EXPRESS_API_BASE =
+  'https://aiplatform.googleapis.com/v1beta1/publishers/google/models';
 
 export const DEFAULT_PREFERRED_MODEL = 'gemini-3.5-flash-lite';
 
@@ -18,12 +27,25 @@ export const GEMINI_SEED_MODELS = [
   'gemini-flash-latest',
 ] as const;
 
+const VERTEX_EXPRESS_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+] as const;
+
 export const GEMINI_FALLBACK_MODELS = GEMINI_SEED_MODELS;
 
-const APP_KEY_GEMINI_API_KEY = 'gemini_api_key';
+export const APP_KEY_GEMINI_API_KEY = 'gemini_api_key';
+export const APP_KEY_GEMINI_API_KEY_POOL = 'gemini_api_key_pool';
 const APP_KEY_PREFERRED_MODEL = 'gemini_preferred_model';
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
 const NATIVE_SEARCH_COOLDOWN_MS = 30 * 60 * 1000;
+const KEY_RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
+
+export const AUTH_REJECT_GUIDANCE_VI =
+  'Khóa bị từ chối 401/403 - Nếu khóa tạo trên AI Studio bị hạn chế quyền, hãy mở Google Cloud Console > Credentials > API Restrictions đổi từ Gemini API sang Generative Language API';
 
 interface CachedModelsEntry {
   models: string[];
@@ -35,6 +57,323 @@ interface GeminiRuntimeState {
   retiredModels: Set<string>;
   lastVerifiedWorkingTextModel: string | null;
   nativeSearchToolCooldownUntil: number;
+  poolManager: GeminiKeyPoolManager;
+}
+
+interface KeySlotInternal {
+  index: number;
+  rawKey: string;
+  maskedKey: string;
+  status: 'READY' | 'COOLDOWN_429' | 'INVALID_AUTH';
+  transport: GeminiKeyTransport;
+  cooldownUntil: number;
+  activeModel: string | null;
+  inFlight: number;
+  totalRequests: number;
+  successCount: number;
+  rateLimitHits: number;
+  lastError?: string;
+}
+
+export function isValidGeminiApiKeyFormat(raw?: string | null): boolean {
+  if (!raw) return false;
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!cleaned) return false;
+  if (cleaned.includes('*') || cleaned.includes('\u2022')) return false;
+  if (!/^[\x21-\x7E]+$/.test(cleaned)) return false;
+  return /^(AIza[A-Za-z0-9_-]{25,}|AQ\.[A-Za-z0-9._-]{30,})$/.test(cleaned);
+}
+
+export const isValidRawGeminiApiKey = isValidGeminiApiKeyFormat;
+
+export function parseKeyPoolInput(rawText?: string | null): string[] {
+  if (!rawText) return [];
+  const parts = rawText.split(/[\r\n,;]+/);
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const part of parts) {
+    const cleaned = part.trim().replace(/^['"]+|['"]+$/g, '').trim();
+    if (!isValidGeminiApiKeyFormat(cleaned)) continue;
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    valid.push(cleaned);
+  }
+  return valid;
+}
+
+export function maskApiKey(key: string): string {
+  const clean = (key || '').trim();
+  if (clean.length <= 10) return '****';
+  if (clean.startsWith('AQ.')) {
+    return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
+  }
+  return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+}
+
+export const formatKeyPreview = maskApiKey;
+
+export class GeminiKeyPoolManager {
+  private slots: KeySlotInternal[] = [];
+  private cursor = 0;
+
+  syncKeys(rawKeys: string[]): void {
+    const cleanUnique = parseKeyPoolInput(rawKeys.join('\n'));
+    const existingByKey = new Map(this.slots.map((s) => [s.rawKey, s]));
+    this.slots = cleanUnique.map((rawKey, idx) => {
+      const prev = existingByKey.get(rawKey);
+      if (prev) {
+        prev.index = idx + 1;
+        prev.maskedKey = maskApiKey(rawKey);
+        return prev;
+      }
+      return {
+        index: idx + 1,
+        rawKey,
+        maskedKey: maskApiKey(rawKey),
+        status: 'READY',
+        transport: 'AI_STUDIO',
+        cooldownUntil: 0,
+        activeModel: null,
+        inFlight: 0,
+        totalRequests: 0,
+        successCount: 0,
+        rateLimitHits: 0,
+      };
+    });
+    if (this.cursor >= this.slots.length) {
+      this.cursor = 0;
+    }
+  }
+
+  private refreshCooldowns(now = Date.now()): void {
+    for (const s of this.slots) {
+      if (s.status === 'COOLDOWN_429' && s.cooldownUntil <= now) {
+        s.status = 'READY';
+        s.cooldownUntil = 0;
+      }
+    }
+  }
+
+  getSize(): number {
+    return this.slots.length;
+  }
+
+  getReadyCount(): number {
+    this.refreshCooldowns();
+    return this.slots.filter((s) => s.status === 'READY').length;
+  }
+
+  getAliveCount(): number {
+    this.refreshCooldowns();
+    return this.slots.filter((s) => s.status !== 'INVALID_AUTH').length;
+  }
+
+  getShortestCooldownSeconds(): number {
+    this.refreshCooldowns();
+    const cooling = this.slots
+      .filter((s) => s.status === 'COOLDOWN_429' && s.cooldownUntil > Date.now())
+      .map((s) => Math.max(1, Math.ceil((s.cooldownUntil - Date.now()) / 1000)));
+    if (cooling.length === 0) return 15;
+    return Math.min(...cooling);
+  }
+
+  markCooldown429(rawKey: string, durationMs = KEY_RATE_LIMIT_COOLDOWN_MS, note?: string): void {
+    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    if (!slot) return;
+    slot.status = 'COOLDOWN_429';
+    slot.cooldownUntil = Date.now() + durationMs;
+    slot.rateLimitHits += 1;
+    if (note) slot.lastError = note.slice(0, 220);
+  }
+
+  markInvalidAuth(rawKey: string, note?: string): void {
+    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    if (!slot) return;
+    slot.status = 'INVALID_AUTH';
+    slot.cooldownUntil = 0;
+    slot.lastError = (note || AUTH_REJECT_GUIDANCE_VI).slice(0, 260);
+  }
+
+  markReady(rawKey: string, transport?: GeminiKeyTransport, activeModel?: string | null): void {
+    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    if (!slot) return;
+    slot.status = 'READY';
+    slot.cooldownUntil = 0;
+    slot.lastError = undefined;
+    if (transport) slot.transport = transport;
+    if (activeModel) slot.activeModel = activeModel;
+  }
+
+  getSlotByKey(rawKey: string): KeySlotInternal | undefined {
+    return this.slots.find((s) => s.rawKey === rawKey);
+  }
+
+  acquireReadySlot(excludeRawKeys?: Set<string>): KeySlotInternal | null {
+    this.refreshCooldowns();
+    const n = this.slots.length;
+    if (n === 0) return null;
+
+    let bestSlot: KeySlotInternal | null = null;
+    let bestInFlight = Infinity;
+    let bestOffset = -1;
+
+    for (let offset = 0; offset < n; offset += 1) {
+      const idx = (this.cursor + offset) % n;
+      const slot = this.slots[idx];
+      if (slot.status !== 'READY') continue;
+      if (excludeRawKeys && excludeRawKeys.has(slot.rawKey)) continue;
+      if (slot.inFlight < bestInFlight) {
+        bestInFlight = slot.inFlight;
+        bestSlot = slot;
+        bestOffset = idx;
+      }
+    }
+
+    if (bestSlot) {
+      this.cursor = (bestOffset + 1) % n;
+      bestSlot.inFlight += 1;
+      bestSlot.totalRequests += 1;
+    }
+    return bestSlot;
+  }
+
+  releaseSlot(
+    rawKey: string,
+    outcome: {
+      ok?: boolean;
+      rateLimited?: boolean;
+      invalidAuth?: boolean;
+      transport?: GeminiKeyTransport;
+      activeModel?: string | null;
+      errorNote?: string;
+    }
+  ): void {
+    const slot = this.slots.find((s) => s.rawKey === rawKey);
+    if (!slot) return;
+    slot.inFlight = Math.max(0, slot.inFlight - 1);
+    if (outcome.transport) slot.transport = outcome.transport;
+    if (outcome.activeModel) slot.activeModel = outcome.activeModel;
+    if (outcome.ok) {
+      slot.successCount += 1;
+      slot.status = 'READY';
+      slot.cooldownUntil = 0;
+      slot.lastError = undefined;
+    } else if (outcome.invalidAuth) {
+      slot.status = 'INVALID_AUTH';
+      slot.cooldownUntil = 0;
+      slot.lastError = (outcome.errorNote || AUTH_REJECT_GUIDANCE_VI).slice(0, 260);
+    } else if (outcome.rateLimited) {
+      slot.status = 'COOLDOWN_429';
+      slot.cooldownUntil = Date.now() + KEY_RATE_LIMIT_COOLDOWN_MS;
+      slot.rateLimitHits += 1;
+      if (outcome.errorNote) slot.lastError = outcome.errorNote.slice(0, 220);
+    } else if (outcome.errorNote) {
+      slot.lastError = outcome.errorNote.slice(0, 220);
+    }
+  }
+
+  async executeWithFailover<T>(
+    fn: (slot: {
+      index: number;
+      rawKey: string;
+      maskedKey: string;
+      transport: GeminiKeyTransport;
+      activeModel: string | null;
+    }) => Promise<T>
+  ): Promise<{
+    result: T;
+    usedMaskedKey: string;
+    usedIndex: number;
+    transport: GeminiKeyTransport;
+  }> {
+    const tried = new Set<string>();
+    let lastErr: unknown = null;
+    let sawRateLimit = false;
+    let sawAuthError = false;
+
+    while (tried.size < Math.max(1, this.slots.length)) {
+      const slot = this.acquireReadySlot(tried);
+      if (!slot) break;
+      tried.add(slot.rawKey);
+
+      try {
+        const result = await fn({
+          index: slot.index,
+          rawKey: slot.rawKey,
+          maskedKey: slot.maskedKey,
+          transport: slot.transport,
+          activeModel: slot.activeModel,
+        });
+        this.releaseSlot(slot.rawKey, { ok: true });
+        return {
+          result,
+          usedMaskedKey: slot.maskedKey,
+          usedIndex: slot.index,
+          transport: slot.transport,
+        };
+      } catch (err) {
+        lastErr = err;
+        const status = err instanceof GeminiHttpError ? err.status : 0;
+        const detail = err instanceof Error ? err.message : String(err);
+        if (status === 429) {
+          sawRateLimit = true;
+          this.releaseSlot(slot.rawKey, {
+            rateLimited: true,
+            errorNote: 'HTTP 429 chạm hạn mức RPM - tự động chuyển khóa kế tiếp',
+          });
+          continue;
+        }
+        if (status === 401 || status === 403) {
+          sawAuthError = true;
+          this.releaseSlot(slot.rawKey, {
+            invalidAuth: true,
+            errorNote: AUTH_REJECT_GUIDANCE_VI,
+          });
+          continue;
+        }
+        this.releaseSlot(slot.rawKey, { ok: false, errorNote: detail });
+        throw err;
+      }
+    }
+
+    if (sawRateLimit || (this.getAliveCount() > 0 && this.getReadyCount() === 0)) {
+      throw new GeminiHttpError(
+        429,
+        `Tất cả khóa sống trong bể đang hồi hạn mức (${this.getShortestCooldownSeconds()}s).`
+      );
+    }
+    if (sawAuthError || (this.slots.length > 0 && this.getAliveCount() === 0)) {
+      throw new GeminiHttpError(401, AUTH_REJECT_GUIDANCE_VI);
+    }
+    throw lastErr instanceof Error
+      ? lastErr
+      : new GeminiHttpError(500, 'Không có khóa Gemini khả dụng trong bể.');
+  }
+
+  getSnapshots(): GeminiKeySlotStatus[] {
+    this.refreshCooldowns();
+    const now = Date.now();
+    return this.slots.map((s) => ({
+      index: s.index,
+      maskedKey: s.maskedKey,
+      status: s.status,
+      transport: s.transport,
+      cooldownUntil: s.cooldownUntil,
+      cooldownRemainingSec:
+        s.status === 'COOLDOWN_429' && s.cooldownUntil > now
+          ? Math.max(1, Math.ceil((s.cooldownUntil - now) / 1000))
+          : 0,
+      activeModel: s.activeModel,
+      totalRequests: s.totalRequests,
+      successCount: s.successCount,
+      rateLimitHits: s.rateLimitHits,
+      ...(s.lastError ? { lastError: s.lastError } : {}),
+    }));
+  }
+
+  getRawKeysReadOnly(): string[] {
+    return this.slots.map((s) => s.rawKey);
+  }
 }
 
 const globalForGeminiCache = globalThis as unknown as {
@@ -48,9 +387,14 @@ function getRuntimeState(): GeminiRuntimeState {
       retiredModels: new Set(),
       lastVerifiedWorkingTextModel: null,
       nativeSearchToolCooldownUntil: 0,
+      poolManager: new GeminiKeyPoolManager(),
     };
   }
   return globalForGeminiCache.__tv247GeminiRuntimeState;
+}
+
+export function getGlobalGeminiKeyPoolManager(): GeminiKeyPoolManager {
+  return getRuntimeState().poolManager;
 }
 
 function getModelsCache(): Map<string, CachedModelsEntry> {
@@ -114,9 +458,6 @@ export function rankGeminiModelScore(modelName: string): number {
   return 1000;
 }
 
-/**
- * Scans all "models/gemini-..." mentions in Google's 404/deprecation message and returns the first valid replacement.
- */
 export function extractSuggestedModelFromError(
   errorText: string,
   failedModel?: string
@@ -136,27 +477,6 @@ export function extractSuggestedModelFromError(
   return null;
 }
 
-export interface GeminiConfigStatus {
-  hasSavedKey: boolean;
-  hasKey: boolean;
-  keyPreview: string | null;
-  maskedKey: string | null;
-  source: 'DB' | 'ENV' | 'NONE';
-  preferredModel: string;
-  availableModels: string[];
-}
-
-export interface GeminiTestConnectionResult {
-  ok: boolean;
-  activeModel: string;
-  selectedModel: string;
-  groundingSupported: boolean;
-  availableModels: string[];
-  keyPreview: string;
-  maskedKey: string;
-  message: string;
-}
-
 export interface GoogleAuditItemOutcome {
   id: string;
   email: string;
@@ -165,42 +485,6 @@ export interface GoogleAuditItemOutcome {
   suggestedCompany: string | null;
   auditNote: string;
   usedWebSearch: boolean;
-}
-
-export interface GoogleVerifyBatchResult {
-  ok: boolean;
-  rateLimited: boolean;
-  retryAfterSeconds: number;
-  partialProcessed: number;
-  processedCount: number;
-  verifiedOkCount: number;
-  suggestRenameCount: number;
-  confirmedJunkCount: number;
-  remainingNeedsCheck: number;
-  usedModel: string;
-  usedGroundingFallback: boolean;
-  results: GoogleAuditItemOutcome[];
-  logs: string[];
-}
-
-export function formatKeyPreview(key: string): string {
-  const clean = key.trim();
-  if (clean.length <= 8) return '****';
-  return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
-}
-
-/**
- * Validates that a user-supplied string is a genuine Google AI Studio API Key:
- * printable ASCII only, starts with "AIza", >= 30 chars, and contains NO masked dots or asterisks.
- */
-export function isValidRawGeminiApiKey(candidate?: string | null): boolean {
-  if (!candidate) return false;
-  const trimmed = candidate.trim();
-  if (trimmed.length < 30) return false;
-  if (!trimmed.startsWith('AIza')) return false;
-  if (trimmed.includes('*') || trimmed.includes('\u2022')) return false;
-  if (!/^[\x21-\x7E]+$/.test(trimmed)) return false;
-  return true;
 }
 
 async function resolveCleanPreferredModel(rawStored?: string | null): Promise<string> {
@@ -220,72 +504,173 @@ async function resolveCleanPreferredModel(rawStored?: string | null): Promise<st
 }
 
 /**
+ * Loads and deduplicates the Gemini API key pool from:
+ * 1) AppSetting (gemini_api_key_pool JSON array + legacy gemini_api_key)
+ * 2) process.env.GEMINI_API_KEYS (comma/newline separated)
+ * 3) process.env.GEMINI_API_KEY / process.env.GOOGLE_API_KEY
+ */
+export async function loadGeminiKeyPool(): Promise<{
+  keys: string[];
+  source: 'DB' | 'ENV' | 'BOTH' | 'NONE';
+  preferredModel: string;
+}> {
+  const settings = await prisma.appSetting.findMany({
+    where: {
+      key: {
+        in: [APP_KEY_GEMINI_API_KEY_POOL, APP_KEY_GEMINI_API_KEY, APP_KEY_PREFERRED_MODEL],
+      },
+    },
+  });
+  const byKey = new Map(settings.map((s) => [s.key, s.value]));
+
+  const dbKeys: string[] = [];
+  const rawPoolJson = byKey.get(APP_KEY_GEMINI_API_KEY_POOL);
+  if (rawPoolJson) {
+    try {
+      const parsed = JSON.parse(rawPoolJson) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && isValidGeminiApiKeyFormat(item)) {
+            dbKeys.push(item.trim().replace(/^['"]+|['"]+$/g, '').trim());
+          }
+        }
+      }
+    } catch {
+      dbKeys.push(...parseKeyPoolInput(rawPoolJson));
+    }
+  }
+  const legacyDbKey = byKey.get(APP_KEY_GEMINI_API_KEY);
+  if (legacyDbKey && isValidGeminiApiKeyFormat(legacyDbKey)) {
+    dbKeys.push(legacyDbKey.trim().replace(/^['"]+|['"]+$/g, '').trim());
+  }
+
+  const envKeys = [
+    ...parseKeyPoolInput(process.env.GEMINI_API_KEYS),
+    ...parseKeyPoolInput(process.env.GEMINI_API_KEY),
+    ...parseKeyPoolInput(process.env.GOOGLE_API_KEY),
+  ];
+
+  const mergedSeen = new Set<string>();
+  const merged: string[] = [];
+  for (const k of [...dbKeys, ...envKeys]) {
+    if (!mergedSeen.has(k)) {
+      mergedSeen.add(k);
+      merged.push(k);
+    }
+  }
+
+  const hasDb = dbKeys.length > 0;
+  const hasEnv = envKeys.length > 0;
+  const source: 'DB' | 'ENV' | 'BOTH' | 'NONE' =
+    hasDb && hasEnv ? 'BOTH' : hasDb ? 'DB' : hasEnv ? 'ENV' : 'NONE';
+
+  const preferredModel = await resolveCleanPreferredModel(byKey.get(APP_KEY_PREFERRED_MODEL));
+  getRuntimeState().poolManager.syncKeys(merged);
+
+  return { keys: merged, source, preferredModel };
+}
+
+export async function saveGeminiKeyPool(
+  rawInput: string,
+  mode: 'ADD' | 'REPLACE' = 'ADD'
+): Promise<{ savedCount: number; addedCount: number; totalCount: number; maskedKeys: string[] }> {
+  const incoming = parseKeyPoolInput(rawInput);
+  if (incoming.length === 0) {
+    throw new Error(
+      'Không tìm thấy khóa Google Gemini API hợp lệ (chấp nhận định dạng mới AQ.Ab8... hoặc AIza...).'
+    );
+  }
+
+  const current = mode === 'ADD' ? (await loadGeminiKeyPool()).keys : [];
+  const mergedSeen = new Set<string>(current);
+  const merged = [...current];
+  let addedCount = 0;
+
+  for (const k of incoming) {
+    if (!mergedSeen.has(k)) {
+      mergedSeen.add(k);
+      merged.push(k);
+      addedCount += 1;
+    }
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.appSetting.upsert({
+      where: { key: APP_KEY_GEMINI_API_KEY_POOL },
+      update: { value: JSON.stringify(merged) },
+      create: { key: APP_KEY_GEMINI_API_KEY_POOL, value: JSON.stringify(merged) },
+    });
+    await tx.appSetting.upsert({
+      where: { key: APP_KEY_GEMINI_API_KEY },
+      update: { value: merged[0] },
+      create: { key: APP_KEY_GEMINI_API_KEY, value: merged[0] },
+    });
+  });
+
+  getRuntimeState().poolManager.syncKeys(merged);
+
+  return {
+    savedCount: incoming.length,
+    addedCount,
+    totalCount: merged.length,
+    maskedKeys: merged.map(maskApiKey),
+  };
+}
+
+/**
  * Safely resolves the effective Gemini API key.
  * NEVER overwrites the stored DB key if rawInputKey is empty or masked ("••••" / "*").
- * Automatically saves rawInputKey into AppSetting if valid.
  */
 export async function resolveValidGeminiApiKey(rawInputKey?: string | null): Promise<{
   apiKey: string | null;
   source: 'INPUT_SAVED' | 'DB' | 'ENV' | 'NONE';
   preferredModel: string;
 }> {
-  const trimmedInput = rawInputKey?.trim() || '';
-  if (isValidRawGeminiApiKey(trimmedInput)) {
-    await prisma.appSetting.upsert({
-      where: { key: APP_KEY_GEMINI_API_KEY },
-      update: { value: trimmedInput },
-      create: { key: APP_KEY_GEMINI_API_KEY, value: trimmedInput },
-    });
+  const parsedInputs = parseKeyPoolInput(rawInputKey);
+  if (parsedInputs.length > 0) {
+    await saveGeminiKeyPool(parsedInputs.join('\n'), 'ADD');
     const prefSetting = await prisma.appSetting.findUnique({
       where: { key: APP_KEY_PREFERRED_MODEL },
     });
     return {
-      apiKey: trimmedInput,
+      apiKey: parsedInputs[0],
       source: 'INPUT_SAVED',
       preferredModel: await resolveCleanPreferredModel(prefSetting?.value),
     };
   }
 
-  const settings = await prisma.appSetting.findMany({
-    where: { key: { in: [APP_KEY_GEMINI_API_KEY, APP_KEY_PREFERRED_MODEL] } },
-  });
-  const byKey = new Map(settings.map((s) => [s.key, s.value]));
-
-  const dbKey = byKey.get(APP_KEY_GEMINI_API_KEY)?.trim() || '';
-  const envKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
-  const preferredModel = await resolveCleanPreferredModel(byKey.get(APP_KEY_PREFERRED_MODEL));
-
-  if (dbKey && isValidRawGeminiApiKey(dbKey)) {
-    return { apiKey: dbKey, source: 'DB', preferredModel };
+  const pool = await loadGeminiKeyPool();
+  if (pool.keys.length > 0) {
+    return {
+      apiKey: pool.keys[0],
+      source: pool.source === 'ENV' ? 'ENV' : 'DB',
+      preferredModel: pool.preferredModel,
+    };
   }
-  if (envKey && isValidRawGeminiApiKey(envKey)) {
-    return { apiKey: envKey, source: 'ENV', preferredModel };
-  }
-  if (dbKey) {
-    return { apiKey: dbKey, source: 'DB', preferredModel };
-  }
-  if (envKey) {
-    return { apiKey: envKey, source: 'ENV', preferredModel };
-  }
-  return { apiKey: null, source: 'NONE', preferredModel };
+  return { apiKey: null, source: 'NONE', preferredModel: pool.preferredModel };
 }
 
 export async function getGeminiConfigStatus(): Promise<GeminiConfigStatus> {
-  const resolved = await resolveValidGeminiApiKey(undefined);
-  const preview = resolved.apiKey ? formatKeyPreview(resolved.apiKey) : null;
-  const sourceOut: 'DB' | 'ENV' | 'NONE' =
-    resolved.source === 'INPUT_SAVED' ? 'DB' : resolved.source;
-  const availableModels = resolved.apiKey
-    ? await discoverWorkingModels(resolved.apiKey).catch(() => [...GEMINI_SEED_MODELS])
+  const pool = await loadGeminiKeyPool();
+  const manager = getRuntimeState().poolManager;
+  const slots = manager.getSnapshots();
+  const firstKey = pool.keys[0] || null;
+  const preview = firstKey ? maskApiKey(firstKey) : null;
+  const availableModels = firstKey
+    ? await discoverWorkingModels(firstKey).catch(() => [...GEMINI_SEED_MODELS])
     : [...GEMINI_SEED_MODELS];
+
   return {
-    hasSavedKey: Boolean(resolved.apiKey),
-    hasKey: Boolean(resolved.apiKey),
+    hasSavedKey: pool.keys.length > 0,
+    hasKey: pool.keys.length > 0,
     keyPreview: preview,
     maskedKey: preview,
-    source: sourceOut,
-    preferredModel: resolved.preferredModel,
+    source: pool.source,
+    preferredModel: pool.preferredModel,
     availableModels,
+    totalKeys: pool.keys.length,
+    readyKeys: manager.getReadyCount(),
+    poolSlots: slots,
   };
 }
 
@@ -327,10 +712,6 @@ function scanBalancedJsonCandidates(
   return candidates;
 }
 
-/**
- * Extracts a JSON array robustly from Gemini responses (including grounding prose or markdown fences)
- * by scanning balanced [ ... ] pairs (skipping grounding citations like [1] or [nguon 1]) or {"results": [...]}.
- */
 export function extractJsonArrayRobust<T>(rawText: string): T[] {
   const stripped = rawText
     .replace(/```(?:json)?/gi, '')
@@ -339,7 +720,6 @@ export function extractJsonArrayRobust<T>(rawText: string): T[] {
 
   if (!stripped) return [];
 
-  // Try direct parse first
   try {
     const direct = JSON.parse(stripped) as unknown;
     if (Array.isArray(direct)) return direct as T[];
@@ -435,10 +815,6 @@ export function parseGeminiJsonSafely<T>(responseJson: unknown): T {
   }
 }
 
-/**
- * Builds Gemini v1beta generateContent payload.
- * CRITICAL: Google API forbids setting responseMimeType/responseSchema when tools=[{google_search:{}}] is active (HTTP 400).
- */
 export function buildGeminiGeneratePayload(
   prompt: string,
   useGoogleSearch: boolean
@@ -480,9 +856,19 @@ async function fetchGeminiWithTimeout(
 }
 
 /**
- * Dynamically discovers available Gemini 3.x / latest text models supporting generateContent
- * on the user's Gemini account, filtering retired 1.x/2.0/2.5 branches and ranking by score descending.
+ * Always sends x-goog-api-key header (plus ?key= query), NEVER Authorization: Bearer
+ * so AQ. keys are never blocked with 401 API_KEY_SERVICE_BLOCKED.
  */
+function buildGoogleKeyHeaders(apiKey: string, includeJsonContentType = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    'x-goog-api-key': apiKey,
+  };
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return headers;
+}
+
 export async function discoverWorkingModels(
   apiKey: string,
   forceRefresh = false
@@ -499,7 +885,14 @@ export async function discoverWorkingModels(
   }
 
   const listUrl = `${GEMINI_API_BASE}/models?key=${encodeURIComponent(apiKey)}`;
-  const listRes = await fetchGeminiWithTimeout(listUrl, { method: 'GET' }, 12000);
+  const listRes = await fetchGeminiWithTimeout(
+    listUrl,
+    {
+      method: 'GET',
+      headers: buildGoogleKeyHeaders(apiKey, false),
+    },
+    12000
+  );
   if (!listRes.ok) {
     const errText = await listRes.text().catch(() => '');
     throw new Error(
@@ -553,19 +946,98 @@ class GeminiHttpError extends Error {
   }
 }
 
+async function tryVertexExpressFallback(params: {
+  apiKey: string;
+  bodyPayload: Record<string, unknown>;
+  preferredModel?: string | null;
+  timeoutMs?: number;
+}): Promise<{ usedModel: string; rawJson: unknown } | null> {
+  const candidates = Array.from(
+    new Set(
+      [
+        params.preferredModel ? normalizeGeminiModelName(params.preferredModel) : '',
+        ...VERTEX_EXPRESS_FALLBACK_MODELS,
+      ].filter(Boolean)
+    )
+  );
+
+  const vertexPayload: Record<string, unknown> = {
+    ...params.bodyPayload,
+    contents: [
+      {
+        role: 'user',
+        parts:
+          ((params.bodyPayload.contents as Array<{ parts?: unknown }>) || [])[0]?.parts || [],
+      },
+    ],
+  };
+
+  for (const model of candidates.slice(0, 4)) {
+    const endpoint = `${VERTEX_EXPRESS_API_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+    try {
+      const res = await fetchGeminiWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: buildGoogleKeyHeaders(params.apiKey, true),
+          body: JSON.stringify(vertexPayload),
+        },
+        params.timeoutMs ?? 20000
+      );
+      if (res.ok) {
+        const rawJson = (await res.json()) as unknown;
+        return { usedModel: model, rawJson };
+      }
+      if (res.status === 404) continue;
+      if (res.status === 401 || res.status === 403) {
+        return null;
+      }
+    } catch {
+      // continue trying next vertex model
+    }
+  }
+  return null;
+}
+
 async function callGeminiGenerateWithFallback(params: {
   apiKey: string;
   prompt: string;
   useGoogleSearch: boolean;
   preferredModel?: string | null;
   discoveredModels?: string[];
+  transport?: GeminiKeyTransport;
   maxCandidatesToTry?: number;
   persistWorkingModel?: boolean;
-}): Promise<{ usedModel: string; rawJson: unknown; usedGoogleSearch: boolean }> {
+}): Promise<{
+  usedModel: string;
+  rawJson: unknown;
+  usedGoogleSearch: boolean;
+  transport: GeminiKeyTransport;
+}> {
   const runtime = getRuntimeState();
   const retiredSet = runtime.retiredModels;
-  const initialSeeds: string[] = [];
+  const bodyPayload = buildGeminiGeneratePayload(params.prompt, params.useGoogleSearch);
 
+  // If this slot already switched to VERTEX_EXPRESS, try Vertex directly first
+  if (params.transport === 'VERTEX_EXPRESS') {
+    const vx = await tryVertexExpressFallback({
+      apiKey: params.apiKey,
+      bodyPayload,
+      preferredModel: params.preferredModel,
+      timeoutMs: 35000,
+    });
+    if (vx) {
+      return {
+        usedModel: vx.usedModel,
+        rawJson: vx.rawJson,
+        usedGoogleSearch: params.useGoogleSearch,
+        transport: 'VERTEX_EXPRESS',
+      };
+    }
+    throw new GeminiHttpError(401, AUTH_REJECT_GUIDANCE_VI);
+  }
+
+  const initialSeeds: string[] = [];
   const prefClean =
     params.preferredModel && params.preferredModel !== 'AUTO'
       ? normalizeGeminiModelName(params.preferredModel)
@@ -599,7 +1071,6 @@ async function callGeminiGenerateWithFallback(params: {
   const tried = new Set<string>();
   const attemptSummaries: string[] = [];
   const non404Statuses: number[] = [];
-  const bodyPayload = buildGeminiGeneratePayload(params.prompt, params.useGoogleSearch);
 
   let firstErrorStatus: number | null = null;
   let firstErrorDetail: string | null = null;
@@ -623,7 +1094,7 @@ async function callGeminiGenerateWithFallback(params: {
         endpoint,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildGoogleKeyHeaders(params.apiKey, true),
           body: JSON.stringify(bodyPayload),
         },
         45000
@@ -643,7 +1114,12 @@ async function callGeminiGenerateWithFallback(params: {
             })
             .catch(() => {});
         }
-        return { usedModel: model, rawJson, usedGoogleSearch: params.useGoogleSearch };
+        return {
+          usedModel: model,
+          rawJson,
+          usedGoogleSearch: params.useGoogleSearch,
+          transport: 'AI_STUDIO',
+        };
       }
 
       const errText = await res.text().catch(() => '');
@@ -656,8 +1132,24 @@ async function callGeminiGenerateWithFallback(params: {
       lastStatus = res.status;
       lastDetail = snippet;
 
+      // On 401/403 with AQ. or AIza key, automatically probe Vertex Express endpoint once
       if (res.status === 401 || res.status === 403) {
-        throw new GeminiHttpError(res.status, snippet);
+        const vx = await tryVertexExpressFallback({
+          apiKey: params.apiKey,
+          bodyPayload,
+          preferredModel: model,
+          timeoutMs: 18000,
+        });
+        if (vx) {
+          runtime.poolManager.markReady(params.apiKey, 'VERTEX_EXPRESS', vx.usedModel);
+          return {
+            usedModel: vx.usedModel,
+            rawJson: vx.rawJson,
+            usedGoogleSearch: params.useGoogleSearch,
+            transport: 'VERTEX_EXPRESS',
+          };
+        }
+        throw new GeminiHttpError(res.status, AUTH_REJECT_GUIDANCE_VI);
       }
 
       if (
@@ -680,8 +1172,12 @@ async function callGeminiGenerateWithFallback(params: {
 
       if (res.status === 429) {
         non404Statuses.push(429);
+        // Fast failover across pool keys when multiple keys exist
+        if (runtime.poolManager.getAliveCount() > 1) {
+          throw new GeminiHttpError(429, snippet);
+        }
         if (queue.length > 0 && (!params.maxCandidatesToTry || tried.size < params.maxCandidatesToTry)) {
-          await sleep(400);
+          await sleep(350);
           continue;
         }
         break;
@@ -710,7 +1206,12 @@ async function callGeminiGenerateWithFallback(params: {
       break;
     } catch (err) {
       if (err instanceof GeminiHttpError) {
-        if (err.status === 401 || err.status === 403 || (err.status === 400 && !params.useGoogleSearch)) {
+        if (
+          err.status === 401 ||
+          err.status === 403 ||
+          (err.status === 429 && runtime.poolManager.getAliveCount() > 1) ||
+          (err.status === 400 && !params.useGoogleSearch)
+        ) {
           throw err;
         }
         attemptSummaries.push(`${model} -> HTTP ${err.status}`);
@@ -748,76 +1249,6 @@ async function callGeminiGenerateWithFallback(params: {
   throw new GeminiHttpError(finalStatus, diagnosticDetail);
 }
 
-export async function saveAndTestGeminiKey(
-  rawApiKey?: string,
-  requestedModel?: string
-): Promise<GeminiTestConnectionResult> {
-  const resolved = await resolveValidGeminiApiKey(rawApiKey);
-  if (!resolved.apiKey) {
-    throw new Error('Vui lòng dán Google Gemini API Key hợp lệ (bắt đầu bằng AIza...) để kiểm tra.');
-  }
-
-  const cleanRequested =
-    requestedModel && requestedModel !== 'AUTO' && !isRetiredOrUnsupportedModel(requestedModel)
-      ? normalizeGeminiModelName(requestedModel)
-      : undefined;
-
-  const discoveredModels = await discoverWorkingModels(resolved.apiKey, true);
-  const ping = await callGeminiGenerateWithFallback({
-    apiKey: resolved.apiKey,
-    prompt: 'Trả về đúng mảng JSON: [{"status":"OK"}]',
-    useGoogleSearch: false,
-    preferredModel: cleanRequested,
-    discoveredModels,
-    persistWorkingModel: true,
-  });
-
-  let groundingSupported = false;
-  try {
-    const probe = await callGeminiGenerateWithFallback({
-      apiKey: resolved.apiKey,
-      prompt: 'Trả lời đúng mảng JSON: [{"status":"OK"}]',
-      useGoogleSearch: true,
-      preferredModel: ping.usedModel,
-      discoveredModels: [ping.usedModel, ...discoveredModels],
-      maxCandidatesToTry: 2,
-      persistWorkingModel: false,
-    });
-    groundingSupported = probe.usedGoogleSearch;
-    if (groundingSupported) {
-      getRuntimeState().nativeSearchToolCooldownUntil = 0;
-    }
-  } catch {
-    groundingSupported = false;
-  }
-
-  const retiredSet = getRetiredModelsSet();
-  const availableModels = Array.from(
-    new Set([
-      ping.usedModel,
-      ...discoveredModels.filter((m) => !retiredSet.has(m) && !isRetiredOrUnsupportedModel(m)),
-    ])
-  );
-
-  const preview = formatKeyPreview(resolved.apiKey);
-  return {
-    ok: true,
-    activeModel: ping.usedModel,
-    selectedModel: ping.usedModel,
-    groundingSupported,
-    availableModels,
-    keyPreview: preview,
-    maskedKey: preview,
-    message: `Kết nối thành công - Model hoạt động: ${ping.usedModel} | Hỗ trợ Google Search: ${
-      groundingSupported
-        ? 'Có'
-        : 'Chuyển sang thu thập Web phía Server + Gemini 3.x (Không bị lỗi 400/404)'
-    }`,
-  };
-}
-
-export const testGeminiConnection = saveAndTestGeminiKey;
-
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
@@ -838,6 +1269,173 @@ async function mapWithConcurrency<T, R>(
   );
   return results;
 }
+
+/**
+ * Tests health of every key in the pool concurrently (without leaking raw keys).
+ */
+export async function testAllGeminiPoolKeys(
+  options: {
+    rawInputKeys?: string;
+    mode?: 'ADD' | 'REPLACE';
+    requestedModel?: string;
+  } = {}
+): Promise<GeminiPoolTestResult> {
+  if (options.rawInputKeys && parseKeyPoolInput(options.rawInputKeys).length > 0) {
+    await saveGeminiKeyPool(options.rawInputKeys, options.mode || 'ADD');
+  }
+
+  const pool = await loadGeminiKeyPool();
+  if (pool.keys.length === 0) {
+    throw new Error(
+      'Chưa có khóa Google Gemini API nào hợp lệ trong bể. Hãy dán khóa (AQ.Ab8... hoặc AIza...) để kiểm tra.'
+    );
+  }
+
+  const cleanRequested =
+    options.requestedModel &&
+    options.requestedModel !== 'AUTO' &&
+    !isRetiredOrUnsupportedModel(options.requestedModel)
+      ? normalizeGeminiModelName(options.requestedModel)
+      : undefined;
+
+  const manager = getRuntimeState().poolManager;
+  manager.syncKeys(pool.keys);
+
+  let firstActiveModel = cleanRequested || pool.preferredModel || DEFAULT_PREFERRED_MODEL;
+  let availableModels: string[] = [...GEMINI_SEED_MODELS];
+  let groundingSupported = false;
+
+  await mapWithConcurrency(pool.keys, Math.min(5, pool.keys.length), async (rawKey) => {
+    const slot = manager.getSlotByKey(rawKey);
+    if (!slot) return;
+    slot.inFlight += 1;
+    slot.totalRequests += 1;
+    try {
+      const discovered = await discoverWorkingModels(rawKey, true).catch(() => [
+        ...GEMINI_SEED_MODELS,
+      ]);
+      const ping = await callGeminiGenerateWithFallback({
+        apiKey: rawKey,
+        prompt: 'Trả về đúng mảng JSON: [{"status":"OK"}]',
+        useGoogleSearch: false,
+        preferredModel: cleanRequested || pool.preferredModel,
+        discoveredModels: discovered,
+        maxCandidatesToTry: 3,
+        persistWorkingModel: false,
+      });
+      slot.successCount += 1;
+      manager.releaseSlot(rawKey, {
+        ok: true,
+        transport: ping.transport,
+        activeModel: ping.usedModel,
+      });
+      if (!firstActiveModel || firstActiveModel === DEFAULT_PREFERRED_MODEL) {
+        firstActiveModel = ping.usedModel;
+      }
+      if (discovered.length > 0) {
+        availableModels = Array.from(new Set([ping.usedModel, ...discovered]));
+      }
+    } catch (err) {
+      const status = err instanceof GeminiHttpError ? err.status : 500;
+      if (status === 429) {
+        manager.releaseSlot(rawKey, {
+          rateLimited: true,
+          errorNote: 'HTTP 429 chạm hạn mức RPM khi kiểm tra',
+        });
+      } else if (status === 401 || status === 403) {
+        manager.releaseSlot(rawKey, {
+          invalidAuth: true,
+          errorNote: AUTH_REJECT_GUIDANCE_VI,
+        });
+      } else {
+        manager.releaseSlot(rawKey, {
+          ok: false,
+          errorNote: err instanceof Error ? err.message.slice(0, 220) : 'Lỗi kết nối API',
+        });
+      }
+    }
+  });
+
+  const slots = manager.getSnapshots();
+  const readySlot = slots.find((s) => s.status === 'READY');
+  const readyCount = slots.filter((s) => s.status === 'READY').length;
+  const totalCount = slots.length;
+
+  if (readySlot && readySlot.activeModel) {
+    firstActiveModel = readySlot.activeModel;
+    await prisma.appSetting
+      .upsert({
+        where: { key: APP_KEY_PREFERRED_MODEL },
+        update: { value: firstActiveModel },
+        create: { key: APP_KEY_PREFERRED_MODEL, value: firstActiveModel },
+      })
+      .catch(() => {});
+  }
+
+  // Probe google_search grounding once on the first healthy key
+  if (readyCount > 0) {
+    const healthyRaw = pool.keys.find((k) => manager.getSlotByKey(k)?.status === 'READY');
+    if (healthyRaw) {
+      try {
+        const probe = await callGeminiGenerateWithFallback({
+          apiKey: healthyRaw,
+          prompt: 'Trả lời đúng mảng JSON: [{"status":"OK"}]',
+          useGoogleSearch: true,
+          preferredModel: firstActiveModel,
+          transport: manager.getSlotByKey(healthyRaw)?.transport,
+          maxCandidatesToTry: 1,
+          persistWorkingModel: false,
+        });
+        groundingSupported = probe.usedGoogleSearch;
+        if (groundingSupported) {
+          getRuntimeState().nativeSearchToolCooldownUntil = 0;
+        }
+      } catch {
+        groundingSupported = false;
+      }
+    }
+  }
+
+  const firstPreview = maskApiKey(pool.keys[0]);
+  const invalidCount = slots.filter((s) => s.status === 'INVALID_AUTH').length;
+  const cooldownCount = slots.filter((s) => s.status === 'COOLDOWN_429').length;
+
+  return {
+    ok: readyCount > 0,
+    readyCount,
+    totalCount,
+    activeModel: firstActiveModel,
+    selectedModel: firstActiveModel,
+    groundingSupported,
+    availableModels,
+    keyPreview: firstPreview,
+    maskedKey: firstPreview,
+    slots,
+    message:
+      readyCount > 0
+        ? `Bể khóa sẵn sàng ${readyCount}/${totalCount} khóa | Model: ${firstActiveModel} | Web Search: ${
+            groundingSupported ? 'Có' : 'Dùng Server Web Evidence + Gemini 3.x'
+          }${invalidCount > 0 ? ` | Loại trừ ${invalidCount} khóa lỗi 401/403` : ''}${
+            cooldownCount > 0 ? ` | Đang hồi hạn mức: ${cooldownCount}` : ''
+          }`
+        : `Không có khóa nào sẵn sàng (0/${totalCount} khóa). ${
+            invalidCount > 0 ? AUTH_REJECT_GUIDANCE_VI : 'Vui lòng thử lại sau vài giây.'
+          }`,
+  };
+}
+
+export async function saveAndTestGeminiKey(
+  rawApiKey?: string,
+  requestedModel?: string
+): Promise<GeminiPoolTestResult> {
+  return testAllGeminiPoolKeys({
+    rawInputKeys: rawApiKey,
+    mode: 'ADD',
+    requestedModel,
+  });
+}
+
+export const testGeminiConnection = saveAndTestGeminiKey;
 
 function extractHtmlEvidenceSnippet(html: string): string {
   if (!html) return '';
@@ -867,7 +1465,7 @@ function parseDuckDuckGoSnippets(html: string): string[] {
       if (out.length >= 3) return false;
       const title = $(el).find('.result__a').first().text().replace(/\s+/g, ' ').trim();
       const snippet = $(el).find('.result__snippet').first().text().replace(/\s+/g, ' ').trim();
-      const line = [title, snippet].filter(Boolean).join(' — ');
+      const line = [title, snippet].filter(Boolean).join(' - ');
       if (line) out.push(line.slice(0, 260));
       return undefined;
     });
@@ -932,6 +1530,19 @@ async function fetchDuckDuckGoEvidenceSafe(email: string, companyName: string): 
   return [];
 }
 
+interface Phase1ItemVerdict {
+  id: string;
+  verdict: 'VERIFIED_MATCH' | 'CONFIRMED_JUNK' | 'PLAUSIBLE_KEEP' | 'NEED_WEB_SEARCH' | 'SEARCH_WEB';
+  reason: string;
+}
+
+interface Phase2ItemVerdict {
+  id: string;
+  verdict: 'VERIFIED_MATCH' | 'WRONG_COMPANY_RENAME' | 'CONFIRMED_JUNK' | 'PLAUSIBLE_KEEP';
+  realCompanyName?: string | null;
+  reason: string;
+}
+
 async function collectServerWebEvidenceAndVerify(
   chunk: Array<{
     id: string;
@@ -941,10 +1552,8 @@ async function collectServerWebEvidenceAndVerify(
     websiteUrl: string | null;
     foundOnUrl: string;
   }>,
-  apiKey: string,
-  preferredModel: string,
-  discoveredModels: string[]
-): Promise<{ usedModel: string; verdicts: Phase2ItemVerdict[] }> {
+  preferredModel: string
+): Promise<{ usedModel: string; usedMaskedKey: string; verdicts: Phase2ItemVerdict[] }> {
   const enrichedChunk = await mapWithConcurrency(chunk, 3, async (row) => {
     const targetUrl =
       row.websiteUrl && /^https?:\/\//i.test(row.websiteUrl)
@@ -970,45 +1579,54 @@ async function collectServerWebEvidenceAndVerify(
   });
 
   const evidencePrompt = [
-    'Bạn là chuyên gia kiểm toán dữ liệu doanh nghiệp Việt Nam và FDI.',
+    'Bạn là chuyên gia kiểm toán dữ liệu Email doanh nghiệp Việt Nam và FDI.',
     'Dựa vào bằng chứng Web thực tế (siteEvidence và webSearchSnippets) vừa thu thập cho từng cặp Email - Doanh nghiệp dưới đây, hãy phân loại:',
     '- VERIFIED_MATCH: Bằng chứng hoặc ngữ nghĩa cho thấy email thuộc chính doanh nghiệp đang ghi (kể cả viết tắt, phòng ban, thương hiệu phụ hoặc cá nhân/FDI đại diện công ty).',
     '- WRONG_COMPANY_RENAME: Bằng chứng xác định rõ email thuộc công ty KHÁC hợp lệ (hoặc companyName đang là tiêu đề tuyển dụng). Ghi tên công ty đúng vào "realCompanyName".',
-    '- CONFIRMED_JUNK: Email tòa soạn báo, ban biên tập, cổng pháp luật trung gian, công ty thiết kế web hoặc tài khoản QA/test.',
+    '- CONFIRMED_JUNK: Email gõ sai đuôi rõ ràng (@gmai.com, @gnail.com, @gmial.com, @yaho.com...), chuỗi ký tự localPart rác ngẫu nhiên, tài khoản test@/demo@, dịch vụ mail ảo dùng 1 lần, email đại lý thiết kế web/kế toán dịch vụ đứng tên hộ, tòa soạn báo hoặc cổng pháp luật trung gian. Nếu là lỗi gõ sai tên miền thì ghi rõ tên miền gợi ý sửa trong "reason".',
     '- PLAUSIBLE_KEEP: Email doanh nghiệp/cá nhân bình thường, không có dấu hiệu rác hay mâu thuẫn.',
     'CHỈ TRẢ VỀ MẢNG JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm chữ giải thích):',
     '[{"id":"...","verdict":"VERIFIED_MATCH|WRONG_COMPANY_RENAME|CONFIRMED_JUNK|PLAUSIBLE_KEEP","realCompanyName":null,"reason":"lý do ngắn gọn tiếng Việt"}]',
     JSON.stringify(enrichedChunk),
   ].join('\n');
 
-  const callRes = await callGeminiGenerateWithFallback({
-    apiKey,
-    prompt: evidencePrompt,
-    useGoogleSearch: false,
-    preferredModel,
-    discoveredModels,
-    persistWorkingModel: true,
+  const manager = getRuntimeState().poolManager;
+  let capturedRawKey = '';
+  const wrapped = await manager.executeWithFailover(async (slot) => {
+    capturedRawKey = slot.rawKey;
+    const discoveredModels = await discoverWorkingModels(slot.rawKey).catch(() => [
+      preferredModel,
+      ...GEMINI_SEED_MODELS,
+    ]);
+    return callGeminiGenerateWithFallback({
+      apiKey: slot.rawKey,
+      prompt: evidencePrompt,
+      useGoogleSearch: false,
+      preferredModel,
+      discoveredModels,
+      transport: slot.transport,
+      persistWorkingModel: true,
+    });
   });
 
+  if (capturedRawKey) {
+    manager.markReady(capturedRawKey, wrapped.result.transport, wrapped.result.usedModel);
+  }
+
   const verdicts = extractJsonArrayRobust<Phase2ItemVerdict>(
-    extractGeminiResponseText(callRes.rawJson)
+    extractGeminiResponseText(wrapped.result.rawJson)
   );
-  return { usedModel: callRes.usedModel, verdicts };
+  return {
+    usedModel: wrapped.result.usedModel,
+    usedMaskedKey: wrapped.usedMaskedKey,
+    verdicts,
+  };
 }
 
-interface Phase1ItemVerdict {
-  id: string;
-  verdict: 'VERIFIED_MATCH' | 'CONFIRMED_JUNK' | 'PLAUSIBLE_KEEP' | 'NEED_WEB_SEARCH' | 'SEARCH_WEB';
-  reason: string;
-}
-
-interface Phase2ItemVerdict {
-  id: string;
-  verdict: 'VERIFIED_MATCH' | 'WRONG_COMPANY_RENAME' | 'CONFIRMED_JUNK' | 'PLAUSIBLE_KEEP';
-  realCompanyName?: string | null;
-  reason: string;
-}
-
+/**
+ * Verifies a batch of suspect emails using the multi-key Gemini pool.
+ * Splits work across up to Math.min(readyKeys, 3) parallel sub-batches with instant 429/auth failover.
+ */
 export async function verifyAuditBatchWithGoogle(
   options: {
     apiKey?: string;
@@ -1019,14 +1637,19 @@ export async function verifyAuditBatchWithGoogle(
     fallbackNoSearch?: boolean;
   } = {}
 ): Promise<GoogleVerifyBatchResult> {
-  const resolved = await resolveValidGeminiApiKey(options.apiKey);
-  if (!resolved.apiKey) {
+  if (options.apiKey && parseKeyPoolInput(options.apiKey).length > 0) {
+    await saveGeminiKeyPool(options.apiKey, 'ADD');
+  }
+
+  const pool = await loadGeminiKeyPool();
+  if (pool.keys.length === 0) {
     throw new Error(
-      'Chưa tìm thấy Google Gemini API Key hợp lệ. Hãy dán khóa bắt đầu bằng AIza... vào ô cấu hình.'
+      'Chưa tìm thấy Google Gemini API Key hợp lệ. Hãy dán khóa (AQ.Ab8... hoặc AIza...) vào khung cấu hình bể khóa.'
     );
   }
 
   const runtime = getRuntimeState();
+  const manager = runtime.poolManager;
   const effectivePreferredModel =
     options.preferredModel &&
     options.preferredModel !== 'AUTO' &&
@@ -1036,10 +1659,13 @@ export async function verifyAuditBatchWithGoogle(
       : runtime.lastVerifiedWorkingTextModel &&
           !isRetiredOrUnsupportedModel(runtime.lastVerifiedWorkingTextModel)
         ? runtime.lastVerifiedWorkingTextModel
-        : resolved.preferredModel;
+        : pool.preferredModel;
 
+  const readyCountBefore = manager.getReadyCount();
+  const maxBatchAllowed = readyCountBefore >= 2 ? 40 : 25;
+  const defaultLimit = readyCountBefore >= 2 ? 36 : 20;
+  const batchLimit = Math.min(maxBatchAllowed, Math.max(1, options.limit ?? defaultLimit));
   const enableWebSearch = options.enableWebSearch !== false && !options.fallbackNoSearch;
-  const batchLimit = Math.min(25, Math.max(1, options.limit ?? 20));
 
   let targetIds = (options.ids || []).filter(Boolean).slice(0, batchLimit);
   if (targetIds.length === 0) {
@@ -1060,6 +1686,10 @@ export async function verifyAuditBatchWithGoogle(
       remainingNeedsCheck: 0,
       usedModel: effectivePreferredModel,
       usedGroundingFallback: false,
+      poolSlots: manager.getSnapshots(),
+      readyKeysCount: manager.getReadyCount(),
+      totalKeysCount: manager.getSize(),
+      parallelWorkers: 1,
       results: [],
       logs: [formatTimeLog('[GOOGLE API] Không còn bản ghi nào đang chờ kiểm tra.')],
     };
@@ -1081,370 +1711,348 @@ export async function verifyAuditBatchWithGoogle(
       remainingNeedsCheck: 0,
       usedModel: effectivePreferredModel,
       usedGroundingFallback: false,
+      poolSlots: manager.getSnapshots(),
+      readyKeysCount: manager.getReadyCount(),
+      totalKeysCount: manager.getSize(),
+      parallelWorkers: 1,
       results: [],
       logs: [],
     };
   }
 
-  const discoveredModels = await discoverWorkingModels(resolved.apiKey).catch(() => [
-    effectivePreferredModel,
-    ...GEMINI_SEED_MODELS,
-  ]);
+  const parallelWorkers = Math.min(Math.max(1, readyCountBefore), 3, Math.ceil(rows.length / 5));
+  const subBatches: Array<typeof rows> = [];
+  const chunkSize = Math.max(1, Math.ceil(rows.length / parallelWorkers));
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    subBatches.push(rows.slice(i, i + chunkSize));
+  }
 
   const logs: string[] = [];
   const outcomes: GoogleAuditItemOutcome[] = [];
-  let usedModel = effectivePreferredModel || discoveredModels[0] || DEFAULT_PREFERRED_MODEL;
+  let usedModel = effectivePreferredModel;
   let usedGroundingFallback = Boolean(options.fallbackNoSearch);
+  let sawAllRateLimited = false;
 
-  // Step A: Fast Semantic Check (1 call for batch of up to 10, no google_search tool)
-  const semanticItems = rows.map((r) => ({
-    id: r.id,
-    email: r.email,
-    companyName: r.companyName,
-    regionName: r.regionName,
-    categoryName: r.categoryName,
-    websiteUrl: r.websiteUrl || '',
-    foundOnUrl: r.foundOnUrl,
-  }));
+  await Promise.all(
+    subBatches.map(async (subRows, workerIdx) => {
+      const semanticItems = subRows.map((r) => ({
+        id: r.id,
+        email: r.email,
+        companyName: r.companyName,
+        regionName: r.regionName,
+        categoryName: r.categoryName,
+        websiteUrl: r.websiteUrl || '',
+        foundOnUrl: r.foundOnUrl,
+      }));
 
-  const semanticPrompt = [
-    'Bạn là chuyên gia kiểm toán dữ liệu doanh nghiệp Việt Nam và FDI.',
-    'Đánh giá từng cặp Email - Tên doanh nghiệp sau đây:',
-    '- VERIFIED_MATCH: Khớp rõ theo viết tắt/phòng ban tiếng Việt (vkd, hcns, kt, xnk, bhld, mtv...) hoặc đúng tên chủ hộ/cửa hàng cá nhân.',
-    '- CONFIRMED_JUNK: Chắc chắn 100% email rác hệ thống, QA/test sàn việc làm, tòa soạn báo, cổng pháp luật hoặc công ty thiết kế web.',
-    options.fallbackNoSearch
-      ? '- PLAUSIBLE_KEEP: Không có dấu hiệu rác hay mâu thuẫn, email doanh nghiệp/cá nhân bình thường.'
-      : '- NEED_WEB_SEARCH: Cần tra cứu trên Google Search thực tế (tên người Pinyin/nước ngoài FDI, tên thương hiệu sản phẩm khác tên pháp nhân, tên miền lạ, hoặc companyName là tiêu đề tin tuyển dụng).',
-    'CHỈ TRẢ VỀ MẢNG JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm giải thích):',
-    '[{"id":"...","verdict":"VERIFIED_MATCH|CONFIRMED_JUNK|' +
-      (options.fallbackNoSearch ? 'PLAUSIBLE_KEEP' : 'NEED_WEB_SEARCH') +
-      '","reason":"lý do ngắn tiếng Việt"}]',
-    JSON.stringify(semanticItems),
-  ].join('\n');
+      const semanticPrompt = [
+        'Bạn là chuyên gia kiểm toán dữ liệu Email doanh nghiệp Việt Nam và FDI.',
+        'Đánh giá chất lượng địa chỉ Email và độ khớp với Tên doanh nghiệp cho từng dòng:',
+        '- VERIFIED_MATCH: Email hợp lệ, khớp rõ theo viết tắt/phòng ban tiếng Việt (vkd, hcns, kt, xnk, bhld, mtv...) hoặc đúng tên chủ hộ/cửa hàng cá nhân.',
+        '- CONFIRMED_JUNK: Email gõ sai tên miền rõ ràng (@gmai.com, @gnail.com, @gmial.com, @yaho.com...), chuỗi ký tự rác ngẫu nhiên ở localPart, tài khoản test@/demo@, dịch vụ mail ảo dùng 1 lần, email đại lý thiết kế web/kế toán dịch vụ đứng tên hộ, tòa soạn báo, cổng pháp luật hoặc QA/test sàn việc làm. Nếu là lỗi chính tả tên miền thì ghi rõ tên miền gợi ý sửa trong "reason".',
+        options.fallbackNoSearch
+          ? '- PLAUSIBLE_KEEP: Không có dấu hiệu rác hay mâu thuẫn, email doanh nghiệp/cá nhân bình thường.'
+          : '- NEED_WEB_SEARCH: Cần tra cứu trên Web thực tế (tên người Pinyin/nước ngoài FDI, tên thương hiệu sản phẩm khác tên pháp nhân, tên miền lạ, hoặc companyName là tiêu đề tin tuyển dụng).',
+        'CHỈ TRẢ VỀ MẢNG JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm giải thích):',
+        '[{"id":"...","verdict":"VERIFIED_MATCH|CONFIRMED_JUNK|' +
+          (options.fallbackNoSearch ? 'PLAUSIBLE_KEEP' : 'NEED_WEB_SEARCH') +
+          '","reason":"lý do ngắn tiếng Việt"}]',
+        JSON.stringify(semanticItems),
+      ].join('\n');
 
-  let phase1Call: { usedModel: string; rawJson: unknown };
-  try {
-    phase1Call = await callGeminiGenerateWithFallback({
-      apiKey: resolved.apiKey,
-      prompt: semanticPrompt,
-      useGoogleSearch: false,
-      preferredModel: effectivePreferredModel,
-      discoveredModels,
-      persistWorkingModel: true,
-    });
-  } catch (err) {
-    if (err instanceof GeminiHttpError && err.status === 429) {
-      const afterPartialScan = await scanDatabaseMismatches();
-      logs.push(
-        formatTimeLog(
-          '[GEMINI 429] Chạm giới hạn tốc độ RPM miễn phí (HTTP 429). Tự động chờ 15 giây rồi chạy tiếp...'
-        )
+      let phase1Wrapped: Awaited<
+        ReturnType<typeof manager.executeWithFailover<{ usedModel: string; rawJson: unknown }>>
+      >;
+      try {
+        phase1Wrapped = await manager.executeWithFailover(async (slot) => {
+          const discoveredModels = await discoverWorkingModels(slot.rawKey).catch(() => [
+            effectivePreferredModel,
+            ...GEMINI_SEED_MODELS,
+          ]);
+          return callGeminiGenerateWithFallback({
+            apiKey: slot.rawKey,
+            prompt: semanticPrompt,
+            useGoogleSearch: false,
+            preferredModel: effectivePreferredModel,
+            discoveredModels,
+            transport: slot.transport,
+            persistWorkingModel: true,
+          });
+        });
+      } catch (err) {
+        if (err instanceof GeminiHttpError && err.status === 429) {
+          sawAllRateLimited = true;
+          return;
+        }
+        throw err;
+      }
+
+      const subModel = phase1Wrapped.result.usedModel;
+      usedModel = subModel;
+      const phase1Arr = extractJsonArrayRobust<Phase1ItemVerdict>(
+        extractGeminiResponseText(phase1Wrapped.result.rawJson)
       );
-      return {
-        ok: true,
-        rateLimited: true,
-        retryAfterSeconds: 15,
-        partialProcessed: 0,
-        processedCount: 0,
-        verifiedOkCount: 0,
-        suggestRenameCount: 0,
-        confirmedJunkCount: 0,
-        remainingNeedsCheck: afterPartialScan.needsGoogleCheckCount,
-        usedModel,
-        usedGroundingFallback,
-        results: [],
-        logs,
-      };
-    }
-    throw err;
-  }
-  usedModel = phase1Call.usedModel;
-  const phase1Arr = extractJsonArrayRobust<Phase1ItemVerdict>(
-    extractGeminiResponseText(phase1Call.rawJson)
+      const phase1Map = new Map(phase1Arr.map((x) => [x.id, x]));
+
+      const phase1Updates: GoogleAuditItemOutcome[] = [];
+      const rowsNeedWeb: typeof subRows = [];
+
+      for (const row of subRows) {
+        const v = phase1Map.get(row.id);
+        if (!v) {
+          if (enableWebSearch) {
+            rowsNeedWeb.push(row);
+          } else {
+            phase1Updates.push({
+              id: row.id,
+              email: row.email,
+              companyName: row.companyName,
+              auditStatus: 'GOOGLE_VERIFIED_OK',
+              suggestedCompany: null,
+              auditNote: `[Ngữ nghĩa - ${subModel} | Key #${phase1Wrapped.usedIndex}] Không phát hiện dấu hiệu sai lệch`,
+              usedWebSearch: false,
+            });
+          }
+          continue;
+        }
+
+        if (v.verdict === 'NEED_WEB_SEARCH' || v.verdict === 'SEARCH_WEB') {
+          if (enableWebSearch) {
+            rowsNeedWeb.push(row);
+          } else {
+            phase1Updates.push({
+              id: row.id,
+              email: row.email,
+              companyName: row.companyName,
+              auditStatus: options.fallbackNoSearch ? 'GOOGLE_VERIFIED_OK' : 'NEEDS_GOOGLE_CHECK',
+              suggestedCompany: null,
+              auditNote: options.fallbackNoSearch
+                ? `[Ngữ nghĩa - ${subModel} | Key #${phase1Wrapped.usedIndex}] ${v.reason || 'Email doanh nghiệp hợp lệ'}`
+                : v.reason || 'Chờ bật Google Search Grounding để đối chiếu web',
+              usedWebSearch: false,
+            });
+          }
+          continue;
+        }
+
+        if (v.verdict === 'CONFIRMED_JUNK') {
+          phase1Updates.push({
+            id: row.id,
+            email: row.email,
+            companyName: row.companyName,
+            auditStatus: 'CONFIRMED_JUNK',
+            suggestedCompany: null,
+            auditNote: v.reason || 'Gemini Pha 1 xác nhận là email rác / lỗi cú pháp',
+            usedWebSearch: false,
+          });
+        } else {
+          phase1Updates.push({
+            id: row.id,
+            email: row.email,
+            companyName: row.companyName,
+            auditStatus: 'GOOGLE_VERIFIED_OK',
+            suggestedCompany: null,
+            auditNote: v.reason || 'Khớp ngữ nghĩa doanh nghiệp Việt Nam',
+            usedWebSearch: false,
+          });
+        }
+      }
+
+      if (phase1Updates.length > 0) {
+        await prisma.$transaction(async (tx) => {
+          for (const up of phase1Updates) {
+            await tx.businessGmail.update({
+              where: { id: up.id },
+              data: {
+                auditStatus: up.auditStatus,
+                auditNote: up.auditNote,
+                suggestedCompany: up.suggestedCompany,
+                auditedAt: new Date(),
+              },
+            });
+          }
+        });
+        outcomes.push(...phase1Updates);
+        logs.push(
+          formatTimeLog(
+            `[LUỒNG ${workerIdx + 1} | Key #${phase1Wrapped.usedIndex} ${phase1Wrapped.usedMaskedKey} - ${subModel}] Đã xử lý ${phase1Updates.length} dòng (cần Web Evidence: ${rowsNeedWeb.length}).`
+          )
+        );
+      }
+
+      // Step B: Grounded Google Search or Server-Side Web Evidence Fallback (chunks of 5)
+      for (let i = 0; i < rowsNeedWeb.length; i += 5) {
+        const chunk = rowsNeedWeb.slice(i, i + 5);
+        const chunkPayloadItems = chunk.map((r) => ({
+          id: r.id,
+          email: r.email,
+          companyName: r.companyName,
+          regionName: r.regionName,
+          websiteUrl: r.websiteUrl || '',
+        }));
+
+        const groundingPrompt = [
+          'Dùng công cụ google_search để tra cứu thực tế từng địa chỉ email dưới đây trên Internet.',
+          'Với mỗi phần tử, trả về verdict:',
+          '- VERIFIED_MATCH: Email hợp lệ thuộc chính doanh nghiệp đang ghi (kể cả cá nhân/Pinyin đại diện FDI hoặc thương hiệu phụ).',
+          '- WRONG_COMPANY_RENAME: Email thuộc doanh nghiệp KHÁC hợp lệ (hoặc companyName là tiêu đề tuyển dụng). Ghi tên đúng vào "realCompanyName".',
+          '- CONFIRMED_JUNK: Email gõ sai đuôi, rác ngẫu nhiên, test@/demo@, mail ảo dùng 1 lần, đại lý thiết kế web/kế toán, tòa soạn báo hoặc cổng pháp luật.',
+          '- PLAUSIBLE_KEEP: Không có dấu hiệu mâu thuẫn hay rác.',
+          'CHỈ XUẤT DUY NHẤT 1 MẢNG JSON HỢP LỆ:',
+          '[{"id":"...","verdict":"VERIFIED_MATCH|WRONG_COMPANY_RENAME|CONFIRMED_JUNK|PLAUSIBLE_KEEP","realCompanyName":null,"reason":"bằng chứng ngắn gọn tiếng Việt"}]',
+          JSON.stringify(chunkPayloadItems),
+        ].join('\n');
+
+        let parsedChunkArr: Phase2ItemVerdict[] = [];
+        let chunkUsedSearch = false;
+        let chunkModel = subModel;
+
+        const canTryNativeSearch = Date.now() >= getRuntimeState().nativeSearchToolCooldownUntil;
+        if (canTryNativeSearch) {
+          try {
+            const gWrapped = await manager.executeWithFailover((slot) =>
+              callGeminiGenerateWithFallback({
+                apiKey: slot.rawKey,
+                prompt: groundingPrompt,
+                useGoogleSearch: true,
+                preferredModel: subModel,
+                transport: slot.transport,
+                maxCandidatesToTry: 1,
+                persistWorkingModel: false,
+              })
+            );
+            chunkModel = gWrapped.result.usedModel;
+            parsedChunkArr = extractJsonArrayRobust<Phase2ItemVerdict>(
+              extractGeminiResponseText(gWrapped.result.rawJson)
+            );
+            if (parsedChunkArr.length > 0) {
+              chunkUsedSearch = true;
+            }
+          } catch {
+            getRuntimeState().nativeSearchToolCooldownUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
+          }
+        }
+
+        if (!chunkUsedSearch) {
+          if (Date.now() >= getRuntimeState().nativeSearchToolCooldownUntil) {
+            getRuntimeState().nativeSearchToolCooldownUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
+          }
+          usedGroundingFallback = true;
+          try {
+            const evidenceRes = await collectServerWebEvidenceAndVerify(chunk, chunkModel);
+            chunkModel = evidenceRes.usedModel;
+            parsedChunkArr = evidenceRes.verdicts;
+          } catch (err) {
+            if (err instanceof GeminiHttpError && err.status === 429) {
+              sawAllRateLimited = true;
+              break;
+            }
+            throw err;
+          }
+        }
+
+        usedModel = chunkModel;
+        const chunkMap = new Map(parsedChunkArr.map((x) => [x.id, x]));
+        const chunkUpdates: GoogleAuditItemOutcome[] = [];
+
+        for (const row of chunk) {
+          const item = chunkMap.get(row.id);
+          if (!item) {
+            chunkUpdates.push({
+              id: row.id,
+              email: row.email,
+              companyName: row.companyName,
+              auditStatus: 'GOOGLE_VERIFIED_OK',
+              suggestedCompany: null,
+              auditNote: chunkUsedSearch
+                ? `[Google Search - ${chunkModel}] Không ghi nhận mâu thuẫn`
+                : `[Web Evidence - ${chunkModel}] Không ghi nhận dấu hiệu sai lệch`,
+              usedWebSearch: chunkUsedSearch,
+            });
+            continue;
+          }
+
+          if (item.verdict === 'CONFIRMED_JUNK') {
+            chunkUpdates.push({
+              id: row.id,
+              email: row.email,
+              companyName: row.companyName,
+              auditStatus: 'CONFIRMED_JUNK',
+              suggestedCompany: null,
+              auditNote: item.reason || 'Xác nhận là email rác / lỗi tên miền',
+              usedWebSearch: chunkUsedSearch,
+            });
+          } else if (
+            item.verdict === 'WRONG_COMPANY_RENAME' &&
+            item.realCompanyName &&
+            item.realCompanyName.trim().length >= 3 &&
+            item.realCompanyName.trim().toLowerCase() !== row.companyName.trim().toLowerCase()
+          ) {
+            chunkUpdates.push({
+              id: row.id,
+              email: row.email,
+              companyName: row.companyName,
+              auditStatus: 'GOOGLE_SUGGEST_RENAME',
+              suggestedCompany: item.realCompanyName.trim(),
+              auditNote: item.reason || `Tìm thấy công ty thật: ${item.realCompanyName.trim()}`,
+              usedWebSearch: chunkUsedSearch,
+            });
+          } else {
+            chunkUpdates.push({
+              id: row.id,
+              email: row.email,
+              companyName: row.companyName,
+              auditStatus: 'GOOGLE_VERIFIED_OK',
+              suggestedCompany: null,
+              auditNote:
+                item.reason ||
+                (chunkUsedSearch
+                  ? `[Google Search - ${chunkModel}] Xác nhận khớp doanh nghiệp`
+                  : `[Web Evidence - ${chunkModel}] Xác nhận giữ lại`),
+              usedWebSearch: chunkUsedSearch,
+            });
+          }
+        }
+
+        if (chunkUpdates.length > 0) {
+          await prisma.$transaction(async (tx) => {
+            for (const up of chunkUpdates) {
+              await tx.businessGmail.update({
+                where: { id: up.id },
+                data: {
+                  auditStatus: up.auditStatus,
+                  auditNote: up.auditNote,
+                  suggestedCompany: up.suggestedCompany,
+                  auditedAt: new Date(),
+                },
+              });
+            }
+          });
+          outcomes.push(...chunkUpdates);
+          logs.push(
+            formatTimeLog(
+              `[${chunkUsedSearch ? 'GOOGLE SEARCH' : 'WEB EVIDENCE'} - ${chunkModel}] Đã xác minh ${chunkUpdates.length} email.`
+            )
+          );
+        }
+      }
+    })
   );
-  const phase1Map = new Map(phase1Arr.map((x) => [x.id, x]));
 
-  const phase1Updates: GoogleAuditItemOutcome[] = [];
-  const rowsNeedWeb: typeof rows = [];
-
-  for (const row of rows) {
-    const v = phase1Map.get(row.id);
-    if (!v) {
-      if (enableWebSearch) {
-        rowsNeedWeb.push(row);
-      } else {
-        phase1Updates.push({
-          id: row.id,
-          email: row.email,
-          companyName: row.companyName,
-          auditStatus: 'GOOGLE_VERIFIED_OK',
-          suggestedCompany: null,
-          auditNote: `[Ngữ nghĩa - ${usedModel}] Không phát hiện dấu hiệu sai lệch`,
-          usedWebSearch: false,
-        });
-      }
-      continue;
-    }
-
-    if (v.verdict === 'NEED_WEB_SEARCH' || v.verdict === 'SEARCH_WEB') {
-      if (enableWebSearch) {
-        rowsNeedWeb.push(row);
-      } else {
-        phase1Updates.push({
-          id: row.id,
-          email: row.email,
-          companyName: row.companyName,
-          auditStatus: options.fallbackNoSearch ? 'GOOGLE_VERIFIED_OK' : 'NEEDS_GOOGLE_CHECK',
-          suggestedCompany: null,
-          auditNote: options.fallbackNoSearch
-            ? `[Ngữ nghĩa - ${usedModel}] ${v.reason || 'Email doanh nghiệp hợp lệ'}`
-            : v.reason || 'Chờ bật Google Search Grounding để đối chiếu web',
-          usedWebSearch: false,
-        });
-      }
-      continue;
-    }
-
-    if (v.verdict === 'CONFIRMED_JUNK') {
-      phase1Updates.push({
-        id: row.id,
-        email: row.email,
-        companyName: row.companyName,
-        auditStatus: 'CONFIRMED_JUNK',
-        suggestedCompany: null,
-        auditNote: v.reason || 'Gemini Pha 1 xác nhận là email rác hệ thống',
-        usedWebSearch: false,
-      });
-    } else {
-      phase1Updates.push({
-        id: row.id,
-        email: row.email,
-        companyName: row.companyName,
-        auditStatus: 'GOOGLE_VERIFIED_OK',
-        suggestedCompany: null,
-        auditNote: v.reason || 'Khớp ngữ nghĩa doanh nghiệp Việt Nam',
-        usedWebSearch: false,
-      });
-    }
-  }
-
-  if (phase1Updates.length > 0) {
-    await prisma.$transaction(async (tx) => {
-      for (const up of phase1Updates) {
-        await tx.businessGmail.update({
-          where: { id: up.id },
-          data: {
-            auditStatus: up.auditStatus,
-            auditNote: up.auditNote,
-            suggestedCompany: up.suggestedCompany,
-            auditedAt: new Date(),
-          },
-        });
-      }
-    });
-    outcomes.push(...phase1Updates);
+  const afterScan = await scanDatabaseMismatches();
+  const retryAfterSeconds = sawAllRateLimited ? manager.getShortestCooldownSeconds() : 0;
+  if (sawAllRateLimited) {
     logs.push(
       formatTimeLog(
-        `[PHA 1 NGỮ NGHĨA - ${usedModel}] Đã xử lý ${phase1Updates.length} dòng (cần tra Web Search: ${rowsNeedWeb.length} dòng).`
+        `[BỂ KHÓA 429] Tất cả khóa sống đang hồi hạn mức. Chờ ${retryAfterSeconds}s rồi tiếp tục...`
       )
     );
   }
 
-  // Step B: Grounded Google Search or Immortal Server-Side Web Evidence Fallback (chunks of 5)
-  let loggedDowngradeNotice = false;
-  for (let i = 0; i < rowsNeedWeb.length; i += 5) {
-    const chunk = rowsNeedWeb.slice(i, i + 5);
-    const chunkPayloadItems = chunk.map((r) => ({
-      id: r.id,
-      email: r.email,
-      companyName: r.companyName,
-      regionName: r.regionName,
-      websiteUrl: r.websiteUrl || '',
-    }));
-
-    const groundingPrompt = [
-      'Dùng công cụ google_search để tra cứu thực tế từng địa chỉ email dưới đây trên Internet (hồ sơ mã số thuế, trang vàng, website công ty, bài đăng tuyển dụng).',
-      'Với mỗi phần tử, trả về verdict:',
-      '- VERIFIED_MATCH: Google cho thấy email này thuộc về chính doanh nghiệp đang ghi (kể cả email cá nhân/Pinyin của người đại diện pháp luật FDI hoặc thương hiệu sản phẩm thuộc công ty đó).',
-      '- WRONG_COMPANY_RENAME: Google tìm thấy email này thuộc doanh nghiệp/công ty KHÁC hợp lệ (hoặc companyName đang là tiêu đề tuyển dụng). Ghi tên công ty đúng vào "realCompanyName".',
-      '- CONFIRMED_JUNK: Google xác nhận email là tòa soạn báo, ban biên tập, cổng pháp luật, đơn vị thiết kế web hoặc tài khoản QA/test.',
-      '- PLAUSIBLE_KEEP: Không có dấu hiệu mâu thuẫn hay rác trung gian trên Google.',
-      'QUAN TRỌNG: Chỉ xuất ra DUY NHẤT 1 mảng JSON hợp lệ theo định dạng sau, không viết chữ thừa bên ngoài:',
-      '[{"id":"...","verdict":"VERIFIED_MATCH|WRONG_COMPANY_RENAME|CONFIRMED_JUNK|PLAUSIBLE_KEEP","realCompanyName":null,"reason":"bằng chứng ngắn gọn tiếng Việt"}]',
-      JSON.stringify(chunkPayloadItems),
-    ].join('\n');
-
-    let parsedChunkArr: Phase2ItemVerdict[] = [];
-    let chunkUsedSearch = false;
-
-    const canTryNativeSearch = Date.now() >= getRuntimeState().nativeSearchToolCooldownUntil;
-    if (canTryNativeSearch) {
-      try {
-        const groundingCall = await callGeminiGenerateWithFallback({
-          apiKey: resolved.apiKey,
-          prompt: groundingPrompt,
-          useGoogleSearch: true,
-          preferredModel: usedModel,
-          discoveredModels,
-          maxCandidatesToTry: 2,
-          persistWorkingModel: false,
-        });
-        usedModel = groundingCall.usedModel;
-        parsedChunkArr = extractJsonArrayRobust<Phase2ItemVerdict>(
-          extractGeminiResponseText(groundingCall.rawJson)
-        );
-        if (parsedChunkArr.length > 0) {
-          chunkUsedSearch = true;
-        }
-      } catch {
-        // Any native search failure (400/403/404/429/timeout) activates 30m cooldown and triggers Step 2B
-        getRuntimeState().nativeSearchToolCooldownUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
-      }
-    }
-
-    if (!chunkUsedSearch) {
-      if (Date.now() >= getRuntimeState().nativeSearchToolCooldownUntil) {
-        getRuntimeState().nativeSearchToolCooldownUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
-      }
-      usedGroundingFallback = true;
-      if (!loggedDowngradeNotice) {
-        logs.push(
-          formatTimeLog(
-            `[Đối chiếu Web] Tool google_search trực tiếp bị giới hạn trên tài khoản -> Đã tự chuyển sang thu thập bằng chứng Web phía Server + ${usedModel}`
-          )
-        );
-        loggedDowngradeNotice = true;
-      }
-
-      try {
-        const evidenceRes = await collectServerWebEvidenceAndVerify(
-          chunk,
-          resolved.apiKey,
-          usedModel,
-          discoveredModels
-        );
-        usedModel = evidenceRes.usedModel;
-        parsedChunkArr = evidenceRes.verdicts;
-      } catch (err) {
-        const status = err instanceof GeminiHttpError ? err.status : 500;
-        if (status === 429) {
-          const afterPartialScan = await scanDatabaseMismatches();
-          logs.push(
-            formatTimeLog(
-              '[GEMINI 429] Chạm giới hạn tốc độ RPM ở bước Web Evidence (HTTP 429). Tự động chờ 15 giây rồi chạy tiếp...'
-            )
-          );
-          return {
-            ok: true,
-            rateLimited: true,
-            retryAfterSeconds: 15,
-            partialProcessed: outcomes.length,
-            processedCount: outcomes.length,
-            verifiedOkCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_VERIFIED_OK').length,
-            suggestRenameCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_SUGGEST_RENAME')
-              .length,
-            confirmedJunkCount: outcomes.filter((o) => o.auditStatus === 'CONFIRMED_JUNK').length,
-            remainingNeedsCheck: afterPartialScan.needsGoogleCheckCount,
-            usedModel,
-            usedGroundingFallback,
-            results: outcomes,
-            logs,
-          };
-        }
-        throw err;
-      }
-    }
-
-    const chunkMap = new Map(parsedChunkArr.map((x) => [x.id, x]));
-    const chunkUpdates: GoogleAuditItemOutcome[] = [];
-
-    for (const row of chunk) {
-      const item = chunkMap.get(row.id);
-      if (!item) {
-        chunkUpdates.push({
-          id: row.id,
-          email: row.email,
-          companyName: row.companyName,
-          auditStatus: 'GOOGLE_VERIFIED_OK',
-          suggestedCompany: null,
-          auditNote: chunkUsedSearch
-            ? `[Google Search - ${usedModel}] Không ghi nhận mâu thuẫn`
-            : `[Web Evidence - ${usedModel}] Không ghi nhận dấu hiệu sai lệch`,
-          usedWebSearch: chunkUsedSearch,
-        });
-        continue;
-      }
-
-      if (item.verdict === 'CONFIRMED_JUNK') {
-        chunkUpdates.push({
-          id: row.id,
-          email: row.email,
-          companyName: row.companyName,
-          auditStatus: 'CONFIRMED_JUNK',
-          suggestedCompany: null,
-          auditNote: item.reason || 'Xác nhận là email rác / cổng trung gian',
-          usedWebSearch: chunkUsedSearch,
-        });
-      } else if (
-        item.verdict === 'WRONG_COMPANY_RENAME' &&
-        item.realCompanyName &&
-        item.realCompanyName.trim().length >= 3 &&
-        item.realCompanyName.trim().toLowerCase() !== row.companyName.trim().toLowerCase()
-      ) {
-        chunkUpdates.push({
-          id: row.id,
-          email: row.email,
-          companyName: row.companyName,
-          auditStatus: 'GOOGLE_SUGGEST_RENAME',
-          suggestedCompany: item.realCompanyName.trim(),
-          auditNote: item.reason || `Tìm thấy công ty thật: ${item.realCompanyName.trim()}`,
-          usedWebSearch: chunkUsedSearch,
-        });
-      } else {
-        chunkUpdates.push({
-          id: row.id,
-          email: row.email,
-          companyName: row.companyName,
-          auditStatus: 'GOOGLE_VERIFIED_OK',
-          suggestedCompany: null,
-          auditNote:
-            item.reason ||
-            (chunkUsedSearch
-              ? `[Google Search - ${usedModel}] Xác nhận khớp doanh nghiệp`
-              : `[Web Evidence - ${usedModel}] Xác nhận giữ lại`),
-          usedWebSearch: chunkUsedSearch,
-        });
-      }
-    }
-
-    if (chunkUpdates.length > 0) {
-      await prisma.$transaction(async (tx) => {
-        for (const up of chunkUpdates) {
-          await tx.businessGmail.update({
-            where: { id: up.id },
-            data: {
-              auditStatus: up.auditStatus,
-              auditNote: up.auditNote,
-              suggestedCompany: up.suggestedCompany,
-              auditedAt: new Date(),
-            },
-          });
-        }
-      });
-      outcomes.push(...chunkUpdates);
-      logs.push(
-        formatTimeLog(
-          `[${chunkUsedSearch ? 'GOOGLE SEARCH' : 'WEB EVIDENCE'} - ${usedModel}] Đã xác minh ${chunkUpdates.length} email.`
-        )
-      );
-    }
-  }
-
-  const afterScan = await scanDatabaseMismatches();
   return {
     ok: true,
-    rateLimited: false,
-    retryAfterSeconds: 0,
+    rateLimited: sawAllRateLimited && outcomes.length === 0,
+    retryAfterSeconds,
     partialProcessed: outcomes.length,
     processedCount: outcomes.length,
     verifiedOkCount: outcomes.filter((o) => o.auditStatus === 'GOOGLE_VERIFIED_OK').length,
@@ -1453,6 +2061,10 @@ export async function verifyAuditBatchWithGoogle(
     remainingNeedsCheck: afterScan.needsGoogleCheckCount,
     usedModel,
     usedGroundingFallback,
+    poolSlots: manager.getSnapshots(),
+    readyKeysCount: manager.getReadyCount(),
+    totalKeysCount: manager.getSize(),
+    parallelWorkers,
     results: outcomes,
     logs,
   };

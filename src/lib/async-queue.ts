@@ -1609,7 +1609,7 @@ export const cddnAuthOriginGate: Tv247OriginGate =
 export const onlineGovOriginGate: Tv247OriginGate =
   globalForTv247Gate.__onlineGovOriginGate ??
   (globalForTv247Gate.__onlineGovOriginGate = new Tv247OriginGate({
-    SINGLE_MACHINE: { concurrency: 2, minDelayMs: 400, maxDelayMs: 800 },
+    SINGLE_MACHINE: { concurrency: 1, minDelayMs: 450, maxDelayMs: 850 },
     MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 900, maxDelayMs: 1500 },
   }));
 
@@ -2480,20 +2480,27 @@ export async function fetchCddnResilient(
 
 export class OnlineGovCookieJar {
   private readonly cookies = new Map<string, string>();
+  private initLogged = false;
 
   capture(setCookieHeader?: string | string[]): number {
     if (!setCookieHeader) return 0;
     const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
     let added = 0;
     for (const raw of list) {
-      const pair = String(raw).split(';')[0]?.trim() || '';
+      const segments = String(raw).split(';');
+      const pair = segments[0]?.trim() || '';
       const eq = pair.indexOf('=');
       if (eq > 0) {
         const name = pair.slice(0, eq).trim();
         const val = pair.slice(eq + 1).trim();
+        const isExpired = segments.some((seg) => /max-age\s*=\s*0\b/i.test(seg));
         if (name) {
-          this.cookies.set(name, val);
-          added += 1;
+          if (isExpired && !val) {
+            this.cookies.delete(name);
+          } else {
+            this.cookies.set(name, val);
+            added += 1;
+          }
         }
       }
     }
@@ -2510,9 +2517,33 @@ export class OnlineGovCookieJar {
     return this.cookies.has('ASP.NET_SessionId') || this.cookies.size > 0;
   }
 
+  hasLoggedInit(): boolean {
+    return this.initLogged;
+  }
+
+  markLoggedInit(): void {
+    this.initLogged = true;
+  }
+
+  clear(): void {
+    this.cookies.clear();
+    this.initLogged = false;
+  }
+
   size(): number {
     return this.cookies.size;
   }
+}
+
+const globalForOnlineGovJar = globalThis as unknown as {
+  __tv247SharedOnlineGovCookieJar?: OnlineGovCookieJar;
+};
+
+export function getSharedOnlineGovCookieJar(): OnlineGovCookieJar {
+  if (!globalForOnlineGovJar.__tv247SharedOnlineGovCookieJar) {
+    globalForOnlineGovJar.__tv247SharedOnlineGovCookieJar = new OnlineGovCookieJar();
+  }
+  return globalForOnlineGovJar.__tv247SharedOnlineGovCookieJar;
 }
 
 export interface FetchOnlineGovOptions {
@@ -2538,8 +2569,14 @@ export async function fetchOnlineGovResilient(
   redirectedForCookie: boolean;
   error?: string;
 }> {
-  const timeoutMs = Math.max(4000, Math.min(25000, options.timeoutMs ?? 18000));
-  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  const isLoadPage = /LoadPage/i.test(url);
+  const timeoutMs = isLoadPage
+    ? Math.max(4000, Math.min(15000, options.timeoutMs ?? 15000))
+    : Math.max(4000, Math.min(20000, options.timeoutMs ?? 15000));
+  const maxRetries = isLoadPage
+    ? Math.max(0, Math.min(1, options.maxRetries ?? 1))
+    : Math.max(0, Math.min(2, options.maxRetries ?? 1));
+  const totalBudgetMs = isLoadPage ? 32000 : 38000;
   const startedAt = Date.now();
   let redirectedForCookie = false;
 
@@ -2547,11 +2584,18 @@ export async function fetchOnlineGovResilient(
     targetUrl: string,
     method: 'GET' | 'POST',
     bodyStr: string | undefined,
-    hopsLeft: number
+    hopsLeft: number,
+    hopDeadlineMs: number
   ): Promise<{ ok: boolean; status: number; finalUrl: string; body: string; error?: string }> =>
     new Promise((resolve) => {
       if (options.signal?.aborted) {
         resolve({ ok: false, status: 0, finalUrl: targetUrl, body: '', error: 'ABORTED' });
+        return;
+      }
+
+      const remainingMs = hopDeadlineMs - Date.now();
+      if (remainingMs <= 100) {
+        resolve({ ok: false, status: 0, finalUrl: targetUrl, body: '', error: 'HARD_TIMEOUT' });
         return;
       }
 
@@ -2581,6 +2625,14 @@ export async function fetchOnlineGovResilient(
       }
 
       let settled = false;
+      let hardTimer: NodeJS.Timeout | undefined;
+      let reqRef: http.ClientRequest | undefined;
+      let resRef: http.IncomingMessage | undefined;
+
+      const onAbort = () => {
+        reqRef?.destroy(new Error('ABORTED'));
+      };
+
       const finish = (val: {
         ok: boolean;
         status: number;
@@ -2590,8 +2642,30 @@ export async function fetchOnlineGovResilient(
       }) => {
         if (settled) return;
         settled = true;
+        if (hardTimer) clearTimeout(hardTimer);
+        options.signal?.removeEventListener('abort', onAbort);
         resolve(val);
       };
+
+      hardTimer = setTimeout(() => {
+        try {
+          reqRef?.destroy(new Error('HARD_TIMEOUT'));
+        } catch {
+          // ignore
+        }
+        try {
+          resRef?.destroy(new Error('HARD_TIMEOUT'));
+        } catch {
+          // ignore
+        }
+        finish({
+          ok: false,
+          status: 0,
+          finalUrl: u.toString(),
+          body: '',
+          error: 'HARD_TIMEOUT',
+        });
+      }, Math.min(timeoutMs, remainingMs));
 
       const req = lib.request(
         u,
@@ -2601,9 +2675,10 @@ export async function fetchOnlineGovResilient(
           rejectUnauthorized: false,
           servername: u.hostname,
           family: 4,
-          timeout: timeoutMs,
+          timeout: Math.min(timeoutMs, remainingMs),
         },
         (res) => {
+          resRef = res;
           options.cookieJar.capture(res.headers['set-cookie']);
           const status = res.statusCode || 0;
 
@@ -2617,7 +2692,9 @@ export async function fetchOnlineGovResilient(
             if (nextUrl.includes('AspxAutoDetectCookieSupport')) {
               redirectedForCookie = true;
             }
-            void performSingleHop(nextUrl, 'GET', undefined, hopsLeft - 1).then(finish);
+            void performSingleHop(nextUrl, 'GET', undefined, hopsLeft - 1, hopDeadlineMs).then(
+              finish
+            );
             return;
           }
 
@@ -2651,9 +2728,7 @@ export async function fetchOnlineGovResilient(
         }
       );
 
-      const onAbort = () => {
-        req.destroy(new Error('ABORTED'));
-      };
+      reqRef = req;
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
       req.on('timeout', () => {
@@ -2667,9 +2742,6 @@ export async function fetchOnlineGovResilient(
           body: '',
           error: err.message,
         });
-      });
-      req.on('close', () => {
-        options.signal?.removeEventListener('abort', onAbort);
       });
 
       if (method === 'POST' && bodyStr !== undefined) {
@@ -2688,15 +2760,36 @@ export async function fetchOnlineGovResilient(
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     if (options.signal?.aborted || isGlobalStopRequested()) break;
+    const elapsedTotal = Date.now() - startedAt;
+    if (elapsedTotal >= totalBudgetMs - 500) break;
+
+    const attemptBudgetMs = Math.min(timeoutMs, totalBudgetMs - elapsedTotal);
     const hopStart = Date.now();
-    lastRes = await onlineGovOriginGate.schedule(
-      () => performSingleHop(url, options.method || 'GET', options.body, 6),
-      { hardTimeoutMs: timeoutMs + 3000, onWatchdogTimeout: options.onRetryLog }
-    );
+    try {
+      lastRes = await onlineGovOriginGate.schedule(
+        () =>
+          performSingleHop(
+            url,
+            options.method || 'GET',
+            options.body,
+            6,
+            Date.now() + attemptBudgetMs
+          ),
+        {
+          signal: options.signal,
+          hardTimeoutMs: attemptBudgetMs + 1500,
+          onWatchdogTimeout: options.onRetryLog,
+        }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'HARD_TIMEOUT';
+      lastRes = { ok: false, status: 0, finalUrl: url, body: '', error: msg };
+    }
     const hopElapsed = Date.now() - hopStart;
 
     if (lastRes.ok) {
-      if (redirectedForCookie) {
+      if (redirectedForCookie && !options.cookieJar.hasLoggedInit()) {
+        options.cookieJar.markLoggedInit();
         diagnosticLogger.log({
           level: 'INFO',
           lane: 'LANE1_DIR',
@@ -2756,9 +2849,12 @@ export async function fetchOnlineGovResilient(
     });
 
     if (!retryable || attempt >= maxRetries) break;
-    const waitMs = DEFAULT_DIR_RETRY_DELAYS_MS[attempt] ?? 2000;
+    if (Date.now() - startedAt >= totalBudgetMs - 1500) break;
+    const waitMs = Math.min(1200, DEFAULT_DIR_RETRY_DELAYS_MS[attempt] ?? 1200);
     options.onRetryLog?.(
-      formatTimeLog(`[ONLINEGOV HTTP ${lastRes.status}] Thử lại lần ${attempt + 1}/${maxRetries} sau ${Math.round(waitMs / 100) / 10}s.`)
+      formatTimeLog(
+        `[ONLINEGOV HTTP ${lastRes.status}] Thử lại lần ${attempt + 1}/${maxRetries} sau ${Math.round(waitMs / 100) / 10}s.`
+      )
     );
     await sleepInterruptible(waitMs, options.signal);
   }

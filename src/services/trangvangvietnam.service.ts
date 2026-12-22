@@ -78,15 +78,30 @@ export const TVVN_PRIORITY_REGIONS: Array<{ code: string; name: string; slug: st
   { code: 'ha-tinh', name: 'Hà Tĩnh', slug: 'hà_tĩnh' },
 ];
 
-export const TVVN_DEFAULT_CATEGORIES: Array<{ code: string; name: string; keyword: string }> = [
+export const TVVN_DEFAULT_CATEGORIES: Array<{
+  code: string;
+  name: string;
+  keyword: string;
+  fallbackKeywords?: string[];
+}> = [
   { code: 'psearch-email', name: 'Danh bạ công ty có Email (/psearch/email.html)', keyword: '' },
   { code: 'co-khi', name: 'Cơ khí - Gia công cơ khí', keyword: 'cơ khí' },
-  { code: 'cong-nghiep-thiet-bi', name: 'Công nghiệp - Máy móc & Thiết bị', keyword: 'máy móc thiết bị công nghiệp' },
+  {
+    code: 'cong-nghiep-thiet-bi',
+    name: 'Công nghiệp - Máy móc & Thiết bị',
+    keyword: 'máy móc',
+    fallbackKeywords: ['thiết bị công nghiệp'],
+  },
   { code: 'bao-bi', name: 'Bao bì - In ấn bao bì', keyword: 'bao bì' },
   { code: 'hoa-chat', name: 'Hóa chất - Dung môi công nghiệp', keyword: 'hóa chất' },
   { code: 'dien-thiet-bi-dien', name: 'Điện & Thiết bị điện công nghiệp', keyword: 'thiết bị điện' },
-  { code: 'van-tai-giao-nhan', name: 'Vận tải - Giao nhận - Logistics', keyword: 'vận tải giao nhận' },
-  { code: 'nhua', name: 'Nhựa & Sản phẩm từ nhựa', keyword: 'sản xuất nhựa' },
+  {
+    code: 'van-tai-giao-nhan',
+    name: 'Vận tải - Giao nhận - Logistics',
+    keyword: 'vận tải',
+    fallbackKeywords: ['logistics'],
+  },
+  { code: 'nhua', name: 'Nhựa & Sản phẩm từ nhựa', keyword: 'nhựa' },
   { code: 'may-mac', name: 'May mặc - Dệt may thời trang', keyword: 'may mặc' },
   { code: 'go-do-go', name: 'Gỗ & Đồ gỗ nội thất', keyword: 'đồ gỗ' },
   { code: 'xay-dung', name: 'Xây dựng & Nhà thầu xây dựng', keyword: 'xây dựng' },
@@ -95,25 +110,116 @@ export const TVVN_DEFAULT_CATEGORIES: Array<{ code: string; name: string; keywor
   { code: 'in-an', name: 'In ấn & Quảng cáo thương hiệu', keyword: 'in ấn' },
   { code: 'thuc-pham', name: 'Thực phẩm & Đồ uống', keyword: 'thực phẩm' },
   { code: 'nong-san', name: 'Nông sản - Thức ăn chăn nuôi', keyword: 'nông sản' },
-  { code: 'du-lich-khach-san', name: 'Du lịch - Khách sạn - Nhà hàng', keyword: 'du lịch khách sạn' },
+  {
+    code: 'du-lich-khach-san',
+    name: 'Du lịch - Khách sạn - Nhà hàng',
+    keyword: 'khách sạn',
+    fallbackKeywords: ['du lịch'],
+  },
   { code: 'bat-dong-san', name: 'Bất động sản & Khu công nghiệp', keyword: 'bất động sản' },
   { code: 'y-te-duoc-pham', name: 'Y tế - Dược phẩm - Thiết bị y tế', keyword: 'dược phẩm' },
   { code: 'cong-nghe-thong-tin', name: 'Công nghệ thông tin - Phần mềm', keyword: 'công nghệ thông tin' },
   { code: 'dien-lanh', name: 'Điện lạnh & Điều hòa không khí', keyword: 'điện lạnh' },
-  { code: 'o-to-xe-may', name: 'Ô tô - Xe tải - Phụ tùng', keyword: 'phụ tùng ô tô' },
-  { code: 'giay-carton', name: 'Giấy & Bao bì carton', keyword: 'giấy carton' },
-  { code: 'inox-thep', name: 'Inox - Sắt thép kim loại', keyword: 'thép inox' },
+  { code: 'o-to-xe-may', name: 'Ô tô - Xe tải - Phụ tùng', keyword: 'ô tô' },
+  {
+    code: 'giay-carton',
+    name: 'Giấy & Bao bì carton',
+    keyword: 'bao bì',
+    fallbackKeywords: ['giấy'],
+  },
+  {
+    code: 'inox-thep',
+    name: 'Inox - Sắt thép kim loại',
+    keyword: 'inox',
+    fallbackKeywords: ['thép'],
+  },
   { code: 'bao-ho-lao-dong', name: 'Bảo hộ lao động & PCCC', keyword: 'bảo hộ lao động' },
-  { code: 'moi-truong', name: 'Môi trường - Xử lý nước thải', keyword: 'xử lý nước thải' },
-  { code: 'ke-toan-kiem-toan', name: 'Kế toán - Kiểm toán - Tư vấn thuế', keyword: 'dịch vụ kế toán' },
-  { code: 'luat-tu-van', name: 'Tư vấn doanh nghiệp - Sở hữu trí tuệ', keyword: 'tư vấn doanh nghiệp' },
+  { code: 'moi-truong', name: 'Môi trường - Xử lý nước thải', keyword: 'môi trường' },
+  { code: 'ke-toan-kiem-toan', name: 'Kế toán - Kiểm toán - Tư vấn thuế', keyword: 'kế toán' },
+  {
+    code: 'luat-tu-van',
+    name: 'Tư vấn doanh nghiệp - Sở hữu trí tuệ',
+    keyword: 'kế toán',
+    fallbackKeywords: ['luật'],
+  },
   { code: 'my-pham', name: 'Mỹ phẩm - Hóa mỹ phẩm', keyword: 'mỹ phẩm' },
   { code: 'thuy-san', name: 'Thủy hải sản chế biến', keyword: 'thủy sản' },
   { code: 'cao-su', name: 'Cao su & Vật liệu đàn hồi', keyword: 'cao su' },
   { code: 'noi-that', name: 'Trang trí nội thất - Kiến trúc', keyword: 'nội thất' },
-  { code: 'an-ninh-bao-ve', name: 'Dịch vụ bảo vệ - Camera an ninh', keyword: 'dịch vụ bảo vệ' },
-  { code: 'nang-luong', name: 'Năng lượng mặt trời & Dầu khí', keyword: 'năng lượng mặt trời' },
+  {
+    code: 'an-ninh-bao-ve',
+    name: 'Dịch vụ bảo vệ - Camera an ninh',
+    keyword: 'bảo vệ',
+    fallbackKeywords: ['camera'],
+  },
+  { code: 'nang-luong', name: 'Năng lượng mặt trời & Dầu khí', keyword: 'năng lượng' },
 ];
+
+const TVVN_COMPOUND_KEYWORD_ALIASES: Record<string, { primary: string; fallbacks: string[] }> = {
+  'du lịch khách sạn': { primary: 'khách sạn', fallbacks: ['du lịch'] },
+  'du_lịch_khách_sạn': { primary: 'khách sạn', fallbacks: ['du lịch'] },
+  'vận tải giao nhận': { primary: 'vận tải', fallbacks: ['logistics'] },
+  'vận_tải_giao_nhận': { primary: 'vận tải', fallbacks: ['logistics'] },
+  'máy móc thiết bị công nghiệp': { primary: 'máy móc', fallbacks: ['thiết bị công nghiệp'] },
+  'máy_móc_thiết_bị_công_nghiệp': { primary: 'máy móc', fallbacks: ['thiết bị công nghiệp'] },
+  'giấy carton': { primary: 'bao bì', fallbacks: ['giấy'] },
+  'giấy_carton': { primary: 'bao bì', fallbacks: ['giấy'] },
+  'thép inox': { primary: 'inox', fallbacks: ['thép'] },
+  'thép_inox': { primary: 'inox', fallbacks: ['thép'] },
+  'tư vấn doanh nghiệp': { primary: 'kế toán', fallbacks: ['luật'] },
+  'tư_vấn_doanh_nghiệp': { primary: 'kế toán', fallbacks: ['luật'] },
+  'sản xuất nhựa': { primary: 'nhựa', fallbacks: [] },
+  'sản_xuất_nhựa': { primary: 'nhựa', fallbacks: [] },
+  'phụ tùng ô tô': { primary: 'ô tô', fallbacks: [] },
+  'phụ_tùng_ô_tô': { primary: 'ô tô', fallbacks: [] },
+  'xử lý nước thải': { primary: 'môi trường', fallbacks: [] },
+  'xử_lý_nước_thải': { primary: 'môi trường', fallbacks: [] },
+  'dịch vụ kế toán': { primary: 'kế toán', fallbacks: [] },
+  'dịch_vụ_kế_toán': { primary: 'kế toán', fallbacks: [] },
+  'dịch vụ bảo vệ': { primary: 'bảo vệ', fallbacks: ['camera'] },
+  'dịch_vụ_bảo_vệ': { primary: 'bảo vệ', fallbacks: ['camera'] },
+  'năng lượng mặt trời': { primary: 'năng lượng', fallbacks: [] },
+  'năng_lượng_mặt_trời': { primary: 'năng lượng', fallbacks: [] },
+};
+
+export function resolveTvvnNormalizedKeywords(
+  rawKeyword: string,
+  catCode?: string
+): { primary: string; fallbacks: string[] } {
+  const cleanRaw = rawKeyword.trim().toLowerCase().replace(/\s+/g, ' ');
+  const alias = TVVN_COMPOUND_KEYWORD_ALIASES[cleanRaw];
+  if (alias) {
+    return { primary: alias.primary, fallbacks: [...alias.fallbacks] };
+  }
+
+  const normalizedCatCode = (catCode || '').replace(TVVN_CAT_PREFIX, '').trim();
+  const catObj = TVVN_DEFAULT_CATEGORIES.find((c) => c.code === normalizedCatCode);
+  if (catObj && catObj.keyword) {
+    if (!cleanRaw || cleanRaw === catObj.keyword.toLowerCase()) {
+      return {
+        primary: catObj.keyword,
+        fallbacks: [...(catObj.fallbackKeywords || [])],
+      };
+    }
+  }
+
+  const words = cleanRaw.split(' ').filter(Boolean);
+  const autoFallbacks: string[] = [];
+  if (words.length >= 3) {
+    autoFallbacks.push(words.slice(0, 2).join(' '));
+  }
+  if (catObj?.fallbackKeywords) {
+    for (const fb of catObj.fallbackKeywords) {
+      if (fb.toLowerCase() !== cleanRaw && !autoFallbacks.includes(fb)) {
+        autoFallbacks.push(fb);
+      }
+    }
+  }
+  return {
+    primary: cleanRaw || catObj?.keyword || 'doanh nghiệp',
+    fallbacks: autoFallbacks,
+  };
+}
 
 export interface ParsedTvvnEntry {
   kind: 'LIST' | 'DETAIL' | 'INVALID';
@@ -221,12 +327,18 @@ export function parseTrangVangVietNamUrl(rawUrl: string): ParsedTvvnEntry {
 
   const segs = u.pathname.split('/').filter(Boolean);
   if (pathLower.startsWith('/srch/') && segs.length >= 3) {
+    const rawProvSeg = segs[1];
+    const rawKwSeg = segs[2].replace(/\.html$/i, '');
+    const normalizedUrl = new URL(u.toString());
+    if (!/\.html$/i.test(normalizedUrl.pathname)) {
+      normalizedUrl.pathname = `/srch/${rawProvSeg}/${rawKwSeg}.html`;
+    }
     return {
       kind: 'LIST',
-      provinceSlug: decodeURIComponent(segs[1]),
-      keyword: decodeURIComponent(segs[2]).replace(/\.html$/i, '').replace(/_/g, ' '),
+      provinceSlug: decodeURIComponent(rawProvSeg),
+      keyword: decodeURIComponent(rawKwSeg).replace(/_/g, ' '),
       page,
-      directListUrl: u.toString(),
+      directListUrl: normalizedUrl.toString(),
     };
   }
 
@@ -287,13 +399,14 @@ export function buildTvvnEntryUrl(params: {
     };
   }
 
-  const keywordText = (
+  const rawKeywordText = (
     params.keyword?.trim() ||
     catObj?.keyword ||
     rawCatCode.replace(/-/g, ' ') ||
     'doanh nghiệp'
   ).trim();
-  const kwSlug = keywordText.toLowerCase().replace(/\s+/g, '_');
+  const normalizedKw = resolveTvvnNormalizedKeywords(rawKeywordText, rawCatCode);
+  const kwSlug = normalizedKw.primary.toLowerCase().replace(/\s+/g, '_');
   const provSlug =
     regionObj?.slug ||
     (rawRegionCode
@@ -301,9 +414,9 @@ export function buildTvvnEntryUrl(params: {
       : 'tp._hồ_chí_minh_(tphcm)');
 
   return {
-    url: `${TVVN_ORIGIN}/srch/${encodeURIComponent(provSlug)}/${encodeURIComponent(kwSlug)}?page=${page}`,
+    url: `${TVVN_ORIGIN}/srch/${encodeURIComponent(provSlug)}/${encodeURIComponent(kwSlug)}.html?page=${page}`,
     regionLabel: regionObj?.name || rawRegionCode || 'TP. Hồ Chí Minh (TPHCM)',
-    categoryLabel: params.keyword?.trim() || catObj?.name || keywordText,
+    categoryLabel: params.keyword?.trim() || catObj?.name || normalizedKw.primary,
   };
 }
 
@@ -642,7 +755,7 @@ export async function syncTrangVangVietNamTaxonomy(): Promise<{
     type: 'REGION' as const,
     code: `${TVVN_REGION_PREFIX}${r.code}`,
     name: r.name,
-    url: `${TVVN_ORIGIN}/srch/${encodeURIComponent(r.slug)}/doanh_nghi%E1%BB%87p?page=1`,
+    url: `${TVVN_ORIGIN}/srch/${encodeURIComponent(r.slug)}/doanh_nghi%E1%BB%87p.html?page=1`,
   }));
 
   const categoryMap = new Map<string, { type: 'CATEGORY'; code: string; name: string; url: string }>();
@@ -654,7 +767,7 @@ export async function syncTrangVangVietNamTaxonomy(): Promise<{
       url:
         c.code === 'psearch-email'
           ? `${TVVN_ORIGIN}/psearch/email.html?page=1`
-          : `${TVVN_ORIGIN}/srch/tp._h%E1%BB%93_ch%C3%AD_minh_(tphcm)/${encodeURIComponent(c.keyword.replace(/\s+/g, '_'))}?page=1`,
+          : `${TVVN_ORIGIN}/srch/tp._h%E1%BB%93_ch%C3%AD_minh_(tphcm)/${encodeURIComponent(c.keyword.replace(/\s+/g, '_'))}.html?page=1`,
     });
   }
 
@@ -1002,6 +1115,27 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   );
 
   let prevPageListingSig = '';
+  let activeEntryUrlOverride: string | null = null;
+
+  const resolvePageEntry = (pageNum: number) => {
+    const base = buildTvvnEntryUrl({
+      provinceSlug: params.provinceSlug,
+      categorySlug: params.categorySlug,
+      keyword: params.keyword,
+      directUrl: params.directUrl,
+      page: pageNum,
+    });
+    if (activeEntryUrlOverride) {
+      try {
+        const u = new URL(activeEntryUrlOverride);
+        u.searchParams.set('page', String(pageNum));
+        return { ...base, url: u.toString() };
+      } catch {
+        // fallback to base URL
+      }
+    }
+    return base;
+  };
 
   for (let page = 1; page <= maxPages; page += 1) {
     if (params.signal?.aborted || isGlobalStopRequested()) break;
@@ -1009,13 +1143,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       await sleep(150);
     }
 
-    const entry = buildTvvnEntryUrl({
-      provinceSlug: params.provinceSlug,
-      categorySlug: params.categorySlug,
-      keyword: params.keyword,
-      directUrl: params.directUrl,
-      page,
-    });
+    let entry = resolvePageEntry(page);
 
     let listRes = usingCfBridge
       ? await fetchTvvnViaChromeBridge(entry.url, {
@@ -1063,19 +1191,91 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       break;
     }
 
-    const parsed = parseTvvnListingCardsHtml(
+    let parsed = parseTvvnListingCardsHtml(
       listRes.body,
       entry.url,
       entry.regionLabel,
       entry.categoryLabel
     );
+
+    if (parsed.items.length === 0 && page === 1 && !params.directUrl?.trim()) {
+      const fallbackUrls: string[] = [];
+      const discoveredLinks = extractTvvnCategoryLinksFromHtml(listRes.body);
+      const cateProvinceLink = discoveredLinks.find((l) => l.url.includes('/cateprovinces/'));
+      if (cateProvinceLink?.url && cateProvinceLink.url !== entry.url) {
+        fallbackUrls.push(cateProvinceLink.url);
+      }
+
+      const rawCatCode = (params.categorySlug || '').replace(TVVN_CAT_PREFIX, '').trim();
+      const rawRegionCode = (params.provinceSlug || '').replace(TVVN_REGION_PREFIX, '').trim();
+      const regionObj = TVVN_PRIORITY_REGIONS.find(
+        (r) =>
+          r.code === rawRegionCode ||
+          r.slug === rawRegionCode ||
+          r.name.toLowerCase() === rawRegionCode.toLowerCase()
+      );
+      const provSlug =
+        regionObj?.slug ||
+        (rawRegionCode
+          ? rawRegionCode.toLowerCase().trim().replace(/\s+/g, '_')
+          : 'tp._hồ_chí_minh_(tphcm)');
+      const catObj = TVVN_DEFAULT_CATEGORIES.find((c) => c.code === rawCatCode);
+      const kwPlan = resolveTvvnNormalizedKeywords(
+        params.keyword?.trim() || catObj?.keyword || '',
+        rawCatCode
+      );
+      for (const altKw of kwPlan.fallbacks) {
+        const altSlug = altKw.toLowerCase().trim().replace(/\s+/g, '_');
+        const altUrl = `${TVVN_ORIGIN}/srch/${encodeURIComponent(provSlug)}/${encodeURIComponent(altSlug)}.html?page=1`;
+        if (altUrl !== entry.url && !fallbackUrls.includes(altUrl)) {
+          fallbackUrls.push(altUrl);
+        }
+      }
+
+      for (const candidateUrl of fallbackUrls.slice(0, 2)) {
+        if (params.signal?.aborted || isGlobalStopRequested()) break;
+        const fbRes = usingCfBridge
+          ? await fetchTvvnViaChromeBridge(candidateUrl, {
+              mode: 'LIST_NAV',
+              actionLabel: `[TVVN Fallback] ${entry.categoryLabel}`,
+            })
+          : await fetchTvvnResilient(candidateUrl, {
+              signal: params.signal,
+              maxRetries: 0,
+            });
+        if (!fbRes.ok || isTvvnCloudflareBlocked(fbRes.status, fbRes.body)) continue;
+        const fbParsed = parseTvvnListingCardsHtml(
+          fbRes.body,
+          candidateUrl,
+          entry.regionLabel,
+          entry.categoryLabel
+        );
+        if (fbParsed.items.length > 0) {
+          activeEntryUrlOverride = candidateUrl;
+          entry = { ...entry, url: candidateUrl };
+          listRes = fbRes;
+          parsed = fbParsed;
+          diagnosticLogger.log({
+            level: 'INFO',
+            lane: 'LANE1_DIR',
+            source: 'TRANGVANGVIETNAM',
+            code: 'TVVN_FALLBACK_HIT',
+            message: `Tự động chuyển URL dự phòng thành công (+${fbParsed.items.length} DN): ${candidateUrl}`,
+            url: candidateUrl,
+            httpStatus: fbRes.status,
+          });
+          break;
+        }
+      }
+    }
+
     if (parsed.items.length === 0) {
       diagnosticLogger.log({
-        level: 'WARN',
+        level: 'INFO',
         lane: 'LANE1_DIR',
         source: 'TRANGVANGVIETNAM',
         code: 'ZERO_COMPANIES_ON_PAGE',
-        message: `Trang Vàng VN trang ${page} trả HTTP ${listRes.status} nhưng bóc được 0 doanh nghiệp (${listRes.body.length} bytes).`,
+        message: `Trang Vàng VN (${entry.regionLabel} / ${entry.categoryLabel}) trang ${page} không có doanh nghiệp (${listRes.body.length} bytes).`,
         url: entry.url,
         httpStatus: listRes.status,
       });
