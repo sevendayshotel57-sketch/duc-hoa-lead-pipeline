@@ -573,6 +573,24 @@ export async function isTvvnChromeBridgeReady(): Promise<{
   }
 }
 
+export async function isTvvnBridgeOpen(): Promise<boolean> {
+  const ready = await isTvvnChromeBridgeReady();
+  return ready.open;
+}
+
+export function shouldCloseChrome9222OnStart(params: {
+  useChrome9222?: boolean;
+  sources?: string[];
+  allowTvvnCfBridge?: boolean;
+  tvvnBridgeAlreadyOpen?: boolean;
+}): boolean {
+  if (params.useChrome9222 === true) return false;
+  const includesTvvn = Array.isArray(params.sources) && params.sources.includes('TRANGVANGVIETNAM');
+  if (includesTvvn && params.allowTvvnCfBridge !== false) return false;
+  if (includesTvvn && params.tvvnBridgeAlreadyOpen === true) return false;
+  return true;
+}
+
 export async function openTvvnCloudflareBridge(
   targetUrl = 'https://www.trangvangvietnam.com/'
 ): Promise<TempChromeStatus> {
@@ -910,4 +928,226 @@ export async function fetchTvvnViaChromeBridge(
   } finally {
     releaseLock();
   }
+}
+
+export interface TvvnDetailBatchItemResult {
+  url: string;
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  body: string;
+  challengeBlocked?: boolean;
+  error?: string;
+}
+
+/**
+ * Fetches multiple Trang Vang VN /listings/ detail pages via in-page same-origin fetch
+ * inside the active Chrome 9222 tab (default concurrency=3, stagger 180-350ms).
+ * Automatically throttles down to concurrency=1 if HTTP 403/429 or a Cloudflare challenge appears.
+ */
+export async function fetchTvvnDetailsBatchViaChromeBridge(
+  urls: string[],
+  options: {
+    concurrency?: number;
+    minJitterMs?: number;
+    maxJitterMs?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<TvvnDetailBatchItemResult[]> {
+  if (urls.length === 0) return [];
+  const requestedConcurrency = Math.min(3, Math.max(1, options.concurrency ?? 3));
+  const minJitterMs = Math.max(0, options.minJitterMs ?? 180);
+  const maxJitterMs = Math.max(minJitterMs, options.maxJitterMs ?? 350);
+
+  const st = getChromeState();
+  const prevLock = st.navLock || Promise.resolve();
+  let releaseLock!: () => void;
+  st.navLock = new Promise<void>((res) => {
+    releaseLock = res;
+  });
+  await prevLock.catch(() => {});
+
+  const fallbackUrls: string[] = [];
+  const resultsByUrl = new Map<string, TvvnDetailBatchItemResult>();
+  let needSequentialFallback = false;
+
+  try {
+    const { page } = await launchOrConnectTempChrome('trangvangvietnam.com');
+    const curUrl = page.url();
+    let curOrigin = '';
+    try {
+      if (/^https?:/i.test(curUrl)) {
+        curOrigin = new URL(curUrl).origin;
+      }
+    } catch {
+      curOrigin = '';
+    }
+
+    const sameOriginJobs: Array<{ rawUrl: string; targetUrl: string; relPath: string }> = [];
+    for (const rawUrl of urls) {
+      const targetUrl = normalizeUrlToTabOrigin(rawUrl, curUrl);
+      try {
+        const tgt = new URL(targetUrl);
+        if (curOrigin && curOrigin === tgt.origin) {
+          sameOriginJobs.push({ rawUrl, targetUrl, relPath: `${tgt.pathname}${tgt.search}` });
+          continue;
+        }
+      } catch {
+        // Fallback below
+      }
+      fallbackUrls.push(rawUrl);
+    }
+
+    if (sameOriginJobs.length > 0) {
+      let effectiveConcurrency = requestedConcurrency;
+      let challengeStopped = false;
+      let activeCount = 0;
+      let nextIdx = 0;
+
+      const runWorker = async (): Promise<void> => {
+        while (!challengeStopped && !options.signal?.aborted) {
+          while (activeCount >= effectiveConcurrency && !challengeStopped && !options.signal?.aborted) {
+            await sleep(40);
+          }
+          if (challengeStopped || options.signal?.aborted) break;
+          const idx = nextIdx;
+          if (idx >= sameOriginJobs.length) break;
+          nextIdx += 1;
+
+          const job = sameOriginJobs[idx];
+          activeCount += 1;
+          const itemStarted = Date.now();
+          try {
+            const jitter =
+              maxJitterMs <= minJitterMs
+                ? minJitterMs
+                : minJitterMs + Math.floor(Math.random() * (maxJitterMs - minJitterMs + 1));
+            if (jitter > 0) {
+              await sleep(jitter);
+            }
+            if (challengeStopped || options.signal?.aborted) break;
+
+            const fetched = await page
+              .evaluate(async (p: string) => {
+                try {
+                  const r = await window.fetch(p, {
+                    credentials: 'include',
+                    headers: { Accept: 'text/html,application/xhtml+xml' },
+                  });
+                  const text = await r.text();
+                  return { status: r.status, text };
+                } catch (e) {
+                  return { status: 0, text: String(e) };
+                }
+              }, job.relPath)
+              .catch(() => ({ status: 0, text: '' }));
+
+            const cfBlocked = isCloudflareChallengeHtml(fetched.status, fetched.text);
+            if (cfBlocked || fetched.status === 403 || fetched.status === 429) {
+              effectiveConcurrency = 1;
+              diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
+                ok: false,
+                httpStatus: fetched.status || 403,
+                latencyMs: Date.now() - itemStarted,
+                errorKind: fetched.status === 429 ? '429' : '403',
+                statusLabel: cfBlocked ? 'CF CHALLENGE' : `BRIDGE ${fetched.status}`,
+              });
+              if (cfBlocked) {
+                challengeStopped = true;
+                resultsByUrl.set(job.rawUrl, {
+                  url: job.rawUrl,
+                  ok: false,
+                  status: fetched.status || 403,
+                  finalUrl: job.targetUrl,
+                  body: fetched.text,
+                  challengeBlocked: true,
+                  error: 'CF_CHALLENGE_IN_BATCH_DETAIL',
+                });
+              } else {
+                resultsByUrl.set(job.rawUrl, {
+                  url: job.rawUrl,
+                  ok: false,
+                  status: fetched.status,
+                  finalUrl: job.targetUrl,
+                  body: fetched.text,
+                  error: `HTTP_${fetched.status}`,
+                });
+              }
+            } else if (fetched.status >= 200 && fetched.status < 300 && fetched.text.length > 500) {
+              diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
+                ok: true,
+                httpStatus: fetched.status,
+                latencyMs: Date.now() - itemStarted,
+                statusLabel: 'BRIDGE 200',
+              });
+              resultsByUrl.set(job.rawUrl, {
+                url: job.rawUrl,
+                ok: true,
+                status: fetched.status,
+                finalUrl: job.targetUrl,
+                body: fetched.text,
+              });
+            } else {
+              resultsByUrl.set(job.rawUrl, {
+                url: job.rawUrl,
+                ok: false,
+                status: fetched.status,
+                finalUrl: job.targetUrl,
+                body: fetched.text,
+                error: fetched.status === 0 ? fetched.text || 'FETCH_ERROR' : `HTTP_${fetched.status}`,
+              });
+            }
+          } finally {
+            activeCount -= 1;
+          }
+        }
+      };
+
+      const workerCount = Math.min(requestedConcurrency, sameOriginJobs.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    }
+
+    if (fallbackUrls.length > 0) {
+      needSequentialFallback = true;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Lỗi batch fetch Chrome 9222';
+    for (const rawUrl of urls) {
+      if (!resultsByUrl.has(rawUrl)) {
+        resultsByUrl.set(rawUrl, {
+          url: rawUrl,
+          ok: false,
+          status: 0,
+          finalUrl: rawUrl,
+          body: '',
+          error: msg,
+        });
+      }
+    }
+  } finally {
+    releaseLock();
+  }
+
+  if (needSequentialFallback && !options.signal?.aborted) {
+    for (const rawUrl of fallbackUrls) {
+      if (options.signal?.aborted) break;
+      const single = await fetchTvvnViaChromeBridge(rawUrl, {
+        mode: 'DETAIL_FETCH',
+      });
+      resultsByUrl.set(rawUrl, { url: rawUrl, ...single });
+      if (single.challengeBlocked) break;
+    }
+  }
+
+  return urls.map(
+    (u) =>
+      resultsByUrl.get(u) ?? {
+        url: u,
+        ok: false,
+        status: 0,
+        finalUrl: u,
+        body: '',
+        error: 'SKIPPED',
+      }
+  );
 }

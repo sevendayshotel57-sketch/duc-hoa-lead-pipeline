@@ -4,7 +4,11 @@ import {
   resumeTurboPipeline,
   startTurboPipeline,
 } from '@/services/turbo-engine.service';
-import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
+import {
+  closeTempChrome9222IfRunning,
+  isTvvnBridgeOpen,
+  shouldCloseChrome9222OnStart,
+} from '@/lib/chrome-temp-9222';
 import { UI_CONFIG, type TurboSpeedProfileId } from '@/config/ui-config';
 import type { Tv247PaceMode } from '@/lib/async-queue';
 import type {
@@ -28,6 +32,7 @@ export async function POST(request: NextRequest) {
       earlyExitOnEmail?: boolean;
       contactFirstCrawl?: boolean;
       skipVerification?: boolean;
+      incrementalFastSkip?: boolean;
       autoGeminiAudit?: boolean;
       deepFetchTvvnDetail?: boolean;
       allowTvvnCfBridge?: boolean;
@@ -59,12 +64,16 @@ export async function POST(request: NextRequest) {
     }
 
     const allowTvvnCfBridge = body.allowTvvnCfBridge !== false;
-    const usesTvvnBridge =
-      allowTvvnCfBridge &&
-      Array.isArray(body.sources) &&
-      body.sources.includes('TRANGVANGVIETNAM');
+    const tvvnBridgeAlreadyOpen = await isTvvnBridgeOpen().catch(() => false);
 
-    if (body.useChrome9222 !== true && !usesTvvnBridge) {
+    if (
+      shouldCloseChrome9222OnStart({
+        useChrome9222: body.useChrome9222 === true,
+        sources: body.sources,
+        allowTvvnCfBridge,
+        tvvnBridgeAlreadyOpen,
+      })
+    ) {
       await closeTempChrome9222IfRunning().catch(() => {});
     }
 
@@ -77,6 +86,7 @@ export async function POST(request: NextRequest) {
       earlyExitOnEmail: body.earlyExitOnEmail,
       contactFirstCrawl: body.contactFirstCrawl,
       skipVerification: body.skipVerification,
+      incrementalFastSkip: body.incrementalFastSkip !== false,
       autoGeminiAudit: Boolean(body.autoGeminiAudit),
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,
       allowTvvnCfBridge,

@@ -12,10 +12,16 @@ import {
   type Tv247PaceMode,
 } from '@/lib/async-queue';
 import {
+  fetchTvvnDetailsBatchViaChromeBridge,
   fetchTvvnViaChromeBridge,
   isCloudflareChallengeHtml,
   isTvvnChromeBridgeReady,
 } from '@/lib/chrome-temp-9222';
+import {
+  loadKnownEntityMemoryIndex,
+  shouldSkipTvvnDetailFetch,
+  type KnownEntityMemoryIndex,
+} from '@/lib/known-entity-index';
 import { diagnosticLogger } from '@/lib/diagnostic-logger';
 import {
   classifyAndNormalizeAnyEmail,
@@ -1731,6 +1737,8 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   directUrl?: string;
   maxPages?: number;
   deepFetchListingDetail?: boolean;
+  incrementalFastSkip?: boolean;
+  knownIndex?: KnownEntityMemoryIndex;
   tv247PaceMode?: Tv247PaceMode;
   useChrome9222?: boolean;
   allowTvvnCfBridge?: boolean;
@@ -1742,6 +1750,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
     totalPages: number;
     companiesSaved: number;
     pageCompaniesSaved?: number;
+    pageSkippedOld?: number;
   }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
@@ -1750,9 +1759,13 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   companiesSaved: number;
   websitesQueued: number;
   directGmailsSaved: number;
+  skippedOldCount: number;
 }> {
   await ensureSqliteWalMode();
   tvvnOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+
+  const incrementalFastSkip = params.incrementalFastSkip !== false;
+  const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
 
   // Auto-sweep authentic /findex catalog (prioritizing bold parent industries with largest (N))
   if (params.tvvnFindexAutoSweep) {
@@ -1760,6 +1773,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
     let totalCompaniesSaved = 0;
     let totalWebsitesQueued = 0;
     let totalDirectGmailsSaved = 0;
+    let totalSkippedOld = 0;
 
     let findexCatRows = await prisma.taxonomyItem.findMany({
       where: { type: 'CATEGORY', code: { startsWith: TVVN_FINDEX_PREFIX } },
@@ -1791,6 +1805,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       if (params.signal?.aborted || isGlobalStopRequested()) break;
       const subRes = await streamHarvestTrangVangVietNamForTurbo({
         ...params,
+        knownIndex: activeKnownIndex,
         tvvnFindexAutoSweep: false,
         categorySlug: cat.code,
         categoryUrl: cat.url || undefined,
@@ -1800,6 +1815,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       totalCompaniesSaved += subRes.companiesSaved;
       totalWebsitesQueued += subRes.websitesQueued;
       totalDirectGmailsSaved += subRes.directGmailsSaved;
+      totalSkippedOld += subRes.skippedOldCount;
     }
 
     return {
@@ -1807,6 +1823,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       companiesSaved: totalCompaniesSaved,
       websitesQueued: totalWebsitesQueued,
       directGmailsSaved: totalDirectGmailsSaved,
+      skippedOldCount: totalSkippedOld,
     };
   }
 
@@ -1823,6 +1840,11 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
   const deepFetchDetail = params.deepFetchListingDetail !== false;
   const allowBridge = params.allowTvvnCfBridge !== false;
 
+  const initialBridge = allowBridge ? await isTvvnChromeBridgeReady() : { open: false, hasTvvnTab: false };
+  let usingCfBridge = Boolean(
+    params.useChrome9222 === true || (allowBridge && initialBridge.open && initialBridge.hasTvvnTab)
+  );
+
   if (
     resolvedCatUrl &&
     params.tvvnProvinceCodes &&
@@ -1830,14 +1852,15 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
     !params.directUrl?.trim()
   ) {
     const firstRes = await fetchTvvnOrMirrorHtml(resolvedCatUrl, {
-      useChrome9222: params.useChrome9222,
+      useChrome9222: usingCfBridge,
       allowBridge,
       maxRetries: 0,
       signal: params.signal,
     });
+    if (firstRes.usedBridge) usingCfBridge = true;
     if (!firstRes.ok) {
       params.onLog?.(formatTimeLog(`[TVVN] Không tải được trang ngành gốc ${resolvedCatUrl} (HTTP ${firstRes.status}).`));
-      return { pagesScanned: 0, companiesSaved: 0, websitesQueued: 0, directGmailsSaved: 0 };
+      return { pagesScanned: 0, companiesSaved: 0, websitesQueued: 0, directGmailsSaved: 0, skippedOldCount: 0 };
     }
     const provinceLinks = extractTvvnCateProvinceLinks(firstRes.body, firstRes.finalUrl);
     const wantedBare = new Set(
@@ -1854,17 +1877,20 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
         message: `Trang ngành ${resolvedCatUrl} không có link /cateprovinces/ khớp với các tỉnh đã chọn -> Bỏ qua tức thì (0 URL /srch/ rỗng).`,
         url: resolvedCatUrl,
       });
-      return { pagesScanned: 0, companiesSaved: 0, websitesQueued: 0, directGmailsSaved: 0 };
+      return { pagesScanned: 0, companiesSaved: 0, websitesQueued: 0, directGmailsSaved: 0, skippedOldCount: 0 };
     }
 
     let pScanned = 0;
     let cSaved = 0;
     let wQueued = 0;
     let dSaved = 0;
+    let sSkipped = 0;
     for (const ml of matchedLinks) {
       if (params.signal?.aborted || isGlobalStopRequested()) break;
       const r = await streamHarvestTrangVangVietNamForTurbo({
         ...params,
+        knownIndex: activeKnownIndex,
+        useChrome9222: usingCfBridge,
         tvvnProvinceCodes: undefined,
         categoryUrl: undefined,
         directUrl: ml.url,
@@ -1873,25 +1899,26 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       cSaved += r.companiesSaved;
       wQueued += r.websitesQueued;
       dSaved += r.directGmailsSaved;
+      sSkipped += r.skippedOldCount;
     }
-    return { pagesScanned: pScanned, companiesSaved: cSaved, websitesQueued: wQueued, directGmailsSaved: dSaved };
+    return {
+      pagesScanned: pScanned,
+      companiesSaved: cSaved,
+      websitesQueued: wQueued,
+      directGmailsSaved: dSaved,
+      skippedOldCount: sSkipped,
+    };
   }
 
-  const initialBridge = allowBridge ? await isTvvnChromeBridgeReady() : { open: false, hasTvvnTab: false };
-  let usingCfBridge = Boolean(
-    params.useChrome9222 === true || (allowBridge && initialBridge.open && initialBridge.hasTvvnTab)
-  );
   let pagesScanned = 0;
   let companiesSaved = 0;
   let websitesQueued = 0;
   let directGmailsSaved = 0;
+  let skippedOldCount = 0;
+  let consecutiveZeroNewPages = 0;
 
-  const [existingSites, existingGmails] = await Promise.all([
-    prisma.businessSite.findMany({ select: { id: true, dedupeKey: true } }),
-    prisma.businessGmail.findMany({ select: { canonicalGmail: true } }),
-  ]);
-  const siteIdByDedupeKey = new Map(existingSites.map((s) => [s.dedupeKey, s.id]));
-  const knownCanonicalGmails = new Set(existingGmails.map((g) => g.canonicalGmail));
+  const siteIdByDedupeKey = activeKnownIndex.siteIdByDedupeKey;
+  const knownCanonicalGmails = activeKnownIndex.knownCanonicalGmails;
   const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
     async (task) => {
       await task();
@@ -2124,6 +2151,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
     pagesScanned += 1;
 
     let pageCompaniesSaved = 0;
+    let pageSkippedOld = 0;
     const STREAM_CHUNK_SIZE = 5;
     let cloudflareStoppedMidPage = false;
 
@@ -2132,54 +2160,88 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       const chunk = parsed.items.slice(cIdx, cIdx + STREAM_CHUNK_SIZE);
 
       if (deepFetchDetail) {
-        const needDetail = chunk.filter((c) => c.directGmails.length === 0 || !c.websiteUrl);
+        const needDetail: typeof chunk = [];
+        for (const card of chunk) {
+          const skipCheck = shouldSkipTvvnDetailFetch(card, activeKnownIndex);
+          if (skipCheck.skip) {
+            if (skipCheck.reason === 'KNOWN_IN_DB') {
+              pageSkippedOld += 1;
+              skippedOldCount += 1;
+            }
+            continue;
+          }
+          needDetail.push(card);
+        }
+
         if (needDetail.length > 0 && !params.signal?.aborted) {
-          await runConcurrent(
-            needDetail,
-            async (card) => {
-              if (params.signal?.aborted || isGlobalStopRequested() || cloudflareStoppedMidPage) {
-                return;
+          const applyDetailHtml = (card: (typeof chunk)[number], body: string) => {
+            const det = parseTvvnDetailHtml(body, card.listingUrl, card.companyName);
+            if (!card.websiteUrl && det.websiteUrl) {
+              card.rawWebsiteUrl = det.rawWebsiteUrl;
+              card.websiteUrl = det.websiteUrl;
+              card.cleanDomain = det.cleanDomain;
+              card.websiteStatus = det.websiteStatus;
+            }
+            const gmMap = new Map(card.directGmails.map((g) => [g.canonicalGmail, g]));
+            for (const g of det.directGmails) gmMap.set(g.canonicalGmail, g);
+            card.directGmails = Array.from(gmMap.values());
+            card.directWorkEmails = Array.from(
+              new Set([...card.directWorkEmails, ...det.directWorkEmails])
+            );
+            if (!card.address && det.address) card.address = det.address;
+            if (!card.phone && det.phone) card.phone = det.phone;
+          };
+
+          if (usingCfBridge) {
+            const batchResults = await fetchTvvnDetailsBatchViaChromeBridge(
+              needDetail.map((c) => c.listingUrl),
+              {
+                concurrency: 3,
+                minJitterMs: 180,
+                maxJitterMs: 350,
+                signal: params.signal,
               }
-              const detRes = usingCfBridge
-                ? await fetchTvvnViaChromeBridge(card.listingUrl, {
-                    mode: 'DETAIL_FETCH',
-                    actionLabel: `[TVVN] Đọc hồ sơ: ${card.companyName.slice(0, 40)}`,
-                  })
-                : await withHardTimeout(
-                    fetchTvvnResilient(card.listingUrl, {
-                      maxRetries: 1,
-                      totalTimeoutMs: 14000,
-                      signal: params.signal,
-                      onRetryLog: params.onLog,
-                    }),
-                    18000,
-                    undefined,
-                    null as unknown as Awaited<ReturnType<typeof fetchTvvnResilient>>
-                  ).catch(() => null);
-              if (!detRes) return;
-              if (isTvvnCloudflareBlocked(detRes.status, detRes.body)) {
+            );
+            for (let i = 0; i < needDetail.length; i += 1) {
+              const card = needDetail[i];
+              const detRes = batchResults[i];
+              if (!detRes) continue;
+              if (detRes.challengeBlocked || isTvvnCloudflareBlocked(detRes.status, detRes.body)) {
                 cloudflareStoppedMidPage = true;
-                return;
+                continue;
               }
-              if (!detRes.ok) return;
-              const det = parseTvvnDetailHtml(detRes.body, card.listingUrl, card.companyName);
-              if (!card.websiteUrl && det.websiteUrl) {
-                card.rawWebsiteUrl = det.rawWebsiteUrl;
-                card.websiteUrl = det.websiteUrl;
-                card.cleanDomain = det.cleanDomain;
-                card.websiteStatus = det.websiteStatus;
-              }
-              const gmMap = new Map(card.directGmails.map((g) => [g.canonicalGmail, g]));
-              for (const g of det.directGmails) gmMap.set(g.canonicalGmail, g);
-              card.directGmails = Array.from(gmMap.values());
-              card.directWorkEmails = Array.from(
-                new Set([...card.directWorkEmails, ...det.directWorkEmails])
-              );
-              if (!card.address && det.address) card.address = det.address;
-              if (!card.phone && det.phone) card.phone = det.phone;
-            },
-            { concurrency: usingCfBridge ? 1 : 3, minDelayMs: usingCfBridge ? 350 : 30, maxDelayMs: usingCfBridge ? 750 : 90 }
-          );
+              if (!detRes.ok) continue;
+              applyDetailHtml(card, detRes.body);
+            }
+          } else {
+            await runConcurrent(
+              needDetail,
+              async (card) => {
+                if (params.signal?.aborted || isGlobalStopRequested() || cloudflareStoppedMidPage) {
+                  return;
+                }
+                const detRes = await withHardTimeout(
+                  fetchTvvnResilient(card.listingUrl, {
+                    maxRetries: 1,
+                    totalTimeoutMs: 14000,
+                    signal: params.signal,
+                    onRetryLog: params.onLog,
+                  }),
+                  18000,
+                  undefined,
+                  null as unknown as Awaited<ReturnType<typeof fetchTvvnResilient>>
+                ).catch(() => null);
+                if (!detRes) return;
+                if (isTvvnCloudflareBlocked(detRes.status, detRes.body)) {
+                  cloudflareStoppedMidPage = true;
+                  return;
+                }
+                if (!detRes.ok) return;
+                applyDetailHtml(card, detRes.body);
+              },
+              { concurrency: 3, minDelayMs: 30, maxDelayMs: 90 }
+            );
+          }
         }
       }
 
@@ -2232,7 +2294,12 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
                     if (created) {
                       siteId = created.id;
-                      siteIdByDedupeKey.set(dedupeKey, created.id);
+                      activeKnownIndex.registerSite({
+                        id: created.id,
+                        dedupeKey,
+                        cleanDomain: created.cleanDomain,
+                        listingUrl: created.tv247ListingUrl,
+                      });
                       companiesSaved += 1;
                       pageCompaniesSaved += 1;
                       if (initialStatus === 'PENDING' && created.websiteUrl) {
@@ -2285,7 +2352,7 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
                       })
                       .catch(() => null);
                     if (savedEm) {
-                      knownCanonicalGmails.add(cls.canonicalKey);
+                      activeKnownIndex.registerEmail(cls.canonicalKey);
                       directGmailsSaved += 1;
                       newDirectEmails.push({
                         id: savedEm.id,
@@ -2315,12 +2382,32 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
       totalPages: maxPages,
       companiesSaved,
       pageCompaniesSaved,
+      pageSkippedOld,
     });
     params.onLog?.(
       formatTimeLog(
-        `[TVVN] Trang ${page}: +${parsed.items.length} hồ sơ, tích lũy ${companiesSaved} DN mới, +${directGmailsSaved} Email.`
+        `[TVVN] Trang ${page}: +${parsed.items.length} hồ sơ, bỏ qua cũ ${pageSkippedOld}, tích lũy ${companiesSaved} DN mới, +${directGmailsSaved} Email.`
       )
     );
+
+    if (parsed.items.length >= 10 && pageCompaniesSaved === 0) {
+      consecutiveZeroNewPages += 1;
+    } else if (pageCompaniesSaved > 0) {
+      consecutiveZeroNewPages = 0;
+    }
+    if (incrementalFastSkip && consecutiveZeroNewPages >= 2) {
+      const skipMsg = `[FAST-SKIP] TVVN ${entry.regionLabel} / ${entry.categoryLabel}: 2 trang liên tiếp không có DN mới -> Đã có đủ dữ liệu ở đợt trước -> Chuyển ngay sang danh mục mới.`;
+      params.onLog?.(formatTimeLog(skipMsg));
+      diagnosticLogger.log({
+        level: 'INFO',
+        lane: 'LANE1_DIR',
+        source: 'TRANGVANGVIETNAM',
+        code: 'INCREMENTAL_FAST_SKIP',
+        message: skipMsg,
+        url: entry.url,
+      });
+      break;
+    }
 
     if (cloudflareStoppedMidPage || page >= maxPages) break;
     if (parsed.items.length < 5 && !parsed.hasNextPage) break;
@@ -2328,5 +2415,5 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
   ramWriteQueue.markProducerDone();
   await ramWriteQueue.waitIdle();
-  return { pagesScanned, companiesSaved, websitesQueued, directGmailsSaved };
+  return { pagesScanned, companiesSaved, websitesQueued, directGmailsSaved, skippedOldCount };
 }

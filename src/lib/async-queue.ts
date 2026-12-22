@@ -598,25 +598,72 @@ export class PerHostLimiter {
 
 const keepAliveHttpAgent = new http.Agent({
   keepAlive: true,
-  maxSockets: 120,
-  maxFreeSockets: 32,
+  maxSockets: 200,
+  maxFreeSockets: 48,
   timeout: 15000,
 });
 
 const keepAliveHttpsAgent = new https.Agent({
   keepAlive: true,
-  maxSockets: 120,
-  maxFreeSockets: 32,
+  maxSockets: 200,
+  maxFreeSockets: 48,
   timeout: 15000,
 });
 
 const keepAliveInsecureHttpsAgent = new https.Agent({
   keepAlive: true,
-  maxSockets: 120,
-  maxFreeSockets: 32,
+  maxSockets: 200,
+  maxFreeSockets: 48,
   timeout: 15000,
   rejectUnauthorized: false,
 });
+
+const MAX_HOST_PROTOCOL_CACHE = 30_000;
+const hostProtocolPreference = new Map<string, 'http:' | 'https:'>();
+
+function normalizeProtocolCacheHost(rawUrlOrHost: string): string {
+  const input = (rawUrlOrHost || '').trim().toLowerCase();
+  if (!input) return '';
+  try {
+    if (input.includes('://')) {
+      return new URL(input).hostname.toLowerCase().replace(/^www\./, '');
+    }
+  } catch {
+    // Fallback to raw strip
+  }
+  return input.split('/')[0]?.split(':')[0]?.replace(/^www\./, '') || '';
+}
+
+export function getHostProtocolPreference(rawUrlOrHost: string): 'http:' | 'https:' | undefined {
+  const host = normalizeProtocolCacheHost(rawUrlOrHost);
+  if (!host) return undefined;
+  return hostProtocolPreference.get(host);
+}
+
+export function setHostProtocolPreference(rawUrlOrHost: string, protocol: 'http:' | 'https:'): void {
+  const host = normalizeProtocolCacheHost(rawUrlOrHost);
+  if (!host) return;
+  if (!hostProtocolPreference.has(host) && hostProtocolPreference.size >= MAX_HOST_PROTOCOL_CACHE) {
+    const oldestKey = hostProtocolPreference.keys().next().value;
+    if (oldestKey !== undefined) {
+      hostProtocolPreference.delete(oldestKey);
+    }
+  }
+  hostProtocolPreference.set(host, protocol);
+}
+
+export function applyHostProtocolPreference(rawUrl: string): string {
+  if (!rawUrl || !/^https:\/\//i.test(rawUrl)) return rawUrl;
+  const pref = getHostProtocolPreference(rawUrl);
+  if (pref === 'http:') {
+    return rawUrl.replace(/^https:\/\//i, 'http://');
+  }
+  return rawUrl;
+}
+
+export function clearHostProtocolPreference(): void {
+  hostProtocolPreference.clear();
+}
 
 const fastDnsResolver = new dns.promises.Resolver();
 try {
@@ -897,6 +944,7 @@ function isAllowedHtmlContentType(contentType: string): boolean {
 
 export interface FastFetchHtmlOptions {
   dnsTimeoutMs?: number;
+  connectTimeoutMs?: number;
   headerTimeoutMs?: number;
   bodyTimeoutMs?: number;
   totalTimeoutMs?: number;
@@ -914,11 +962,13 @@ export interface FastFetchResult extends SmartFetchResult {
   elapsedMs: number;
   abortedEarly?: boolean;
   skipReason?: string;
+  errorCode?: string;
 }
 
 function singleFastHttpRequest(
   rawUrl: string,
   opts: {
+    connectTimeoutMs?: number;
     headerTimeoutMs: number;
     bodyTimeoutMs: number;
     totalTimeoutMs: number;
@@ -975,6 +1025,7 @@ function singleFastHttpRequest(
         : keepAliveHttpAgent;
 
     let settled = false;
+    let connectTimer: NodeJS.Timeout | undefined;
     let headerTimer: NodeJS.Timeout | undefined;
     let bodyTimer: NodeJS.Timeout | undefined;
     let totalTimer: NodeJS.Timeout | undefined;
@@ -983,6 +1034,7 @@ function singleFastHttpRequest(
     let decoderRef: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
 
     const cleanup = () => {
+      if (connectTimer) clearTimeout(connectTimer);
       if (headerTimer) clearTimeout(headerTimer);
       if (bodyTimer) clearTimeout(bodyTimer);
       if (totalTimer) clearTimeout(totalTimer);
@@ -1262,11 +1314,33 @@ function singleFastHttpRequest(
 
     reqRef = req;
 
+    if (opts.connectTimeoutMs && opts.connectTimeoutMs > 0) {
+      const connectLimitMs = Math.max(200, opts.connectTimeoutMs);
+      req.on('socket', (socket) => {
+        if (!socket.connecting || settled) return;
+        const clearConn = () => {
+          if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = undefined;
+          }
+        };
+        connectTimer = setTimeout(() => {
+          if (!settled) {
+            req.destroy(new Error('CONNECT_SSL_TIMEOUT'));
+          }
+        }, connectLimitMs);
+        socket.once(isHttps ? 'secureConnect' : 'connect', clearConn);
+        socket.once('close', clearConn);
+        socket.once('error', clearConn);
+      });
+    }
+
     headerTimer = setTimeout(() => {
       req.destroy(new Error(`Header timeout sau ${opts.headerTimeoutMs}ms`));
     }, opts.headerTimeoutMs);
 
     req.on('error', (err) => {
+      const isConnectSslTimeout = err.message === 'CONNECT_SSL_TIMEOUT';
       finish({
         ok: false,
         status: 0,
@@ -1276,6 +1350,7 @@ function singleFastHttpRequest(
         bytesRead: 0,
         elapsedMs: Date.now() - startedAt,
         error: err.message,
+        ...(isConnectSslTimeout ? { errorCode: 'SSL_CONNECT_TIMEOUT' } : {}),
       });
     });
 
@@ -1368,6 +1443,7 @@ export async function fastFetchHtml(
 
     const hopBudget = Math.max(200, wallDeadline - Date.now());
     const res = await singleFastHttpRequest(currentUrl, {
+      connectTimeoutMs: options.connectTimeoutMs,
       headerTimeoutMs: Math.min(headerTimeoutMs, hopBudget),
       bodyTimeoutMs: Math.min(bodyTimeoutMs, hopBudget),
       totalTimeoutMs: hopBudget,
@@ -1414,7 +1490,7 @@ const TV247_PACE_CONFIG: Record<
   Tv247PaceMode,
   { concurrency: number; minDelayMs: number; maxDelayMs: number }
 > = {
-  SINGLE_MACHINE: { concurrency: 2, minDelayMs: 450, maxDelayMs: 850 },
+  SINGLE_MACHINE: { concurrency: 4, minDelayMs: 120, maxDelayMs: 280 },
   MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1800 },
 };
 
@@ -1609,7 +1685,7 @@ export const cddnAuthOriginGate: Tv247OriginGate =
 export const onlineGovOriginGate: Tv247OriginGate =
   globalForTv247Gate.__onlineGovOriginGate ??
   (globalForTv247Gate.__onlineGovOriginGate = new Tv247OriginGate({
-    SINGLE_MACHINE: { concurrency: 1, minDelayMs: 450, maxDelayMs: 850 },
+    SINGLE_MACHINE: { concurrency: 1, minDelayMs: 200, maxDelayMs: 400 },
     MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 900, maxDelayMs: 1500 },
   }));
 

@@ -8,13 +8,17 @@ import { ensureSqliteWalMode, prisma } from '../src/lib/prisma';
 import {
   OnlineGovCookieJar,
   DynamicWorkerQueue,
+  applyHostProtocolPreference,
   checkHostnameDnsWithTimeout,
   clearDnsAliveCache,
+  clearHostProtocolPreference,
   fastFetchHtml,
   fetchDirectoryHtmlResilient,
   fetchHtmlSmart,
   fetchTv247Resilient,
+  getHostProtocolPreference,
   resolveReachableWebsiteUrl,
+  setHostProtocolPreference,
   sleep,
   tv247OriginGate,
   tvvnOriginGate,
@@ -24,7 +28,13 @@ import {
   TVVN_PERSISTENT_PROFILE_DIR,
   getTempChromeStatus,
   isCloudflareChallengeHtml,
+  shouldCloseChrome9222OnStart,
 } from '../src/lib/chrome-temp-9222';
+import {
+  createEmptyKnownEntityMemoryIndex,
+  shouldSkipTvvnDetailFetch,
+} from '../src/lib/known-entity-index';
+import { TURBO_SPEED_PROFILES } from '../src/config/ui-config';
 import { diagnosticLogger } from '../src/lib/diagnostic-logger';
 import {
   OGOV_CAT_PREFIX,
@@ -40,6 +50,7 @@ import {
   computeTurboRates,
   detectDirectUrlSource,
   mapSelectedProvincesAcrossSources,
+  runParallelSourceLanes,
 } from '../src/services/turbo-engine.service';
 import {
   classifyAndNormalizeAnyEmail,
@@ -54,6 +65,7 @@ import {
   getTaxonomyGrouped,
   parseTrangVang247Url,
   previewTrangVang247,
+  sortTv247PriorityRegions,
   syncTaxonomyFromTrangVang247,
 } from '../src/services/trangvang247.service';
 import {
@@ -668,7 +680,7 @@ async function main() {
       )
     )
   );
-  assert.ok(maxActive1 <= 2, `SINGLE_MACHINE khong duoc vuot qua 2 luong (thuc te ${maxActive1})`);
+  assert.ok(maxActive1 <= 4, `SINGLE_MACHINE khong duoc vuot qua 4 luong (thuc te ${maxActive1})`);
 
   tv247OriginGate.setMode('MULTI_MACHINE_SAFE');
   let curActive2 = 0;
@@ -746,7 +758,7 @@ async function main() {
   assert.equal(finalEmailsCount, emailsBefore);
 
   console.log(
-    `8. PASS: TV247 Anti-502 (Single=${maxActive1}<=2, Multi=${maxActive2}==1, 502 Backoff + Connection: close + Adaptive Throttle + DB intact ${finalSitesCount}/${finalEmailsCount}).`
+    `8. PASS: TV247 Anti-502 (Single=${maxActive1}<=4, Multi=${maxActive2}==1, 502 Backoff + Connection: close + Adaptive Throttle + DB intact ${finalSitesCount}/${finalEmailsCount}).`
   );
 
   // 9. Entity-Email Coherence Guard, Multi-Machine Import Blocking & Live DB Dry-Run Audit
@@ -1515,9 +1527,14 @@ async function main() {
     regionCodes: ['ho-chi-minh', 'ha-noi', ...tv247AllProvinces.slice(2)],
     categoryCodes: Array.from({ length: 10 }, (_, i) => `cat-${i + 1}`),
   });
+  const massTvvnCombos = massHarvestPlan.combos.filter((c) => c.source === 'TRANGVANGVIETNAM');
   assert.ok(
-    massHarvestPlan.combos.length > 30,
-    `Chon 34 tinh + nhieu nganh o tab khac phai mo rong TVVN > 30 to hop (thuc te ${massHarvestPlan.combos.length})`
+    massTvvnCombos.length >= 1 && massTvvnCombos.length <= 2,
+    `V2.9.0: Chon 34 tinh + nhieu nganh phai gop gon TVVN ve /psearch/email.html + /categories/ auto-sweep (thuc te ${massTvvnCombos.length})`
+  );
+  assert.ok(
+    massTvvnCombos.some((c) => c.tvvnFindexAutoSweep === true),
+    'V2.9.0: TVVN dien rong >= 18 tinh phai bat tvvnFindexAutoSweep toan quoc'
   );
   assert.equal(
     massHarvestPlan.combos.filter((c) => c.source === 'TRANGVANG247').length,
@@ -2156,7 +2173,145 @@ async function main() {
     `15. PASS: V2.8.2 (TVVN dedupe key/batch OK, luat-tu-van split OK, CF_TURNSTILE_CHALLENGE auto-resolved + CF_CHALLENGE_PASSED INFO OK, DB intact ${group15SitesCount}/${group15EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 15 NHOM NGHIEM THU DA DAT 100% ===');
+  // 16. V2.9.0: Parallel 4-source Lane 1, KnownEntityMemoryIndex 0ms skip, Chrome 9222 preserve, SSL host cache, anti-explosion combos
+  // 16.1 Parallel 4-source execution (slow TVVN 1200ms must NOT block other 3 sources)
+  const parStart = Date.now();
+  const parFinishMs: Record<string, number> = {};
+  await runParallelSourceLanes(
+    [
+      { source: 'TRANGVANGVIETNAM' as const, id: 'tvvn' },
+      { source: 'TRANGVANG247' as const, id: 'tv247' },
+      { source: 'CONGDONGDOANHNGHIEP' as const, id: 'cddn' },
+      { source: 'ONLINEGOV' as const, id: 'ogov' },
+    ],
+    async (task) => {
+      await sleep(task.source === 'TRANGVANGVIETNAM' ? 1200 : 40);
+      parFinishMs[task.source] = Date.now() - parStart;
+    }
+  );
+  const parTotalMs = Date.now() - parStart;
+  assert.ok(parFinishMs.TRANGVANG247 < 400, `TV247 bi chan sau TVVN (${parFinishMs.TRANGVANG247}ms)`);
+  assert.ok(parFinishMs.CONGDONGDOANHNGHIEP < 400, `CDDN bi chan sau TVVN (${parFinishMs.CONGDONGDOANHNGHIEP}ms)`);
+  assert.ok(parFinishMs.ONLINEGOV < 400, `ONLINEGOV bi chan sau TVVN (${parFinishMs.ONLINEGOV}ms)`);
+  assert.ok(parTotalMs < 1800, `Tong thoi gian 4 nguon song song phai < 1800ms (${parTotalMs}ms)`);
+
+  // 16.2 KnownEntityMemoryIndex 0ms detail skip
+  const memIdx = createEmptyKnownEntityMemoryIndex();
+  memIdx.registerSite({
+    id: 'site-old-1',
+    dedupeKey: 'cong-ty-cu.vn',
+    cleanDomain: 'cong-ty-cu.vn',
+    listingUrl: 'https://www.trangvangvietnam.com/listings/998877/cong-ty-cu.html',
+  });
+  const skipOld = shouldSkipTvvnDetailFetch(
+    {
+      listingUrl: 'https://www.trangvangvietnam.com/listings/998877/cong-ty-cu.html',
+      cleanDomain: null,
+      rawWebsiteUrl: null,
+      websiteUrl: null,
+      directGmails: [],
+      directWorkEmails: [],
+    },
+    memIdx
+  );
+  assert.deepEqual(skipOld, { skip: true, reason: 'KNOWN_IN_DB' });
+  const skipComplete = shouldSkipTvvnDetailFetch(
+    {
+      listingUrl: 'https://www.trangvangvietnam.com/listings/112233/cong-ty-moi-du.html',
+      cleanDomain: 'congtymoidu.vn',
+      rawWebsiteUrl: 'https://congtymoidu.vn',
+      websiteUrl: 'https://congtymoidu.vn',
+      directGmails: [{ canonicalGmail: 'a@gmail.com', email: 'a@gmail.com' }],
+      directWorkEmails: [],
+    },
+    memIdx
+  );
+  assert.deepEqual(skipComplete, { skip: true, reason: 'COMPLETE_CARD' });
+  const needDet = shouldSkipTvvnDetailFetch(
+    {
+      listingUrl: 'https://www.trangvangvietnam.com/listings/445566/cong-ty-moi-thieu.html',
+      cleanDomain: 'congtymoithieu.vn',
+      rawWebsiteUrl: 'https://congtymoithieu..',
+      websiteUrl: 'https://congtymoithieu.vn',
+      directGmails: [],
+      directWorkEmails: [],
+    },
+    memIdx
+  );
+  assert.deepEqual(needDet, { skip: false, reason: 'NEED_DETAIL' });
+
+  // 16.3 Chrome 9222 bridge preservation on TURBO_START
+  assert.equal(
+    shouldCloseChrome9222OnStart({
+      useChrome9222: false,
+      sources: ['TRANGVANG247', 'TRANGVANGVIETNAM'],
+      allowTvvnCfBridge: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCloseChrome9222OnStart({
+      useChrome9222: false,
+      sources: ['TRANGVANG247'],
+      allowTvvnCfBridge: true,
+    }),
+    true
+  );
+
+  // 16.4 hostProtocolPreference SSL downgrade cache
+  clearHostProtocolPreference();
+  setHostProtocolPreference('https://demo-old-ssl.vn', 'http:');
+  assert.equal(getHostProtocolPreference('demo-old-ssl.vn'), 'http:');
+  assert.equal(
+    applyHostProtocolPreference('https://demo-old-ssl.vn/lien-he'),
+    'http://demo-old-ssl.vn/lien-he'
+  );
+  assert.equal(
+    applyHostProtocolPreference('https://fresh-ssl-site.vn/lien-he'),
+    'https://fresh-ssl-site.vn/lien-he'
+  );
+  clearHostProtocolPreference();
+
+  // 16.5 TVVN >=18 provinces anti-explosion + TV247 priority region sort
+  const wideProvinces = Array.from({ length: 22 }, (_, i) => `${TVVN_REGION_PREFIX}tinh-${i + 1}`);
+  const legacyCats = Array.from({ length: 10 }, (_, i) => `TVVN_CAT_nganh-${i + 1}`);
+  const collapsedTvvn = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['TRANGVANGVIETNAM'],
+    regionCodes: wideProvinces,
+    categoryCodes: legacyCats,
+  });
+  assert.ok(
+    collapsedTvvn.combos.length <= 2,
+    `TVVN chon 22 tinh phai tu gop <= 2 luong thay vi 220 (thuc te ${collapsedTvvn.combos.length})`
+  );
+  const sortedTv247 = sortTv247PriorityRegions([
+    'yen-bai',
+    'ha-giang',
+    'ho-chi-minh',
+    'tay-ninh',
+    'ha-noi',
+  ]);
+  assert.equal(sortedTv247[0], 'ho-chi-minh');
+  assert.ok(sortedTv247.indexOf('ha-noi') < sortedTv247.indexOf('yen-bai'));
+
+  // 16.6 Upgraded Lane-2 worker tiers + DB intact check
+  assert.equal(TURBO_SPEED_PROFILES.STANDARD.websiteConcurrency, 20);
+  assert.equal(TURBO_SPEED_PROFILES.TURBO.websiteConcurrency, 48);
+  assert.equal(TURBO_SPEED_PROFILES.MAX_THROUGHPUT.websiteConcurrency, 80);
+
+  const [group16SitesCount, group16EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group16SitesCount, sitesBefore);
+  assert.equal(group16EmailsCount, emailsBefore);
+
+  console.log(
+    `16. PASS: V2.9.0 (4-source parallel fast=${Math.max(parFinishMs.TRANGVANG247, parFinishMs.CONGDONGDOANHNGHIEP, parFinishMs.ONLINEGOV)}ms/total=${parTotalMs}ms, RAM index 0ms skip OK, Chrome 9222 preserve OK, SSL host cache OK, TVVN anti-explosion=${collapsedTvvn.combos.length} combos, profiles=20/48/80, DB intact ${group16SitesCount}/${group16EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 16 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

@@ -36,13 +36,13 @@ export interface Tv247PaceModeConfig {
 export const TV247_PACE_MODES: Record<Tv247PaceModeId, Tv247PaceModeConfig> = {
   SINGLE_MACHINE: {
     id: 'SINGLE_MACHINE',
-    label: 'Nhịp chuẩn 1 máy (Tối đa 2 luồng TV247 + 32/50 luồng Website)',
+    label: 'Nhịp chuẩn 1 máy (4 luồng TV247 + 4 nguồn song song + 20/48/80 luồng Website)',
     description:
-      'Khóa tối đa 2 kết nối đồng thời có giãn nhịp 450-850ms tới trangvang247.com, vẫn cào tối đa 15/32/50 website song song.',
+      'Chạy 2 danh mục TV247 song song (tối đa 4 kết nối, giãn nhịp 120-280ms) cùng lúc với các nguồn khác, cào 20/48/80 website song song.',
   },
   MULTI_MACHINE_SAFE: {
     id: 'MULTI_MACHINE_SAFE',
-    label: 'An toàn Đa máy chung Wi-Fi (1 luồng TV247 giãn nhịp chống 502 + 32/50 luồng Website)',
+    label: 'An toàn Đa máy chung Wi-Fi (1 luồng TV247 chống 502 + 20/48/80 luồng Website)',
     description:
       'Khuyên dùng khi bật 2-5 máy chung mạng IP WAN: đi từng trang tuần tự cách 1.1-1.8s để tránh quá tải HTTP 502 trên trangvang247.com.',
   },
@@ -51,10 +51,10 @@ export const TV247_PACE_MODES: Record<Tv247PaceModeId, Tv247PaceModeConfig> = {
 export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfileConfig> = {
   STANDARD: {
     id: 'STANDARD',
-    label: 'Mức 1: Tiêu chuẩn - Máy yếu (15 luồng Website)',
-    shortLabel: 'Máy yếu (15 luồng Web)',
-    description: 'Nhẹ CPU và băng thông (15 luồng Website độc lập, Làn 1 khóa 1-2 luồng chống 502).',
-    websiteConcurrency: 15,
+    label: 'Mức 1: Êm nhẹ - Máy yếu (20 luồng Website)',
+    shortLabel: 'Êm nhẹ (20 luồng Web)',
+    description: 'Nhẹ CPU và băng thông (20 luồng Website độc lập, hạ SSL 3.5s, 4 nguồn Làn 1 song song).',
+    websiteConcurrency: 20,
     pageConcurrency: 2,
     detailConcurrency: 2,
     corpVerifyConcurrency: 10,
@@ -62,11 +62,11 @@ export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfile
   },
   TURBO: {
     id: 'TURBO',
-    label: 'Mức 2: Turbo Mặc định (32 luồng Website)',
-    shortLabel: 'Turbo (32 luồng Web)',
+    label: 'Mức 2: Turbo Mặc định (48 luồng Website)',
+    shortLabel: 'Turbo (48 luồng Web)',
     description:
-      'Gối đầu 3 làn bất đối xứng: Làn 1 điều tiết 1-2 luồng chống 502, Làn 2 chạy 32 luồng Website.',
-    websiteConcurrency: 32,
+      'Gối đầu 3 làn bất đối xứng: 4 nguồn Làn 1 chạy song song độc lập, Làn 2 chạy 48 luồng Website + hạ SSL 3.5s.',
+    websiteConcurrency: 48,
     pageConcurrency: 2,
     detailConcurrency: 2,
     corpVerifyConcurrency: 15,
@@ -74,11 +74,11 @@ export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfile
   },
   MAX_THROUGHPUT: {
     id: 'MAX_THROUGHPUT',
-    label: 'Mức 3: Tối đa công suất - Máy mạnh (50 luồng Website)',
-    shortLabel: 'Tối đa (50 luồng Web)',
+    label: 'Mức 3: Turbo Tối đa - Máy mạnh (80 luồng Website)',
+    shortLabel: 'Tối đa (80 luồng Web)',
     description:
-      'Tốc độ cào 50 luồng Website song song cho máy khỏe, Làn 1 vẫn giữ nhịp an toàn chống 502.',
-    websiteConcurrency: 50,
+      'Tốc độ cào 80 luồng Website song song cho máy khỏe, Làn 1 chạy song song 4 nguồn độc lập.',
+    websiteConcurrency: 80,
     pageConcurrency: 2,
     detailConcurrency: 2,
     corpVerifyConcurrency: 20,
@@ -333,7 +333,9 @@ export const UI_CONFIG = {
       contactFirstLabel:
         'Cào thông minh ưu tiên trang Liên hệ (vẫn mở /lien-he nếu Trang chủ chưa có @gmail.com hoặc chỉ có info@)',
       skipVerifyLabel:
-        'Chế độ Máy Vệ Tinh: Bỏ qua kiểm tra Sống/Chết khi cào (Để dành sang bước sau hoặc gửi về Máy Chính)',
+        'Tạm tắt xác thực SMTP Làn 3 trong lúc quét (Tối đa tốc độ gom Email xuất PMS)',
+      incrementalFastSkipLabel:
+        'Tăng tốc Incremental: Tự bỏ qua hồ sơ đã có trong kho & cắt nhánh cũ',
       autoGeminiAuditLabel:
         'Tự động dùng Bể Key Google API kiểm chứng email nghi vấn trong lúc quét (chạy nền nhẹ khi Làn 3 rảnh)',
       gaugeTitle: 'Đồng Hồ Tốc Độ & Trạng Thái 3 Làn Turbo',
@@ -341,6 +343,10 @@ export const UI_CONFIG = {
       emailsPerMinLabel: 'Email / phút',
       verifiedPerMinLabel: 'Xác thực / phút',
       elapsedLabel: 'Thời gian chạy',
+      etaLabel: 'Ước tính còn lại (ETA)',
+      etaComputingText: 'Đang tính...',
+      lane1ParallelTitle: '4 luồng nguồn Làn 1 chạy song song độc lập',
+      skippedOldLabel: 'Bỏ qua cũ (0ms)',
       lane1Label: 'Làn 1 (Nguồn danh bạ)',
       lane1DynamicPrefix: 'Làn 1 (Nguồn:',
       lane1DirectEmailsLabel: 'Email danh bạ',

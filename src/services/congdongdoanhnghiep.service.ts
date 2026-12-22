@@ -20,6 +20,10 @@ import {
   evaluateEntityEmailCoherence,
   sanitizeOfficialCompanyWebsite,
 } from '@/lib/entity-email-guard';
+import {
+  loadKnownEntityMemoryIndex,
+  type KnownEntityMemoryIndex,
+} from '@/lib/known-entity-index';
 import { diagnosticLogger } from '@/lib/diagnostic-logger';
 import type {
   CddnAuthStatus,
@@ -1236,6 +1240,8 @@ export async function streamHarvestCddnForTurbo(params: {
   maxPages?: number;
   scanSitemap?: boolean;
   gmailOnlyUnlock?: boolean;
+  incrementalFastSkip?: boolean;
+  knownIndex?: KnownEntityMemoryIndex;
   tv247PaceMode?: Tv247PaceMode;
   signal?: AbortSignal;
   isPaused?: () => boolean;
@@ -1245,6 +1251,7 @@ export async function streamHarvestCddnForTurbo(params: {
     totalPages: number;
     companiesSaved: number;
     pageCompaniesSaved?: number;
+    pageSkippedOld?: number;
   }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
@@ -1253,10 +1260,14 @@ export async function streamHarvestCddnForTurbo(params: {
   companiesSaved: number;
   websitesQueued: number;
   directGmailsSaved: number;
+  skippedOldCount: number;
   sessionExpiredMidRun: boolean;
 }> {
   await ensureSqliteWalMode();
   cddnAuthOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+
+  const incrementalFastSkip = params.incrementalFastSkip !== false;
+  const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
 
   const session = await loadStoredCddnSession();
   const hasCookie = countCookiesInHeader(session.cookieHeader) > 0;
@@ -1270,12 +1281,8 @@ export async function streamHarvestCddnForTurbo(params: {
     );
   }
 
-  const [existingSites, existingGmails] = await Promise.all([
-    prisma.businessSite.findMany({ select: { id: true, dedupeKey: true } }),
-    prisma.businessGmail.findMany({ select: { canonicalGmail: true } }),
-  ]);
-  const siteIdByDedupeKey = new Map(existingSites.map((s) => [s.dedupeKey, s.id]));
-  const knownCanonicalGmails = new Set(existingGmails.map((g) => g.canonicalGmail));
+  const siteIdByDedupeKey = activeKnownIndex.siteIdByDedupeKey;
+  const knownCanonicalGmails = activeKnownIndex.knownCanonicalGmails;
   const seenProfileUrls = new Set<string>();
   const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
     async (task) => {
@@ -1287,15 +1294,22 @@ export async function streamHarvestCddnForTurbo(params: {
   let pagesScanned = 0;
   let companiesSaved = 0;
   let alreadyInDbCount = 0;
+  let skippedOldCount = 0;
+  let consecutiveZeroNewPages = 0;
   let totalProcessed = 0;
   let websitesQueued = 0;
   let directGmailsSaved = 0;
   let consecutiveLockedWithAuth = 0;
   let sessionExpiredMidRun = false;
 
-  const persistParsedProfiles = async (profiles: ParsedCddnProfile[]): Promise<number> => {
-    if (profiles.length === 0 || params.signal?.aborted) return 0;
+  const persistParsedProfiles = async (
+    profiles: ParsedCddnProfile[]
+  ): Promise<{ pageCompaniesSaved: number; pageSkippedOld: number }> => {
+    if (profiles.length === 0 || params.signal?.aborted) {
+      return { pageCompaniesSaved: 0, pageSkippedOld: 0 };
+    }
     let pageCompaniesSaved = 0;
+    let pageSkippedOld = 0;
     await new Promise<void>((resolveDone) => {
       const onAbort = () => resolveDone();
       params.signal?.addEventListener('abort', onAbort, { once: true });
@@ -1311,6 +1325,8 @@ export async function streamHarvestCddnForTurbo(params: {
               let siteId = siteIdByDedupeKey.get(dedupeKey);
               if (siteId) {
                 alreadyInDbCount += 1;
+                pageSkippedOld += 1;
+                skippedOldCount += 1;
               }
 
               if (!siteId) {
@@ -1349,7 +1365,12 @@ export async function streamHarvestCddnForTurbo(params: {
 
                 if (created) {
                   siteId = created.id;
-                  siteIdByDedupeKey.set(dedupeKey, created.id);
+                  activeKnownIndex.registerSite({
+                    id: created.id,
+                    dedupeKey,
+                    cleanDomain: created.cleanDomain,
+                    listingUrl: created.tv247ListingUrl,
+                  });
                   companiesSaved += 1;
                   pageCompaniesSaved += 1;
                   if (initialStatus === 'PENDING' && created.websiteUrl) {
@@ -1404,7 +1425,7 @@ export async function streamHarvestCddnForTurbo(params: {
                   .catch(() => null);
 
                 if (savedEm) {
-                  knownCanonicalGmails.add(cls.canonicalKey);
+                  activeKnownIndex.registerEmail(cls.canonicalKey);
                   directGmailsSaved += 1;
                   newDirectEmails.push({
                     id: savedEm.id,
@@ -1426,20 +1447,30 @@ export async function streamHarvestCddnForTurbo(params: {
         }
       });
     });
-    return pageCompaniesSaved;
+    return { pageCompaniesSaved, pageSkippedOld };
   };
 
   const processProfileBatch = async (
     urls: string[],
     regionLabel: string,
     categoryLabel: string
-  ): Promise<number> => {
-    const uniqueFresh = urls.filter((u) => {
-      if (seenProfileUrls.has(u)) return false;
+  ): Promise<{ pageCompaniesSaved: number; pageSkippedOld: number }> => {
+    const uniqueFresh: string[] = [];
+    let preSkippedOld = 0;
+    for (const u of urls) {
+      if (seenProfileUrls.has(u)) continue;
       seenProfileUrls.add(u);
-      return true;
-    });
-    if (uniqueFresh.length === 0) return 0;
+      if (!hasCookie && siteIdByDedupeKey.has(u)) {
+        alreadyInDbCount += 1;
+        preSkippedOld += 1;
+        skippedOldCount += 1;
+        continue;
+      }
+      uniqueFresh.push(u);
+    }
+    if (uniqueFresh.length === 0) {
+      return { pageCompaniesSaved: 0, pageSkippedOld: preSkippedOld };
+    }
 
     const batchParsed: ParsedCddnProfile[] = [];
     for (const pUrl of uniqueFresh) {
@@ -1476,7 +1507,11 @@ export async function streamHarvestCddnForTurbo(params: {
       }
     }
 
-    return await persistParsedProfiles(batchParsed);
+    const persisted = await persistParsedProfiles(batchParsed);
+    return {
+      pageCompaniesSaved: persisted.pageCompaniesSaved,
+      pageSkippedOld: persisted.pageSkippedOld + preSkippedOld,
+    };
   };
 
   // Mode A: Full Sitemap VBC
@@ -1538,8 +1573,22 @@ export async function streamHarvestCddnForTurbo(params: {
         page: pagesScanned,
         totalPages: Math.ceil(targets.length / chunkSize),
         companiesSaved,
-        pageCompaniesSaved: pageDelta,
+        pageCompaniesSaved: pageDelta.pageCompaniesSaved,
+        pageSkippedOld: pageDelta.pageSkippedOld,
       });
+      if (slice.length >= 10 && pageDelta.pageCompaniesSaved === 0) {
+        consecutiveZeroNewPages += 1;
+      } else if (pageDelta.pageCompaniesSaved > 0) {
+        consecutiveZeroNewPages = 0;
+      }
+      if (incrementalFastSkip && consecutiveZeroNewPages >= 2) {
+        params.onLog?.(
+          formatTimeLog(
+            '[FAST-SKIP] VBC Sitemap: 2 lô liên tiếp không có DN mới -> Đã có đủ dữ liệu ở đợt trước -> Kết thúc sớm nhánh VBC.'
+          )
+        );
+        break;
+      }
       if (pagesScanned >= maxPages) break;
     }
   } else if (params.directUrl && parseCddnUrl(params.directUrl).kind === 'PROFILE') {
@@ -1551,7 +1600,8 @@ export async function streamHarvestCddnForTurbo(params: {
         page: 1,
         totalPages: 1,
         companiesSaved,
-        pageCompaniesSaved: pageDelta,
+        pageCompaniesSaved: pageDelta.pageCompaniesSaved,
+        pageSkippedOld: pageDelta.pageSkippedOld,
       });
     }
   } else {
@@ -1617,13 +1667,28 @@ export async function streamHarvestCddnForTurbo(params: {
         page,
         totalPages: maxPages,
         companiesSaved,
-        pageCompaniesSaved: pageDelta,
+        pageCompaniesSaved: pageDelta.pageCompaniesSaved,
+        pageSkippedOld: pageDelta.pageSkippedOld,
       });
       params.onLog?.(
         formatTimeLog(
-          `[VBC] Trang ${page}: +${targetProfiles.length} hồ sơ, tích lũy ${companiesSaved} DN mới, +${directGmailsSaved} Email mở khóa.`
+          `[VBC] Trang ${page}: +${targetProfiles.length} hồ sơ, bỏ qua cũ ${pageDelta.pageSkippedOld}, tích lũy ${companiesSaved} DN mới, +${directGmailsSaved} Email mở khóa.`
         )
       );
+
+      if (targetProfiles.length >= 10 && pageDelta.pageCompaniesSaved === 0) {
+        consecutiveZeroNewPages += 1;
+      } else if (pageDelta.pageCompaniesSaved > 0) {
+        consecutiveZeroNewPages = 0;
+      }
+      if (incrementalFastSkip && consecutiveZeroNewPages >= 2) {
+        params.onLog?.(
+          formatTimeLog(
+            '[FAST-SKIP] VBC Danh sách: 2 trang liên tiếp không có DN mới -> Đã có đủ dữ liệu ở đợt trước -> Kết thúc sớm nhánh VBC.'
+          )
+        );
+        break;
+      }
 
       if (!parsedList.hasNextPage) break;
     }
@@ -1641,6 +1706,7 @@ export async function streamHarvestCddnForTurbo(params: {
     companiesSaved,
     websitesQueued,
     directGmailsSaved,
+    skippedOldCount,
     sessionExpiredMidRun,
   };
 }

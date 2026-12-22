@@ -22,6 +22,10 @@ import {
   evaluateEntityEmailCoherence,
   sanitizeOfficialCompanyWebsite,
 } from '@/lib/entity-email-guard';
+import {
+  loadKnownEntityMemoryIndex,
+  type KnownEntityMemoryIndex,
+} from '@/lib/known-entity-index';
 import type {
   DirectorySourceHealthItem,
   OnlineGovIndexPreviewResult,
@@ -1107,6 +1111,8 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
   btnRadioSearch?: OnlineGovRadioSearch;
   startPage?: number;
   endPage?: number;
+  incrementalFastSkip?: boolean;
+  knownIndex?: KnownEntityMemoryIndex;
   tv247PaceMode?: Tv247PaceMode;
   signal?: AbortSignal;
   isPaused?: () => boolean;
@@ -1116,6 +1122,7 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
     totalPages: number;
     companiesSaved: number;
     pageCompaniesSaved?: number;
+    pageSkippedOld?: number;
   }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
@@ -1124,10 +1131,14 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
   companiesSaved: number;
   websitesQueued: number;
   skippedPlatformCount: number;
+  skippedOldCount: number;
   lastPageCompleted: number;
 }> {
   await ensureSqliteWalMode();
   onlineGovOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+
+  const incrementalFastSkip = params.incrementalFastSkip !== false;
+  const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
 
   const jar = getSharedOnlineGovCookieJar();
   const keySearch = String(params.keySearch ?? '').trim();
@@ -1139,12 +1150,11 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
   let companiesSaved = 0;
   let websitesQueued = 0;
   let skippedPlatformCount = 0;
+  let skippedOldCount = 0;
+  let consecutiveZeroNewPages = 0;
   let lastPageCompleted = startPage - 1;
 
-  const [existingSites] = await Promise.all([
-    prisma.businessSite.findMany({ select: { id: true, dedupeKey: true } }),
-  ]);
-  const siteIdByDedupeKey = new Map(existingSites.map((s) => [s.dedupeKey, s.id]));
+  const siteIdByDedupeKey = activeKnownIndex.siteIdByDedupeKey;
   const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
     async (task) => {
       await task();
@@ -1167,7 +1177,14 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
         `[ONLINEGOV INDEXTIMKIEM HTTP ${initRes.status}] Không mở được phiên tra cứu: ${initRes.error || 'NET_ERR'}`
       )
     );
-    return { pagesScanned, companiesSaved, websitesQueued, skippedPlatformCount, lastPageCompleted };
+    return {
+      pagesScanned,
+      companiesSaved,
+      websitesQueued,
+      skippedPlatformCount,
+      skippedOldCount,
+      lastPageCompleted,
+    };
   }
 
   const initParsed = parseOnlineGovIndexTimKiemHtml(initRes.body, initUrl, 1);
@@ -1260,6 +1277,7 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
     pagesScanned += 1;
     lastPageCompleted = page;
     let pageCompaniesSaved = 0;
+    let pageSkippedOld = 0;
 
     await new Promise<void>((resolveDone) => {
       const onAbort = () => resolveDone();
@@ -1274,7 +1292,11 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
                 continue;
               }
               const dedupeKey = row.cleanDomain;
-              if (siteIdByDedupeKey.has(dedupeKey)) continue;
+              if (siteIdByDedupeKey.has(dedupeKey)) {
+                pageSkippedOld += 1;
+                skippedOldCount += 1;
+                continue;
+              }
 
               const created = await tx.businessSite
                 .create({
@@ -1299,7 +1321,12 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
                 .catch(() => null);
 
               if (created) {
-                siteIdByDedupeKey.set(dedupeKey, created.id);
+                activeKnownIndex.registerSite({
+                  id: created.id,
+                  dedupeKey,
+                  cleanDomain: created.cleanDomain,
+                  listingUrl: created.tv247ListingUrl,
+                });
                 companiesSaved += 1;
                 pageCompaniesSaved += 1;
                 websitesQueued += 1;
@@ -1337,12 +1364,27 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
       totalPages: totalTargetPages,
       companiesSaved,
       pageCompaniesSaved,
+      pageSkippedOld,
     });
     params.onLog?.(
       formatTimeLog(
-        `[ONLINEGOV INDEXTIMKIEM] Trang ${page}/${effectiveEndPage}: ${parsed.rows.length} dòng, +${pageCompaniesSaved} web mới đẩy Làn 2 (bỏ qua ${skippedPlatformCount} nền tảng chung).`
+        `[ONLINEGOV INDEXTIMKIEM] Trang ${page}/${effectiveEndPage}: ${parsed.rows.length} dòng, +${pageCompaniesSaved} web mới đẩy Làn 2 (bỏ qua cũ ${pageSkippedOld}, nền tảng chung ${skippedPlatformCount}).`
       )
     );
+
+    if (parsed.rows.length >= 10 && pageCompaniesSaved === 0) {
+      consecutiveZeroNewPages += 1;
+    } else if (pageCompaniesSaved > 0) {
+      consecutiveZeroNewPages = 0;
+    }
+    if (incrementalFastSkip && consecutiveZeroNewPages >= 2) {
+      params.onLog?.(
+        formatTimeLog(
+          `[FAST-SKIP] ONLINEGOV IndexTimKiem: 2 trang liên tiếp không có website mới -> Chuyển ngay sang chặng kế tiếp.`
+        )
+      );
+      break;
+    }
   }
 
   ramWriteQueue.markProducerDone();
@@ -1352,6 +1394,7 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
     companiesSaved,
     websitesQueued,
     skippedPlatformCount,
+    skippedOldCount,
     lastPageCompleted,
   };
 }
@@ -1363,6 +1406,8 @@ export async function streamHarvestOnlineGovForTurbo(params: {
   directUrl?: string;
   maxPages?: number;
   fetchDetailPhone?: boolean;
+  incrementalFastSkip?: boolean;
+  knownIndex?: KnownEntityMemoryIndex;
   tv247PaceMode?: Tv247PaceMode;
   signal?: AbortSignal;
   isPaused?: () => boolean;
@@ -1372,6 +1417,7 @@ export async function streamHarvestOnlineGovForTurbo(params: {
     totalPages: number;
     companiesSaved: number;
     pageCompaniesSaved?: number;
+    pageSkippedOld?: number;
   }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
@@ -1380,9 +1426,13 @@ export async function streamHarvestOnlineGovForTurbo(params: {
   companiesSaved: number;
   websitesQueued: number;
   directGmailsSaved: number;
+  skippedOldCount: number;
 }> {
   await ensureSqliteWalMode();
   onlineGovOriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+
+  const incrementalFastSkip = params.incrementalFastSkip !== false;
+  const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
 
   const maxPages = Math.max(1, params.maxPages ?? 30);
   const jar = getSharedOnlineGovCookieJar();
@@ -1390,14 +1440,12 @@ export async function streamHarvestOnlineGovForTurbo(params: {
   let companiesSaved = 0;
   let websitesQueued = 0;
   let directGmailsSaved = 0;
+  let skippedOldCount = 0;
+  let consecutiveZeroNewPages = 0;
   let detectedMaxPage = maxPages;
 
-  const [existingSites, existingGmails] = await Promise.all([
-    prisma.businessSite.findMany({ select: { id: true, dedupeKey: true } }),
-    prisma.businessGmail.findMany({ select: { canonicalGmail: true } }),
-  ]);
-  const siteIdByDedupeKey = new Map(existingSites.map((s) => [s.dedupeKey, s.id]));
-  const knownCanonicalGmails = new Set(existingGmails.map((g) => g.canonicalGmail));
+  const siteIdByDedupeKey = activeKnownIndex.siteIdByDedupeKey;
+  const knownCanonicalGmails = activeKnownIndex.knownCanonicalGmails;
   const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
     async (task) => {
       await task();
@@ -1530,6 +1578,7 @@ export async function streamHarvestOnlineGovForTurbo(params: {
     }
 
     let pageCompaniesSaved = 0;
+    let pageSkippedOld = 0;
 
     await new Promise<void>((resolveDone) => {
       const onAbort = () => resolveDone();
@@ -1543,6 +1592,10 @@ export async function streamHarvestOnlineGovForTurbo(params: {
             for (const biz of parsed.items) {
               const dedupeKey = biz.cleanDomain || biz.listingUrl;
               let siteId = siteIdByDedupeKey.get(dedupeKey);
+              if (siteId) {
+                pageSkippedOld += 1;
+                skippedOldCount += 1;
+              }
 
               if (!siteId) {
                 const initialStatus =
@@ -1580,7 +1633,12 @@ export async function streamHarvestOnlineGovForTurbo(params: {
 
                 if (created) {
                   siteId = created.id;
-                  siteIdByDedupeKey.set(dedupeKey, created.id);
+                  activeKnownIndex.registerSite({
+                    id: created.id,
+                    dedupeKey,
+                    cleanDomain: created.cleanDomain,
+                    listingUrl: created.tv247ListingUrl,
+                  });
                   companiesSaved += 1;
                   pageCompaniesSaved += 1;
 
@@ -1634,7 +1692,7 @@ export async function streamHarvestOnlineGovForTurbo(params: {
                   })
                   .catch(() => null);
                 if (savedEm) {
-                  knownCanonicalGmails.add(cls.canonicalKey);
+                  activeKnownIndex.registerEmail(cls.canonicalKey);
                   directGmailsSaved += 1;
                   newDirectEmails.push({
                     id: savedEm.id,
@@ -1662,17 +1720,32 @@ export async function streamHarvestOnlineGovForTurbo(params: {
       totalPages: Math.min(maxPages, detectedMaxPage),
       companiesSaved,
       pageCompaniesSaved,
+      pageSkippedOld,
     });
     params.onLog?.(
       formatTimeLog(
-        `[ONLINEGOV - ${spec.regionLabel}] Trang ${page}/${Math.min(maxPages, detectedMaxPage)}: +${parsed.items.length} hồ sơ, tích lũy ${companiesSaved} DN mới, ${websitesQueued} Web sang Làn 2.`
+        `[ONLINEGOV - ${spec.regionLabel}] Trang ${page}/${Math.min(maxPages, detectedMaxPage)}: +${parsed.items.length} hồ sơ, bỏ qua cũ ${pageSkippedOld}, tích lũy ${companiesSaved} DN mới, ${websitesQueued} Web sang Làn 2.`
       )
     );
+
+    if (parsed.items.length >= 10 && pageCompaniesSaved === 0) {
+      consecutiveZeroNewPages += 1;
+    } else if (pageCompaniesSaved > 0) {
+      consecutiveZeroNewPages = 0;
+    }
+    if (incrementalFastSkip && consecutiveZeroNewPages >= 2) {
+      params.onLog?.(
+        formatTimeLog(
+          `[FAST-SKIP] ONLINEGOV ${spec.regionLabel}: 2 trang liên tiếp không có DN mới -> Chuyển ngay sang tỉnh tiếp theo.`
+        )
+      );
+      break;
+    }
 
     if (!parsed.hasNextPage && page >= parsed.maxPage) break;
   }
 
   ramWriteQueue.markProducerDone();
   await ramWriteQueue.waitIdle();
-  return { pagesScanned, companiesSaved, websitesQueued, directGmailsSaved };
+  return { pagesScanned, companiesSaved, websitesQueued, directGmailsSaved, skippedOldCount };
 }

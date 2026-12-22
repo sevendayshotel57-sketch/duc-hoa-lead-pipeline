@@ -1,12 +1,14 @@
 import * as cheerio from 'cheerio';
 import { ensureSqliteWalMode, prisma } from '@/lib/prisma';
 import {
+  applyHostProtocolPreference,
   clearDnsAliveCache,
   fastFetchHtml,
   formatTimeLog,
   isGlobalStopRequested,
   resolveReachableWebsiteUrl,
   runConcurrent,
+  setHostProtocolPreference,
 } from '@/lib/async-queue';
 import {
   fetchHtmlViaTempChrome,
@@ -200,9 +202,10 @@ export async function crawlSiteWithEarlyExit(
     });
   }
 
-  const effectiveUrl = resolved.resolvedUrl;
+  const effectiveUrl = applyHostProtocolPreference(resolved.resolvedUrl);
   const effectiveCleanDomain = extractCleanDomain(effectiveUrl) || cleanDomain;
   const fetchStartMs = Date.now();
+  const isInitialHttps = /^https:\/\//i.test(effectiveUrl);
 
   let homeRes = options.useChrome9222
     ? await fetchHtmlViaTempChrome(effectiveUrl, {
@@ -211,7 +214,8 @@ export async function crawlSiteWithEarlyExit(
       })
     : await fastFetchHtml(effectiveUrl, {
         dnsTimeoutMs: 1500,
-        headerTimeoutMs: 3000,
+        connectTimeoutMs: isInitialHttps ? 3500 : undefined,
+        headerTimeoutMs: 3500,
         bodyTimeoutMs: 3500,
         totalTimeoutMs: 7500,
         maxBytes: 220 * 1024,
@@ -224,7 +228,7 @@ export async function crawlSiteWithEarlyExit(
     !options.signal?.aborted &&
     (!homeRes.ok || !homeRes.body) &&
     homeRes.status === 0 &&
-    /^https:\/\//i.test(effectiveUrl) &&
+    isInitialHttps &&
     (!('skipReason' in homeRes) || homeRes.skipReason !== 'DNS_DEAD');
 
   if (canTryHttpFallback) {
@@ -240,16 +244,19 @@ export async function crawlSiteWithEarlyExit(
       signal: options.signal,
     });
     if (homeRes.ok) {
+      setHostProtocolPreference(effectiveCleanDomain || httpFallbackUrl, 'http:');
       diagnosticLogger.log({
         level: 'INFO',
         lane: 'LANE2_WEB',
         source: 'WEBSITE_CRAWLER',
         code: 'SSL_DOWNGRADE_HTTP',
-        message: `Lỗi SSL cổng 443 -> Tự hạ xuống HTTP cổng 80 thành công (${effectiveCleanDomain}).`,
+        message: `Lỗi/quá hạn SSL cổng 443 -> Hạ xuống HTTP cổng 80 & nhớ giao thức host (${effectiveCleanDomain}).`,
         url: httpFallbackUrl,
         httpStatus: homeRes.status || 200,
       });
     }
+  } else if (homeRes.ok && isInitialHttps) {
+    setHostProtocolPreference(effectiveCleanDomain || effectiveUrl, 'https:');
   }
 
   if (!homeRes.ok || !homeRes.body) {
@@ -365,10 +372,12 @@ export async function crawlSiteWithEarlyExit(
 
     try {
       await Promise.all(
-        subpages.map(async (subUrl) => {
+        subpages.map(async (rawSubUrl) => {
           if (subController.signal.aborted) return;
+          const subUrl = applyHostProtocolPreference(rawSubUrl);
           const res = await fastFetchHtml(subUrl, {
             dnsTimeoutMs: 1500,
+            connectTimeoutMs: /^https:\/\//i.test(subUrl) ? 3500 : undefined,
             headerTimeoutMs: 2800,
             bodyTimeoutMs: 3000,
             totalTimeoutMs: 7500,

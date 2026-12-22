@@ -6,7 +6,10 @@ import {
   tv247OriginGate,
   type Tv247PaceMode,
 } from '@/lib/async-queue';
-import { closeTempChrome9222IfRunning } from '@/lib/chrome-temp-9222';
+import {
+  closeTempChrome9222IfRunning,
+  isTvvnChromeBridgeReady,
+} from '@/lib/chrome-temp-9222';
 import { harvestDirectoryPage } from '@/services/trangvang247.service';
 import { UI_CONFIG } from '@/config/ui-config';
 import type { DirectorySourceId } from '@/types/tv247';
@@ -39,7 +42,13 @@ export async function POST(request: NextRequest) {
     }
 
     if (body.useChrome9222 !== true) {
-      await closeTempChrome9222IfRunning().catch(() => {});
+      const bridgeState = await isTvvnChromeBridgeReady().catch(() => ({
+        open: false,
+        hasTvvnTab: false,
+      }));
+      if (!bridgeState.hasTvvnTab) {
+        await closeTempChrome9222IfRunning().catch(() => {});
+      }
     }
 
     if (body.sourceDirectory && body.sourceDirectory !== 'TRANGVANG247') {

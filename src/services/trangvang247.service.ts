@@ -24,7 +24,42 @@ import {
   validateGoogleAccountPolicy,
 } from '@/lib/email-extractor';
 import { evaluateEntityEmailCoherence } from '@/lib/entity-email-guard';
+import {
+  loadKnownEntityMemoryIndex,
+  type KnownEntityMemoryIndex,
+} from '@/lib/known-entity-index';
 import { APP_FEATURES, PRIORITY_REGION_CODES } from '@/config/ui-config';
+
+export const TV247_HIGH_VOLUME_PROVINCE_ORDER: string[] = [
+  'ho-chi-minh',
+  'ha-noi',
+  'binh-duong',
+  'dong-nai',
+  'tay-ninh',
+  'long-an',
+  'ba-ria-vung-tau',
+  'da-nang',
+  'hai-phong',
+  'can-tho',
+  'bac-ninh',
+  'hung-yen',
+  'hai-duong',
+  'quang-ninh',
+  'thanh-hoa',
+  'nghe-an',
+  'khanh-hoa',
+];
+
+export function sortTv247PriorityRegions(regionCodes: string[]): string[] {
+  const rank = new Map<string, number>();
+  TV247_HIGH_VOLUME_PROVINCE_ORDER.forEach((code, idx) => rank.set(code, idx));
+  return [...regionCodes].sort((a, b) => {
+    const ra = rank.get(a.toLowerCase()) ?? 999;
+    const rb = rank.get(b.toLowerCase()) ?? 999;
+    if (ra !== rb) return ra - rb;
+    return 0;
+  });
+}
 
 const TV247_ORIGIN = 'https://trangvang247.com';
 
@@ -1044,6 +1079,8 @@ export interface StreamHarvestTurboParams {
   detailConcurrency?: number;
   tv247PaceMode?: Tv247PaceMode;
   useChrome9222?: boolean;
+  incrementalFastSkip?: boolean;
+  knownIndex?: KnownEntityMemoryIndex;
   cooldownMs?: number;
   maxCooldownCycles?: number;
   signal?: AbortSignal;
@@ -1054,6 +1091,7 @@ export interface StreamHarvestTurboParams {
     totalPages: number;
     companiesSaved: number;
     pageCompaniesSaved?: number;
+    pageSkippedOld?: number;
   }) => void;
   onSitesDiscovered?: (sites: TurboDiscoveredWebsiteItem[]) => void;
   onDirectEmailsSaved?: (emails: TurboDiscoveredDirectEmail[]) => void;
@@ -1078,10 +1116,12 @@ export async function streamHarvestTrangVang247ForTurbo(
   companiesSaved: number;
   websitesQueued: number;
   directGmailsSaved: number;
+  skippedOldCount: number;
   endedEarlyDueToUpstream502: boolean;
 }> {
   await ensureSqliteWalMode();
   tv247OriginGate.setMode(params.tv247PaceMode ?? 'SINGLE_MACHINE');
+  const incrementalFastSkip = params.incrementalFastSkip !== false;
 
   let provinceSlug = params.provinceSlug;
   let categorySlug = params.categorySlug;
@@ -1151,6 +1191,7 @@ export async function streamHarvestTrangVang247ForTurbo(
         companiesSaved: saved.companiesSaved,
         websitesQueued: saved.websitesReady,
         directGmailsSaved: saved.directGmailsSaved,
+        skippedOldCount: 0,
         endedEarlyDueToUpstream502: false,
       };
     }
@@ -1162,13 +1203,10 @@ export async function streamHarvestTrangVang247ForTurbo(
     }
   }
 
-  // Preload dedupe sets once into RAM so page workers do zero per-row SELECT queries
-  const [existingSiteKeys, existingGmailKeys] = await Promise.all([
-    prisma.businessSite.findMany({ select: { dedupeKey: true } }),
-    prisma.businessGmail.findMany({ select: { canonicalGmail: true } }),
-  ]);
-  const knownDedupeKeys = new Set<string>(existingSiteKeys.map((r) => r.dedupeKey));
-  const knownCanonicalGmails = new Set<string>(existingGmailKeys.map((g) => g.canonicalGmail));
+  // Reuse shared RAM dedupe index when running inside Turbo Engine (avoids full-table scans per combo)
+  const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
+  const knownDedupeKeys = activeKnownIndex.siteIdByDedupeKey;
+  const knownCanonicalGmails = activeKnownIndex.knownCanonicalGmails;
   const ramWriteQueue = new DynamicWorkerQueue<() => Promise<void>>(
     async (task) => {
       await task();
@@ -1209,12 +1247,15 @@ export async function streamHarvestTrangVang247ForTurbo(
   let companiesSaved = 0;
   let websitesQueued = 0;
   let directGmailsSaved = 0;
+  let skippedOldCount = 0;
+  let consecutiveZeroNewPages = 0;
   let effectiveTotalPages = startPage;
 
   const processApiPageData = async (pageNum: number, data: Tv247SearchApiResponse) => {
     const items = data.items || [];
     if (items.length === 0) return;
 
+    let pageSkippedOld = 0;
     const resolved: ResolvedTv247Business[] = [];
     const needDetailItems: Array<{
       item: Tv247SearchApiItem;
@@ -1255,6 +1296,9 @@ export async function streamHarvestTrangVang247ForTurbo(
             directoryGmails: inlineEmails.gmails,
             directoryWorkEmails: inlineEmails.workEmails,
           });
+        } else {
+          pageSkippedOld += 1;
+          skippedOldCount += 1;
         }
       } else if (!knownDedupeKeys.has(listingUrl)) {
         needDetailItems.push({
@@ -1263,6 +1307,9 @@ export async function streamHarvestTrangVang247ForTurbo(
           inlineGmails: inlineEmails.gmails,
           inlineWorkEmails: inlineEmails.workEmails,
         });
+      } else {
+        pageSkippedOld += 1;
+        skippedOldCount += 1;
       }
     }
 
@@ -1323,8 +1370,11 @@ export async function streamHarvestTrangVang247ForTurbo(
             const sitesToInsert: ResolvedTv247Business[] = [];
             for (const biz of resolved) {
               const dedupeKey = biz.cleanDomain || biz.tv247ListingUrl;
-              if (knownDedupeKeys.has(dedupeKey)) continue;
-              knownDedupeKeys.add(dedupeKey);
+              if (knownDedupeKeys.has(dedupeKey)) {
+                pageSkippedOld += 1;
+                skippedOldCount += 1;
+                continue;
+              }
               sitesToInsert.push(biz);
             }
 
@@ -1367,6 +1417,12 @@ export async function streamHarvestTrangVang247ForTurbo(
                             : null,
                       },
                     });
+                    activeKnownIndex.registerSite({
+                      id: savedSite.id,
+                      dedupeKey,
+                      cleanDomain: savedSite.cleanDomain,
+                      listingUrl: savedSite.tv247ListingUrl,
+                    });
                     companiesSaved += 1;
                     pageCompaniesSaved += 1;
                   } catch {
@@ -1408,7 +1464,7 @@ export async function streamHarvestTrangVang247ForTurbo(
                     });
                     if (coherence.severity === 'HARD_MISMATCH') continue;
 
-                    knownCanonicalGmails.add(norm.canonicalKey);
+                    activeKnownIndex.registerEmail(norm.canonicalKey);
                     try {
                       const createdEmail = await tx.businessGmail.create({
                         data: {
@@ -1461,11 +1517,17 @@ export async function streamHarvestTrangVang247ForTurbo(
     }
 
     pagesScanned += 1;
+    if (items.length >= 10 && pageCompaniesSaved === 0) {
+      consecutiveZeroNewPages += 1;
+    } else if (pageCompaniesSaved > 0) {
+      consecutiveZeroNewPages = 0;
+    }
     params.onPageDone?.({
       page: pageNum,
       totalPages: effectiveTotalPages,
       companiesSaved,
       pageCompaniesSaved,
+      pageSkippedOld,
     });
   };
 
@@ -1489,6 +1551,14 @@ export async function streamHarvestTrangVang247ForTurbo(
         totalPagesDiscovered = true;
       }
       await processApiPageData(p, pageRes.data);
+      if (incrementalFastSkip && consecutiveZeroNewPages >= 2) {
+        params.onLog?.(
+          formatTimeLog(
+            `[FAST-SKIP] TV247 ${provinceSlug || 'Toàn quốc'} / ${categorySlug || 'Tất cả'}: 2 trang liên tiếp không có DN mới -> Đã có đủ dữ liệu ở đợt trước -> Chuyển ngay sang danh mục mới.`
+          )
+        );
+        break;
+      }
       continue;
     }
 
@@ -1570,6 +1640,7 @@ export async function streamHarvestTrangVang247ForTurbo(
     companiesSaved,
     websitesQueued,
     directGmailsSaved,
+    skippedOldCount,
     endedEarlyDueToUpstream502,
   };
 }

@@ -112,6 +112,7 @@ export function DirectoryHarvestTab({
   const [contactFirstCrawl, setContactFirstCrawl] = useState(true);
   const [retryingDeadDns, setRetryingDeadDns] = useState(false);
   const [skipVerification, setSkipVerification] = useState(false);
+  const [incrementalFastSkip, setIncrementalFastSkip] = useState(true);
   const [autoGeminiAudit, setAutoGeminiAudit] = useState(false);
   const [turboStatus, setTurboStatus] = useState<TurboEngineStatus | null>(null);
   const [turboActiveMode, setTurboActiveMode] = useState(false);
@@ -745,6 +746,7 @@ export function DirectoryHarvestTab({
           earlyExitOnEmail,
           contactFirstCrawl,
           skipVerification,
+          incrementalFastSkip,
           autoGeminiAudit,
           deepFetchTvvnDetail,
           allowTvvnCfBridge: true,
@@ -812,6 +814,7 @@ export function DirectoryHarvestTab({
           earlyExitOnEmail,
           contactFirstCrawl,
           skipVerification,
+          incrementalFastSkip,
           autoGeminiAudit,
         }),
       });
@@ -2001,6 +2004,17 @@ export function DirectoryHarvestTab({
               <span>{UI_CONFIG.harvest.turbo.skipVerifyLabel}</span>
             </label>
 
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 p-2.5 text-xs font-medium text-[#0F172A] sm:col-span-3">
+              <input
+                type="checkbox"
+                checked={incrementalFastSkip}
+                disabled={running}
+                onChange={(e) => setIncrementalFastSkip(e.target.checked)}
+                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
+              />
+              <span>{UI_CONFIG.harvest.turbo.incrementalFastSkipLabel}</span>
+            </label>
+
             <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50/40 p-2.5 text-xs text-[#0F172A] sm:col-span-3">
               <input
                 type="checkbox"
@@ -2151,7 +2165,7 @@ export function DirectoryHarvestTab({
               </span>
             </div>
 
-            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-5">
               <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
                 <div className="text-[11px] text-slate-500">
                   {UI_CONFIG.harvest.turbo.websitesPerMinLabel}
@@ -2185,6 +2199,22 @@ export function DirectoryHarvestTab({
                   {String(turboStatus.elapsedSec % 60).padStart(2, '0')}
                 </div>
               </div>
+              <div className="col-span-2 rounded-lg border border-blue-200 bg-blue-50/40 p-2.5 sm:col-span-1">
+                <div className="text-[11px] text-slate-600">
+                  {UI_CONFIG.harvest.turbo.etaLabel}
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-[#1D4ED8]">
+                  {typeof turboStatus.etaSeconds === 'number'
+                    ? turboStatus.etaSeconds >= 3600
+                      ? `${Math.floor(turboStatus.etaSeconds / 3600)}h ${Math.floor(
+                          (turboStatus.etaSeconds % 3600) / 60
+                        )}m`
+                      : `${Math.floor(turboStatus.etaSeconds / 60)}:${String(
+                          turboStatus.etaSeconds % 60
+                        ).padStart(2, '0')}`
+                    : UI_CONFIG.harvest.turbo.etaComputingText}
+                </div>
+              </div>
             </div>
 
             <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-3">
@@ -2197,7 +2227,8 @@ export function DirectoryHarvestTab({
                     : UI_CONFIG.harvest.turbo.lane1Label}
                 </div>
                 <div className="mt-1 text-slate-600">
-                  Trang: {turboStatus.lane1.pagesScanned} | DN mới: {turboStatus.lane1.companiesSaved} | Web đẩy:{' '}
+                  Trang: {turboStatus.lane1.pagesScanned} | DN mới: {turboStatus.lane1.companiesSaved} |{' '}
+                  {UI_CONFIG.harvest.turbo.skippedOldLabel}: {turboStatus.lane1.skippedOldCount ?? 0} | Web đẩy:{' '}
                   {turboStatus.lane1.websitesQueued} | {UI_CONFIG.harvest.turbo.lane1DirectEmailsLabel}:{' '}
                   {turboStatus.lane1.directEmailsSaved}
                 </div>
@@ -2237,6 +2268,51 @@ export function DirectoryHarvestTab({
                 )}
               </div>
             </div>
+
+            {turboStatus.lane1BySource && turboStatus.lane1BySource.length > 0 && (
+              <div className="mt-2.5">
+                <div className="mb-1.5 text-[11px] font-semibold text-slate-600">
+                  {UI_CONFIG.harvest.turbo.lane1ParallelTitle}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  {turboStatus.lane1BySource.map((sp) => (
+                    <div
+                      key={sp.source}
+                      className="rounded-lg border border-[#E2E8F0] bg-white p-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate font-semibold text-[#0F172A]">
+                          {UI_CONFIG.companies.sourceDirectoryLabels[sp.source] || sp.source}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            sp.state === 'RUNNING'
+                              ? 'bg-blue-50 text-[#1D4ED8]'
+                              : sp.state === 'DONE'
+                                ? 'bg-emerald-50 text-emerald-800'
+                                : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {sp.state === 'RUNNING'
+                            ? 'Đang chạy'
+                            : sp.state === 'DONE'
+                              ? 'Hoàn tất'
+                              : sp.state === 'STOPPED'
+                                ? 'Đã dừng'
+                                : 'Chờ'}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-slate-600">
+                        Chặng: {sp.completedCombos}/{sp.totalCombos} | Trang: {sp.pagesScanned}
+                      </div>
+                      <div className="text-slate-600">
+                        DN mới: {sp.companiesSaved} | Bỏ qua cũ: {sp.skippedOldCount}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

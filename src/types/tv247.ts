@@ -427,6 +427,17 @@ export type TurboEngineRunState =
   | 'STOPPED'
   | 'ERROR';
 
+export interface TurboLane1SourceProgress {
+  source: DirectorySourceId;
+  state: 'QUEUED' | 'RUNNING' | 'DONE' | 'STOPPED';
+  totalCombos: number;
+  completedCombos: number;
+  pagesScanned: number;
+  companiesSaved: number;
+  skippedOldCount: number;
+  currentLabel: string;
+}
+
 export interface TurboEngineStatus {
   state: TurboEngineRunState;
   mode: 'FULL_PIPELINE' | 'PENDING_ONLY';
@@ -438,12 +449,14 @@ export interface TurboEngineStatus {
   tv247CooldownMessage: string | null;
   earlyExitOnEmail: boolean;
   skipVerification: boolean;
+  incrementalFastSkip?: boolean;
   autoGeminiAudit?: boolean;
   autoGeminiAuditedCount?: number;
   currentScopeLabel: string;
   totalCombinations: number;
   completedCombinations: number;
   elapsedSec: number;
+  etaSeconds?: number | null;
   websitesPerMin: number;
   emailsPerMin: number;
   verifiedPerMin: number;
@@ -453,7 +466,9 @@ export interface TurboEngineStatus {
     companiesSaved: number;
     websitesQueued: number;
     directEmailsSaved: number;
+    skippedOldCount?: number;
   };
+  lane1BySource?: TurboLane1SourceProgress[];
   lane2: {
     pending: number;
     active: number;
