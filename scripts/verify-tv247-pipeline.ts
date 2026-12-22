@@ -104,13 +104,17 @@ import {
   TVVN_REGION_PREFIX,
   buildTvvnEntryUrl,
   checkTvvnHealth,
+  clearTvvnBatchVisitedCache,
   extractTvvnCateProvinceLinks,
   extractTvvnCategoryLinksFromHtml,
   isTvvnCloudflareBlocked,
+  normalizeTvvnFirstPageDedupeKey,
   parseTrangVangVietNamUrl,
   parseTvvnDetailHtml,
   parseTvvnFindexHtml,
   parseTvvnListingCardsHtml,
+  resolveTvvnNormalizedKeywords,
+  tryClaimTvvnFirstPageUrl,
 } from '../src/services/trangvangvietnam.service';
 import {
   CDDN_DEFAULT_CATEGORIES,
@@ -1867,7 +1871,8 @@ async function main() {
     ['TVVN_CAT_van-tai-giao-nhan', 'v%E1%BA%ADn_t%E1%BA%A3i.html'],
     ['TVVN_CAT_giay-carton', 'bao_b%C3%AC.html'],
     ['TVVN_CAT_inox-thep', 'inox.html'],
-    ['TVVN_CAT_luat-tu-van', 'k%E1%BA%BF_to%C3%A1n.html'],
+    ['TVVN_CAT_ke-toan-kiem-toan', 'k%E1%BA%BF_to%C3%A1n.html'],
+    ['TVVN_CAT_luat-tu-van', 'lu%E1%BA%ADt.html'],
   ] as const) {
     const built = buildTvvnEntryUrl({
       provinceSlug: 'TVVN_REGION_tp-ho-chi-minh',
@@ -2070,7 +2075,88 @@ async function main() {
     `14. PASS: V2.8.0 (PMS ALL_RAW=${allRawExport.totalRows} rows incl. ${unverifiedDbCount} UNVERIFIED, ONLINEGOV IndexTimKiem live=${liveOgovIndex.totalWebsites} web/${liveOgovIndex.rows.length} rows, TVVN /findex OK no-Cartesian, CDDN ${CDDN_DEFAULT_CATEGORIES.length - 1} native industries OK, DB intact ${group14SitesCount}/${group14EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 14 NHOM NGHIEM THU DA DAT 100% ===');
+  // 15. V2.8.2: TVVN first-page URL dedupe per batchId + luat-tu-van keyword split + CF_TURNSTILE_CHALLENGE ack
+  const tưVấnPlan = resolveTvvnNormalizedKeywords('tư vấn doanh nghiệp', 'TVVN_CAT_luat-tu-van');
+  assert.equal(tưVấnPlan.primary, 'luật', 'luat-tu-van phai tach rieng sang tu khoa luat');
+  assert.deepEqual(tưVấnPlan.fallbacks, ['tư vấn']);
+
+  const keyA = normalizeTvvnFirstPageDedupeKey(
+    'https://www.trangvangvietnam.com/srch/t%C3%A2y_ninh/k%E1%BA%BF_to%C3%A1n.html?page=1'
+  );
+  const keyB = normalizeTvvnFirstPageDedupeKey(
+    'https://trangvangvietnam.com/srch/TÂY_NINH/KẾ_TOÁN.html?page=1'
+  );
+  assert.equal(keyA, keyB, 'normalizeTvvnFirstPageDedupeKey phai bo domain, decode UTF-8 va chu thuong');
+  assert.equal(keyA, '/srch/tây_ninh/kế_toán.html?page=1');
+
+  const testBatchA = 'TEST_V282_BATCH_A';
+  const testBatchB = 'TEST_V282_BATCH_B';
+  try {
+    clearTvvnBatchVisitedCache(testBatchA);
+    clearTvvnBatchVisitedCache(testBatchB);
+    const c1 = tryClaimTvvnFirstPageUrl(
+      testBatchA,
+      'https://www.trangvangvietnam.com/srch/t%C3%A2y_ninh/k%E1%BA%BF_to%C3%A1n.html?page=1'
+    );
+    const c2 = tryClaimTvvnFirstPageUrl(
+      testBatchA,
+      'https://trangvangvietnam.com/srch/TÂY_NINH/KẾ_TOÁN.html?page=1'
+    );
+    const c3 = tryClaimTvvnFirstPageUrl(
+      testBatchB,
+      'https://www.trangvangvietnam.com/srch/t%C3%A2y_ninh/k%E1%BA%BF_to%C3%A1n.html?page=1'
+    );
+    assert.equal(c1.claimed, true);
+    assert.equal(c2.claimed, false, 'Lan 2 cung batchId phai bi khu trung');
+    assert.equal(c3.claimed, true, 'BatchId khac phai duoc phep quet lai');
+  } finally {
+    clearTvvnBatchVisitedCache(testBatchA);
+    clearTvvnBatchVisitedCache(testBatchB);
+  }
+
+  diagnosticLogger.clearLogs();
+  diagnosticLogger.log({
+    level: 'WARN',
+    lane: 'CHROME_9222',
+    source: 'TRANGVANGVIETNAM',
+    code: 'CF_TURNSTILE_CHALLENGE',
+    message: 'Simulated 30-min Turnstile challenge',
+    url: 'https://www.trangvangvietnam.com/srch/t%C3%A2y_ninh/k%E1%BA%BF_to%C3%A1n.html?page=1',
+  });
+  assert.equal(
+    diagnosticLogger.hasUnresolvedIssue('TRANGVANGVIETNAM', 'CF_TURNSTILE_CHALLENGE'),
+    true
+  );
+  const acked = diagnosticLogger.acknowledgeChallengePassed({
+    source: 'TRANGVANGVIETNAM',
+    url: 'https://www.trangvangvietnam.com/srch/t%C3%A2y_ninh/k%E1%BA%BF_to%C3%A1n.html?page=1',
+    durationMs: 4250,
+    htmlBytes: 85120,
+  });
+  assert.equal(acked, true);
+  assert.equal(
+    diagnosticLogger.hasUnresolvedIssue('TRANGVANGVIETNAM', 'CF_TURNSTILE_CHALLENGE'),
+    false
+  );
+  const snapV282 = diagnosticLogger.getSnapshot(20);
+  const turnstileIssue = snapV282.activeIssues.find((i) => i.code === 'CF_TURNSTILE_CHALLENGE');
+  assert.equal(turnstileIssue?.resolved, true, 'CF_TURNSTILE_CHALLENGE phai duoc danh dau resolved=true');
+  const passedEvent = snapV282.events.find((e) => e.code === 'CF_CHALLENGE_PASSED');
+  assert.ok(passedEvent && passedEvent.level === 'INFO' && passedEvent.latencyMs === 4250);
+  diagnosticLogger.clearLogs();
+
+  const [group15SitesCount, group15EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group15SitesCount, sitesBefore);
+  assert.equal(group15EmailsCount, emailsBefore);
+
+  console.log(
+    `15. PASS: V2.8.2 (TVVN dedupe key/batch OK, luat-tu-van split OK, CF_TURNSTILE_CHALLENGE auto-resolved + CF_CHALLENGE_PASSED INFO OK, DB intact ${group15SitesCount}/${group15EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 15 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

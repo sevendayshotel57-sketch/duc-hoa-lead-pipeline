@@ -154,6 +154,57 @@ export const diagnosticLogger = {
     return event;
   },
 
+  hasUnresolvedIssue(source: string, code: string): boolean {
+    const state = getBusState();
+    const existing = state.activeIssues.get(`${source}::${code}`);
+    return Boolean(existing && !existing.resolved);
+  },
+
+  acknowledgeChallengePassed(params: {
+    source?: string;
+    url?: string;
+    durationMs: number;
+    htmlBytes?: number;
+  }): boolean {
+    const source = params.source || 'TRANGVANGVIETNAM';
+    const state = getBusState();
+    const ts = formatDiagnosticTime();
+    let changed = false;
+
+    for (const code of ['CF_403_BLOCKED', 'CF_TURNSTILE_CHALLENGE']) {
+      const existing = state.activeIssues.get(`${source}::${code}`);
+      if (existing && !existing.resolved) {
+        existing.resolved = true;
+        existing.resolvedAt = ts;
+        changed = true;
+      }
+    }
+
+    const durationMs = Math.max(0, Math.round(params.durationMs));
+    const htmlBytes = Math.max(0, Math.round(params.htmlBytes ?? 0));
+    this.log({
+      level: 'INFO',
+      lane: 'CHROME_9222',
+      source,
+      code: 'CF_CHALLENGE_PASSED',
+      message: `Đã vượt qua CF_TURNSTILE_CHALLENGE trên Chrome 9222 sau ${durationMs}ms và đọc lại DOM doanh nghiệp (${htmlBytes} bytes).`,
+      url: params.url,
+      httpStatus: 200,
+      latencyMs: durationMs,
+    });
+
+    if (changed) {
+      state.emitter.emit('message', {
+        type: 'state',
+        activeIssues: sortedActiveIssues(state),
+        sourceMetrics: sortedSourceMetrics(state),
+        latestSeq: state.seq,
+      } satisfies DiagnosticBusMessage);
+    }
+
+    return changed;
+  },
+
   resolveIssue(source: string, code: string, recoveryMessage?: string): boolean {
     const state = getBusState();
     const key = `${source}::${code}`;

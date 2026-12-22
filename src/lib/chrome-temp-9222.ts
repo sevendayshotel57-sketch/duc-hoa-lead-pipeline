@@ -668,6 +668,7 @@ export async function fetchTvvnViaChromeBridge(
         return { status: initialStatus, html: initialHtml, cleared: true };
       }
 
+      const challengeStartedAt = Date.now();
       diagnosticLogger.log({
         level: 'WARN',
         lane: 'CHROME_9222',
@@ -686,12 +687,12 @@ export async function fetchTvvnViaChromeBridge(
         await sleep(1000);
         const htmlNow = await page.content().catch(() => '');
         if (!isCloudflareChallengeHtml(200, htmlNow) && htmlNow.length > 2000) {
-          diagnosticLogger.resolveIssue(
-            'TRANGVANGVIETNAM',
-            'CF_403_BLOCKED',
-            'Đã vượt Cloudflare thành công trên Chrome 9222 -> Tiếp tục quét bình thường.'
-          );
-          diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'CF_TURNSTILE_CHALLENGE');
+          diagnosticLogger.acknowledgeChallengePassed({
+            source: 'TRANGVANGVIETNAM',
+            url: targetUrl,
+            durationMs: Date.now() - challengeStartedAt,
+            htmlBytes: htmlNow.length,
+          });
           return { status: 200, html: htmlNow, cleared: true };
         }
       }
@@ -737,6 +738,14 @@ export async function fetchTvvnViaChromeBridge(
           fetched.text.length > 500 &&
           !isCloudflareChallengeHtml(fetched.status, fetched.text)
         ) {
+          if (diagnosticLogger.hasUnresolvedIssue('TRANGVANGVIETNAM', 'CF_TURNSTILE_CHALLENGE')) {
+            diagnosticLogger.acknowledgeChallengePassed({
+              source: 'TRANGVANGVIETNAM',
+              url: targetUrl,
+              durationMs: Date.now() - startedAt,
+              htmlBytes: fetched.text.length,
+            });
+          }
           diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
             ok: true,
             httpStatus: fetched.status,
@@ -857,7 +866,16 @@ export async function fetchTvvnViaChromeBridge(
       };
     }
 
-    diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'CF_403_BLOCKED');
+    if (diagnosticLogger.hasUnresolvedIssue('TRANGVANGVIETNAM', 'CF_TURNSTILE_CHALLENGE')) {
+      diagnosticLogger.acknowledgeChallengePassed({
+        source: 'TRANGVANGVIETNAM',
+        url: finalUrl,
+        durationMs: Date.now() - startedAt,
+        htmlBytes: html.length,
+      });
+    } else {
+      diagnosticLogger.resolveIssue('TRANGVANGVIETNAM', 'CF_403_BLOCKED');
+    }
     diagnosticLogger.recordRequestMetric('TRANGVANGVIETNAM', {
       ok: true,
       httpStatus: 200,

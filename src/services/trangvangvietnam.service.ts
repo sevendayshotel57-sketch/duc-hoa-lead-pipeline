@@ -48,6 +48,74 @@ export const TVVN_FINDEX_LETTERS = [
   'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
 ] as const;
 
+const MAX_TVVN_VISITED_BATCHES = 20;
+const globalForTvvnVisited = globalThis as unknown as {
+  __tvvnVisitedFirstPageUrls?: Map<string, Set<string>>;
+};
+
+function getTvvnVisitedBatchMap(): Map<string, Set<string>> {
+  if (!globalForTvvnVisited.__tvvnVisitedFirstPageUrls) {
+    globalForTvvnVisited.__tvvnVisitedFirstPageUrls = new Map<string, Set<string>>();
+  }
+  return globalForTvvnVisited.__tvvnVisitedFirstPageUrls;
+}
+
+export function normalizeTvvnFirstPageDedupeKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl, TVVN_ORIGIN);
+    const combined = `${u.pathname}${u.search}`;
+    try {
+      return decodeURIComponent(combined).toLowerCase();
+    } catch {
+      return combined.toLowerCase();
+    }
+  } catch {
+    try {
+      return decodeURIComponent(rawUrl).toLowerCase();
+    } catch {
+      return rawUrl.toLowerCase();
+    }
+  }
+}
+
+export function tryClaimTvvnFirstPageUrl(
+  batchId: string,
+  rawUrl: string
+): { claimed: boolean; normalizedKey: string } {
+  const normalizedKey = normalizeTvvnFirstPageDedupeKey(rawUrl);
+  const safeBatchId = (batchId || '').trim() || 'DEFAULT_BATCH';
+  const batchMap = getTvvnVisitedBatchMap();
+  let set = batchMap.get(safeBatchId);
+  if (!set) {
+    if (batchMap.size >= MAX_TVVN_VISITED_BATCHES) {
+      const oldestKey = batchMap.keys().next().value;
+      if (oldestKey !== undefined) {
+        batchMap.delete(oldestKey);
+      }
+    }
+    set = new Set<string>();
+    batchMap.set(safeBatchId, set);
+  }
+  if (set.has(normalizedKey)) {
+    return { claimed: false, normalizedKey };
+  }
+  set.add(normalizedKey);
+  return { claimed: true, normalizedKey };
+}
+
+export function clearTvvnBatchVisitedCache(batchId?: string): void {
+  const batchMap = getTvvnVisitedBatchMap();
+  if (batchId) {
+    batchMap.delete(batchId);
+  } else {
+    batchMap.clear();
+  }
+}
+
+function isTvvnDedupeableListPath(rawUrl: string): boolean {
+  return /\/(?:srch|cateprovinces|class|categories|cls)\//i.test(rawUrl);
+}
+
 export function encodeFindexMeta(meta: {
   letter: string;
   companyCount: number;
@@ -384,8 +452,8 @@ export const TVVN_DEFAULT_CATEGORIES: Array<{
   {
     code: 'luat-tu-van',
     name: 'Tư vấn doanh nghiệp - Sở hữu trí tuệ',
-    keyword: 'kế toán',
-    fallbackKeywords: ['luật'],
+    keyword: 'luật',
+    fallbackKeywords: ['tư vấn'],
   },
   { code: 'my-pham', name: 'Mỹ phẩm - Hóa mỹ phẩm', keyword: 'mỹ phẩm' },
   { code: 'thuy-san', name: 'Thủy hải sản chế biến', keyword: 'thủy sản' },
@@ -411,8 +479,8 @@ const TVVN_COMPOUND_KEYWORD_ALIASES: Record<string, { primary: string; fallbacks
   'giấy_carton': { primary: 'bao bì', fallbacks: ['giấy'] },
   'thép inox': { primary: 'inox', fallbacks: ['thép'] },
   'thép_inox': { primary: 'inox', fallbacks: ['thép'] },
-  'tư vấn doanh nghiệp': { primary: 'kế toán', fallbacks: ['luật'] },
-  'tư_vấn_doanh_nghiệp': { primary: 'kế toán', fallbacks: ['luật'] },
+  'tư vấn doanh nghiệp': { primary: 'luật', fallbacks: ['tư vấn'] },
+  'tư_vấn_doanh_nghiệp': { primary: 'luật', fallbacks: ['tư vấn'] },
   'sản xuất nhựa': { primary: 'nhựa', fallbacks: [] },
   'sản_xuất_nhựa': { primary: 'nhựa', fallbacks: [] },
   'phụ tùng ô tô': { primary: 'ô tô', fallbacks: [] },
@@ -1863,6 +1931,23 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
     let entry = resolvePageEntry(page);
 
+    if (page === 1 && isTvvnDedupeableListPath(entry.url)) {
+      const claim = tryClaimTvvnFirstPageUrl(params.batchId, entry.url);
+      if (!claim.claimed) {
+        const msg = `[TVVN DEDUPE] Đã quét URL trang 1 trong cùng phiên: ${claim.normalizedKey} -> Bỏ qua để tiết kiệm lượt điều hướng Chrome 9222.`;
+        params.onLog?.(formatTimeLog(msg));
+        diagnosticLogger.log({
+          level: 'INFO',
+          lane: 'LANE1_DIR',
+          source: 'TRANGVANGVIETNAM',
+          code: 'TVVN_DUPLICATE_FIRST_PAGE_SKIPPED',
+          message: msg,
+          url: entry.url,
+        });
+        break;
+      }
+    }
+
     const smartRes = await fetchTvvnOrMirrorHtml(entry.url, {
       useChrome9222: usingCfBridge,
       allowBridge,
@@ -1963,6 +2048,22 @@ export async function streamHarvestTrangVangVietNamForTurbo(params: {
 
       for (const candidateUrl of fallbackUrls.slice(0, 2)) {
         if (params.signal?.aborted || isGlobalStopRequested()) break;
+        if (isTvvnDedupeableListPath(candidateUrl)) {
+          const fbClaim = tryClaimTvvnFirstPageUrl(params.batchId, candidateUrl);
+          if (!fbClaim.claimed) {
+            const msg = `[TVVN DEDUPE] URL dự phòng trang 1 đã quét trong phiên: ${fbClaim.normalizedKey} -> Bỏ qua.`;
+            params.onLog?.(formatTimeLog(msg));
+            diagnosticLogger.log({
+              level: 'INFO',
+              lane: 'LANE1_DIR',
+              source: 'TRANGVANGVIETNAM',
+              code: 'TVVN_DUPLICATE_FIRST_PAGE_SKIPPED',
+              message: msg,
+              url: candidateUrl,
+            });
+            continue;
+          }
+        }
         const fbRes = usingCfBridge
           ? await fetchTvvnViaChromeBridge(candidateUrl, {
               mode: 'LIST_NAV',
