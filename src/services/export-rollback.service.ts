@@ -18,6 +18,7 @@ export interface GmailExportFilter {
   categoryName?: string;
   statusMode?:
     | 'ALL_USABLE'
+    | 'ALL_INCLUDING_DEAD'
     | 'ALL_VALID'
     | 'LIVE'
     | 'CATCH_ALL_OR_MX'
@@ -44,7 +45,9 @@ export function buildGmailWhereClause(filter: GmailExportFilter): Prisma.Busines
   }
 
   const mode = filter.statusMode || 'ALL_USABLE';
-  if (mode === 'LIVE') {
+  if (mode === 'ALL_INCLUDING_DEAD') {
+    // Include all statuses including DEAD
+  } else if (mode === 'LIVE') {
     andConditions.push({ verifyStatus: 'LIVE' });
   } else if (mode === 'CATCH_ALL_OR_MX') {
     andConditions.push({ verifyStatus: { in: ['CATCH_ALL', 'SYNTAX_MX_OK'] } });
@@ -117,7 +120,10 @@ function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function buildMinimalZip(entries: Array<{ name: string; data: Buffer }>): Buffer {
+function buildMinimalZip(
+  entries: Array<{ name: string; data: Buffer }>,
+  compression = true
+): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
   let offset = 0;
@@ -125,13 +131,16 @@ function buildMinimalZip(entries: Array<{ name: string; data: Buffer }>): Buffer
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8');
     const crc = crc32(entry.data);
-    const compressed = zlib.deflateRawSync(entry.data);
+    const compressed = compression
+      ? zlib.deflateRawSync(entry.data, { level: 9 })
+      : entry.data;
+    const method = compression ? 8 : 0;
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
     localHeader.writeUInt16LE(0, 6);
-    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt16LE(method, 8);
     localHeader.writeUInt16LE(0, 10);
     localHeader.writeUInt16LE(0, 12);
     localHeader.writeUInt32LE(crc, 14);
@@ -147,7 +156,7 @@ function buildMinimalZip(entries: Array<{ name: string; data: Buffer }>): Buffer
     centralHeader.writeUInt16LE(20, 4);
     centralHeader.writeUInt16LE(20, 6);
     centralHeader.writeUInt16LE(0, 8);
-    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt16LE(method, 10);
     centralHeader.writeUInt16LE(0, 12);
     centralHeader.writeUInt16LE(0, 14);
     centralHeader.writeUInt32LE(crc, 16);
@@ -184,6 +193,7 @@ export interface SimpleXlsxOptions {
   colWidths?: number[];
   headerFillRgb?: string;
   headerFontRgb?: string;
+  compression?: boolean;
 }
 
 export function buildSimpleXlsxBuffer(
@@ -267,14 +277,17 @@ export function buildSimpleXlsxBuffer(
     `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
     `</Relationships>`;
 
-  return buildMinimalZip([
-    { name: '[Content_Types].xml', data: Buffer.from(contentTypesXml, 'utf8') },
-    { name: '_rels/.rels', data: Buffer.from(rootRelsXml, 'utf8') },
-    { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8') },
-    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(wbRelsXml, 'utf8') },
-    { name: 'xl/styles.xml', data: Buffer.from(stylesXml, 'utf8') },
-    { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8') },
-  ]);
+  return buildMinimalZip(
+    [
+      { name: '[Content_Types].xml', data: Buffer.from(contentTypesXml, 'utf8') },
+      { name: '_rels/.rels', data: Buffer.from(rootRelsXml, 'utf8') },
+      { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8') },
+      { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(wbRelsXml, 'utf8') },
+      { name: 'xl/styles.xml', data: Buffer.from(stylesXml, 'utf8') },
+      { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8') },
+    ],
+    options?.compression !== false
+  );
 }
 
 function escapeCsvCell(v: string): string {
@@ -354,6 +367,49 @@ export async function generateGmailsExportBuffer(
     contentType: 'text/csv; charset=utf-8',
     totalRows: rows.length,
   };
+}
+
+export const PMS_SAFE_MAX_CHUNK_ROWS = 7000;
+export const APP_KEY_PMS_WATERMARK = 'pms_last_export_watermark';
+
+export async function getPmsExportWatermark(): Promise<{
+  exportedAt: string | null;
+  lastCount: number;
+}> {
+  const row = await prisma.appSetting.findUnique({ where: { key: APP_KEY_PMS_WATERMARK } });
+  if (!row?.value) {
+    return { exportedAt: null, lastCount: 0 };
+  }
+  try {
+    const parsed = JSON.parse(row.value) as { exportedAt?: string; lastCount?: number };
+    if (parsed.exportedAt && !Number.isNaN(Date.parse(parsed.exportedAt))) {
+      return {
+        exportedAt: parsed.exportedAt,
+        lastCount: typeof parsed.lastCount === 'number' ? parsed.lastCount : 0,
+      };
+    }
+  } catch {
+    if (!Number.isNaN(Date.parse(row.value))) {
+      return { exportedAt: row.value, lastCount: 0 };
+    }
+  }
+  return { exportedAt: null, lastCount: 0 };
+}
+
+export async function savePmsExportWatermark(
+  exportedAtIso: string,
+  exportedCount: number
+): Promise<void> {
+  const value = JSON.stringify({ exportedAt: exportedAtIso, lastCount: exportedCount });
+  await prisma.appSetting.upsert({
+    where: { key: APP_KEY_PMS_WATERMARK },
+    update: { value },
+    create: { key: APP_KEY_PMS_WATERMARK, value },
+  });
+}
+
+export async function resetPmsExportWatermark(): Promise<void> {
+  await prisma.appSetting.deleteMany({ where: { key: APP_KEY_PMS_WATERMARK } });
 }
 
 const PMS_EMAIL_SHEET_NAME = 'Danh sách Email';
@@ -673,6 +729,7 @@ export function buildPmsMarketingWorkbookFromRows(
     colWidths: PMS_EMAIL_COL_WIDTHS,
     headerFillRgb: 'FFFDE68A',
     headerFontRgb: 'FF0F172A',
+    compression: pmsOptions.compression !== false,
   });
 
   return {
@@ -688,18 +745,28 @@ export async function previewPmsMarketingExportStats(
   filter: GmailExportFilter,
   pmsOptions: PmsExportOptions = {}
 ): Promise<PmsExportPreviewSummary> {
+  const watermark = await getPmsExportWatermark();
+  const baseWhere = buildPmsExportWhereClause(filter, pmsOptions);
   const rows = await prisma.businessGmail.findMany({
-    where: buildPmsExportWhereClause(filter, pmsOptions),
+    where: baseWhere,
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: { email: true },
+    select: { email: true, createdAt: true },
   });
 
+  const watermarkMs = watermark.exportedAt ? Date.parse(watermark.exportedAt) : 0;
   const seenEmails = new Set<string>();
+  const newSeenEmails = new Set<string>();
   for (const r of rows) {
     const email = String(r.email || '').trim().toLowerCase();
     if (!email || !email.includes('@') || !PMS_EMAIL_REGEX.test(email)) continue;
     if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(email)) continue;
-    seenEmails.add(email);
+    const isNew = !watermarkMs || r.createdAt.getTime() > watermarkMs;
+    if (isNew) {
+      newSeenEmails.add(email);
+    }
+    if (!pmsOptions.onlyNewSinceLastExport || isNew) {
+      seenEmails.add(email);
+    }
   }
 
   const totalEligible = seenEmails.size;
@@ -712,6 +779,8 @@ export async function previewPmsMarketingExportStats(
     totalChunks,
     chunkSize,
     regionSlug: pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName),
+    lastExportedAt: watermark.exportedAt,
+    newSinceLastExportCount: newSeenEmails.size,
   };
 }
 
@@ -727,20 +796,48 @@ export async function exportPmsMarketingExcelBuffer(
   totalChunks: number;
   chunkPage: number;
 }> {
+  const watermark =
+    pmsOptions.onlyNewSinceLastExport || pmsOptions.markExportedWatermark
+      ? await getPmsExportWatermark()
+      : { exportedAt: null, lastCount: 0 };
+  const baseWhere = buildPmsExportWhereClause(filter, pmsOptions);
+  const finalWhere: Prisma.BusinessGmailWhereInput =
+    pmsOptions.onlyNewSinceLastExport && watermark.exportedAt
+      ? { AND: [baseWhere, { createdAt: { gt: new Date(watermark.exportedAt) } }] }
+      : baseWhere;
+
   const records = await prisma.businessGmail.findMany({
-    where: buildPmsExportWhereClause(filter, pmsOptions),
+    where: finalWhere,
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: {
       email: true,
       companyName: true,
       suggestedCompany: true,
       phone: true,
+      createdAt: true,
     },
   });
 
-  const built = buildPmsMarketingWorkbookFromRows(records, pmsOptions);
+  const built = buildPmsMarketingWorkbookFromRows(records, {
+    ...pmsOptions,
+    compression: true,
+  });
+
+  if (pmsOptions.markExportedWatermark && built.exportedRows > 0) {
+    const maxCreatedMs = records.reduce(
+      (maxMs, r) => (r.createdAt.getTime() > maxMs ? r.createdAt.getTime() : maxMs),
+      0
+    );
+    const nextIso = maxCreatedMs > 0 ? new Date(maxCreatedMs).toISOString() : new Date().toISOString();
+    await savePmsExportWatermark(nextIso, built.exportedRows);
+  }
+
   const isAllRaw = pmsOptions.pmsMode === 'ALL_RAW_NO_CHECK';
-  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
+  const regionSlug = pmsOptions.onlyNewSinceLastExport
+    ? 'new'
+    : pmsOptions.ignoreUiFilters
+      ? 'all'
+      : slugifyRegionForFilename(filter.regionName);
   const stamp = formatLocalTimestampForFilename();
 
   const filename = isAllRaw

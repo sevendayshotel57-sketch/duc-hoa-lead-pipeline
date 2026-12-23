@@ -4,12 +4,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   APP_FEATURES,
   PRIORITY_REGION_CODES,
+  SOUTHEAST_CLUSTER_REGION_CODES,
   TURBO_SPEED_PROFILES,
   TV247_PACE_MODES,
   UI_CONFIG,
+  UI_VISIBILITY_FLAGS,
   type TurboSpeedProfileId,
   type Tv247PaceModeId,
 } from '@/config/ui-config';
+import { formatCleanRegionDisplay } from '@/lib/ui-formatters';
 import type {
   CddnAuthStatus,
   DirectorySourceId,
@@ -23,11 +26,13 @@ import type {
   TurboEngineStatus,
 } from '@/types/tv247';
 import {
+  ChevronDownIcon,
   ExternalLinkIcon,
   EyeIcon,
   PauseIcon,
   PlayIcon,
   RefreshIcon,
+  SlidersIcon,
   StopIcon,
 } from '@/components/Icons';
 import { RealTimeDiagnosticConsole } from '@/components/RealTimeDiagnosticConsole';
@@ -99,6 +104,7 @@ export function DirectoryHarvestTab({
 
   // VBC Hybrid Auth Session Manager state
   const [cddnAuthStatus, setCddnAuthStatus] = useState<CddnAuthStatus | null>(null);
+  const [showCddnAuthDrawer, setShowCddnAuthDrawer] = useState(false);
   const [cddnBusyAction, setCddnBusyAction] = useState<string | null>(null);
   const [cddnAuthTab, setCddnAuthTab] = useState<'CREDENTIALS' | 'RAW_COOKIE'>('CREDENTIALS');
   const [cddnEmailInput, setCddnEmailInput] = useState('');
@@ -249,8 +255,35 @@ export function DirectoryHarvestTab({
 
   const activeRegions = useMemo(() => {
     const srcList = taxonomyBySource?.[activeViewSource]?.regions;
-    if (srcList && srcList.length > 0) return srcList;
-    return activeViewSource === 'TRANGVANG247' ? regions : [];
+    const rawList =
+      srcList && srcList.length > 0
+        ? srcList
+        : activeViewSource === 'TRANGVANG247'
+          ? regions
+          : [];
+    const seen = new Set<string>();
+    const deduped: Array<
+      TaxonomyItemData & {
+        cleanName: string;
+        regionGroup: string | null;
+        countLabel: string | null;
+        dedupeKey: string;
+      }
+    > = [];
+    for (const r of rawList) {
+      const parsed = formatCleanRegionDisplay(r.name, r.code);
+      const key = parsed.dedupeKey || r.code.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push({
+        ...r,
+        cleanName: parsed.cleanName,
+        regionGroup: parsed.regionGroup,
+        countLabel: parsed.countLabel,
+        dedupeKey: key,
+      });
+    }
+    return deduped;
   }, [taxonomyBySource, activeViewSource, regions]);
 
   const activeCategories = useMemo(() => {
@@ -263,9 +296,45 @@ export function DirectoryHarvestTab({
     const q = regionQuery.trim().toLowerCase();
     if (!q) return activeRegions;
     return activeRegions.filter(
-      (r) => r.name.toLowerCase().includes(q) || r.code.toLowerCase().includes(q)
+      (r) =>
+        r.cleanName.toLowerCase().includes(q) ||
+        r.name.toLowerCase().includes(q) ||
+        r.code.toLowerCase().includes(q)
     );
   }, [activeRegions, regionQuery]);
+
+  const selectRegionPreset = (targetKeys: readonly string[]) => {
+    const wanted = new Set(targetKeys.map((k) => k.toLowerCase()));
+    const matchedCodes = activeRegions
+      .filter((r) => wanted.has(r.dedupeKey) || wanted.has(r.code.toLowerCase()))
+      .map((r) => r.code);
+    if (matchedCodes.length === 0) return;
+    setSelectedRegions((prev) => Array.from(new Set([...prev, ...matchedCodes])));
+  };
+
+  const handleOpenTvvnBridge = async () => {
+    setOpeningTvvnBridge(true);
+    try {
+      const r = await fetch('/api/auth/tvvn-cf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://www.trangvangvietnam.com/' }),
+      });
+      const d = (await r.json()) as { ok?: boolean; error?: string };
+      if (!r.ok || !d.ok) {
+        throw new Error(d.error || UI_CONFIG.errors.genericError);
+      }
+      onNotify(
+        'success',
+        'Đã mở Cầu nối Chrome 9222 cho Trang Vàng VN. Nếu thấy ô xác nhận Cloudflare trên cửa sổ Chrome, hãy nhấp 1 lần rồi bấm Kiểm tra lại.'
+      );
+      await onRefreshDashboard();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setOpeningTvvnBridge(false);
+    }
+  };
 
   const handleSyncTvvnFindex = async (letter?: string) => {
     setTvvnSyncingFindex(true);
@@ -852,146 +921,292 @@ export function DirectoryHarvestTab({
     }
   };
 
+  const tvvnBridgeReady = Boolean(multiHealth?.tvvnBridgeOpen || chromeStatus?.isOpen);
+  const vbcUnlocked = cddnAuthStatus?.status === 'AUTHENTICATED_UNLOCKED';
+  const showActiveTelemetry =
+    running || progressPct > 0 || Boolean(turboStatus && turboStatus.state !== 'IDLE');
+
+  const getSourceStatusDot = (srcId: DirectorySourceId): { dot: string; label: string } => {
+    const h = multiHealth?.sources?.[srcId];
+    if (srcId === 'CONGDONGDOANHNGHIEP' && vbcUnlocked) {
+      return { dot: 'bg-emerald-500', label: 'Đã mở khóa Email' };
+    }
+    if (srcId === 'TRANGVANGVIETNAM' && tvvnBridgeReady) {
+      return { dot: 'bg-emerald-500', label: 'Cầu nối CF' };
+    }
+    if (!h) {
+      return { dot: 'bg-slate-300', label: 'Sẵn sàng' };
+    }
+    if (h.status === 'ONLINE') {
+      return { dot: 'bg-emerald-500', label: `HTTP ${h.statusCode || 200}` };
+    }
+    if (h.status === 'SLOW') {
+      return { dot: 'bg-amber-500', label: 'Chậm' };
+    }
+    if (h.status === 'CLOUDFLARE_BLOCKED') {
+      return { dot: 'bg-amber-500', label: 'Cầu nối CF' };
+    }
+    return { dot: 'bg-rose-500', label: `Lỗi ${h.statusCode || 0}` };
+  };
+
   return (
-    <div className="space-y-4">
-      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <h2 className="text-base font-semibold text-[#0F172A]">
-            {UI_CONFIG.harvest.taxonomyTitle}
-          </h2>
+    <div className="space-y-3">
+      {/* PRIMARY CONTROL BAR — Immediately visible at top of Tab 1 */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-3.5 sm:px-5 sm:py-3.5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="min-w-0 text-xs text-[#64748B]">
+            <span className="font-semibold text-[#0F172A]">Đang chọn:</span>{' '}
+            <strong className="text-[#0F172A]">{selectedSources.length} nguồn</strong> |{' '}
+            <span>
+              {activeSelectedRegionCount > 0 ? `${activeSelectedRegionCount} tỉnh` : 'Toàn quốc'}
+            </span>{' '}
+            |{' '}
+            <span>
+              {activeSelectedCategoryCount > 0
+                ? `${activeSelectedCategoryCount} ngành`
+                : 'Tất cả ngành'}
+            </span>{' '}
+            | <span>Tối đa {maxPages} trang/mục</span>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={checkingHealth}
-              onClick={() => void handleCheckTv247Health()}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+              disabled={
+                running ||
+                previewing ||
+                (selectedSources.length === 0 && getDirectUrlList().length === 0)
+              }
+              onClick={() => void handlePreview()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
             >
-              <RefreshIcon className={`h-4 w-4 ${checkingHealth ? 'animate-spin' : ''}`} />
+              <EyeIcon className="h-3.5 w-3.5 shrink-0" />
               <span>
-                {checkingHealth
-                  ? UI_CONFIG.harvest.tv247Health.checkingBtn
-                  : UI_CONFIG.harvest.tv247Health.checkBtn}
+                {previewing
+                  ? UI_CONFIG.harvest.previewingBtn
+                  : UI_CONFIG.harvest.previewShortBtn}
               </span>
             </button>
-            <button
-              type="button"
-              disabled={syncingTax || running}
-              onClick={() => void handleSyncClick()}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
-            >
-              <RefreshIcon className={`h-4 w-4 ${syncingTax ? 'animate-spin' : ''}`} />
-              <span>
-                {syncingTax
-                  ? UI_CONFIG.harvest.syncingTaxonomyBtn
-                  : UI_CONFIG.harvest.syncTaxonomyBtn}
-              </span>
-            </button>
+
+            {pendingWebsitesCount > 0 && (
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => void handleCrawlPendingOnly()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                <PlayIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {UI_CONFIG.harvest.crawlPendingShortBtn} (
+                  {pendingWebsitesCount.toLocaleString('vi-VN')})
+                </span>
+              </button>
+            )}
+
+            {!running ? (
+              <button
+                type="button"
+                disabled={selectedSources.length === 0 && getDirectUrlList().length === 0}
+                onClick={() => void handleRunFullPipeline()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-800 disabled:opacity-50"
+              >
+                <PlayIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>{UI_CONFIG.harvest.startAutoBtn}</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleTogglePause()}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {paused ? <PlayIcon className="h-3.5 w-3.5" /> : <PauseIcon className="h-3.5 w-3.5" />}
+                  <span>{paused ? UI_CONFIG.harvest.resumeBtn : UI_CONFIG.harvest.pauseBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleStop()}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                >
+                  <StopIcon className="h-3.5 w-3.5" />
+                  <span>{UI_CONFIG.harvest.stopNowBtn}</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
 
-        {multiHealth && (
-          <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F172A]">
-              <span>Trạng thái kết nối 4 nguồn danh bạ B2B:</span>
-              <span>Website PENDING trong kho: {multiHealth.pendingWebsitesCount}</span>
+        {/* Progress & 3-Lane Telemetry (Only shown while running or just finished) */}
+        {showActiveTelemetry && (
+          <div className="mt-3 space-y-3 border-t border-[#E2E8F0] pt-3">
+            <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[#0F172A]">
+                <span className="truncate">{paused ? 'Đang tạm dừng...' : progressText}</span>
+                <span className="shrink-0 font-semibold">{progressPct}%</span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className="h-full rounded-full bg-blue-700 transition-all duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              {(
-                ['ONLINEGOV', 'TRANGVANG247', 'TRANGVANGVIETNAM', 'CONGDONGDOANHNGHIEP'] as const
-              ).map((srcId) => {
-                const h = multiHealth.sources[srcId];
-                if (!h) return null;
-                const cls =
-                  h.status === 'ONLINE'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : h.status === 'SLOW'
-                      ? 'border-amber-200 bg-amber-50 text-amber-900'
-                      : 'border-rose-200 bg-rose-50 text-rose-900';
-                return (
-                  <div key={srcId} className={`rounded-lg border px-2.5 py-2 ${cls}`}>
-                    <div className="font-semibold">
-                      {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}:{' '}
-                      {UI_CONFIG.harvest.tv247Health.statusLabels[h.status] || h.status} (HTTP{' '}
-                      {h.statusCode} - {h.latencyMs}ms)
+
+            {turboStatus && turboStatus.state !== 'IDLE' && (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                    <div className="text-[11px] text-[#64748B]">
+                      {UI_CONFIG.harvest.turbo.websitesPerMinLabel}
                     </div>
-                    <p className="mt-0.5 text-[11px] opacity-90">{h.recommendation}</p>
-                    {srcId === 'TRANGVANGVIETNAM' && h.status === 'CLOUDFLARE_BLOCKED' && (
-                      <button
-                        type="button"
-                        disabled={openingTvvnBridge}
-                        onClick={() => {
-                          void (async () => {
-                            setOpeningTvvnBridge(true);
-                            try {
-                              const r = await fetch('/api/auth/tvvn-cf', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ url: 'https://www.trangvangvietnam.com/' }),
-                              });
-                              const d = (await r.json()) as { ok?: boolean; error?: string };
-                              if (!r.ok || !d.ok) {
-                                throw new Error(d.error || UI_CONFIG.errors.genericError);
-                              }
-                              onNotify(
-                                'success',
-                                'Đã mở Cầu nối Chrome 9222 cho Trang Vàng VN. Nếu thấy ô xác nhận Cloudflare trên cửa sổ Chrome, hãy nhấp 1 lần rồi bấm Kiểm tra lại.'
-                              );
-                            } catch (err) {
-                              onNotify(
-                                'error',
-                                err instanceof Error ? err.message : UI_CONFIG.errors.networkError
-                              );
-                            } finally {
-                              setOpeningTvvnBridge(false);
-                            }
-                          })();
-                        }}
-                        className="mt-2 inline-flex min-h-[32px] w-full items-center justify-center rounded-md border border-[#1D4ED8] bg-[#1D4ED8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                      >
-                        {openingTvvnBridge
-                          ? UI_CONFIG.harvest.sources.tvvnCfBridgeOpeningBtn
-                          : UI_CONFIG.harvest.sources.tvvnCfBridgeBtn}
-                      </button>
-                    )}
+                    <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
+                      {turboStatus.websitesPerMin}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                    <div className="text-[11px] text-[#64748B]">
+                      {UI_CONFIG.harvest.turbo.emailsPerMinLabel}
+                    </div>
+                    <div className="mt-0.5 text-lg font-bold text-emerald-700">
+                      {turboStatus.emailsPerMin}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                    <div className="text-[11px] text-[#64748B]">
+                      {UI_CONFIG.harvest.turbo.verifiedPerMinLabel}
+                    </div>
+                    <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
+                      {turboStatus.lane3.enabled ? turboStatus.verifiedPerMin : 'Tắt'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                    <div className="text-[11px] text-[#64748B]">
+                      {UI_CONFIG.harvest.turbo.elapsedLabel}
+                    </div>
+                    <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
+                      {Math.floor(turboStatus.elapsedSec / 60)}:
+                      {String(turboStatus.elapsedSec % 60).padStart(2, '0')}
+                    </div>
+                  </div>
+                  <div className="col-span-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 sm:col-span-1">
+                    <div className="text-[11px] text-[#64748B]">
+                      {UI_CONFIG.harvest.turbo.etaLabel}
+                    </div>
+                    <div className="mt-0.5 text-lg font-bold text-blue-700">
+                      {typeof turboStatus.etaSeconds === 'number'
+                        ? turboStatus.etaSeconds >= 3600
+                          ? `${Math.floor(turboStatus.etaSeconds / 3600)}h ${Math.floor(
+                              (turboStatus.etaSeconds % 3600) / 60
+                            )}m`
+                          : `${Math.floor(turboStatus.etaSeconds / 60)}:${String(
+                              turboStatus.etaSeconds % 60
+                            ).padStart(2, '0')}`
+                        : UI_CONFIG.harvest.turbo.etaComputingText}
+                    </div>
+                  </div>
+                </div>
+
+                {turboStatus.lane1BySource && turboStatus.lane1BySource.length > 0 && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                    {turboStatus.lane1BySource.map((sp) => (
+                      <div
+                        key={sp.source}
+                        className="rounded-lg border border-[#E2E8F0] bg-white p-2 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-semibold text-[#0F172A]">
+                            {UI_CONFIG.companies.sourceDirectoryLabels[sp.source] || sp.source}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              sp.state === 'RUNNING'
+                                ? 'bg-blue-50 text-blue-700'
+                                : sp.state === 'DONE'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-slate-100 text-[#64748B]'
+                            }`}
+                          >
+                            {sp.state === 'RUNNING'
+                              ? 'Đang chạy'
+                              : sp.state === 'DONE'
+                                ? 'Hoàn tất'
+                                : sp.state === 'STOPPED'
+                                  ? 'Đã dừng'
+                                  : 'Chờ'}
+                          </span>
+                        </div>
+                        <div className="mt-1 text-[#64748B]">
+                          Chặng: {sp.completedCombos}/{sp.totalCombos} | Trang: {sp.pagesScanned} |
+                          Mới: {sp.companiesSaved} | Bỏ qua: {sp.skippedOldCount}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="text-[11px] text-[#64748B]">
+                  Làn 2 Web: đang chạy <strong className="text-[#0F172A]">{turboStatus.lane2.active}</strong> | chờ{' '}
+                  {turboStatus.lane2.pending} | xong {turboStatus.lane2.completed} | Email từ Web:{' '}
+                  <strong className="text-emerald-700">{turboStatus.lane2.newEmailsSaved}</strong>
+                  {'  |  '}
+                  Làn 3 SMTP:{' '}
+                  {turboStatus.lane3.enabled
+                    ? `đã kiểm tra ${turboStatus.lane3.checkedCount} (250 OK: ${turboStatus.lane3.liveCount})`
+                    : 'Đang tạm tắt'}
+                </div>
+
+                {turboStatus.tv247CooldownActive && turboStatus.tv247CooldownMessage && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+                    {turboStatus.tv247CooldownMessage}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <RealTimeDiagnosticConsole fallbackLogs={logs} onNotify={onNotify} />
           </div>
         )}
 
-        {/* Multi-Source B2B Directory Selector Cards */}
-        <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-[#0F172A]">
-              {UI_CONFIG.harvest.sources.sectionTitle}
-            </span>
-            <span className="text-slate-600">
-              {UI_CONFIG.harvest.sources.viewingTreeHint}{' '}
-              <strong className="text-[#1D4ED8]">
-                {UI_CONFIG.companies.sourceDirectoryLabels[activeViewSource] || activeViewSource}
-              </strong>
-            </span>
-          </div>
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
-            {UI_CONFIG.harvest.sources.items.map((src) => {
-              const srcId = src.id as DirectorySourceId;
-              const isChecked = selectedSources.includes(srcId);
-              const isViewing = activeViewSource === srcId;
-              return (
-                <div
-                  key={srcId}
-                  onClick={() => setActiveViewSource(srcId)}
-                  className={`cursor-pointer rounded-xl border p-3 transition ${
-                    isViewing
-                      ? 'border-[#1D4ED8] bg-white ring-1 ring-[#1D4ED8]'
-                      : 'border-[#E2E8F0] bg-white hover:border-slate-300'
-                  }`}
-                >
+        {/* Collapsed 1-line Diagnostic Console toggle when idle */}
+        {!showActiveTelemetry && (
+          <details
+            className="mt-3 border-t border-[#E2E8F0] pt-2.5"
+            open={UI_VISIBILITY_FLAGS.defaultExpandDiagnosticConsoleWhenIdle}
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[#64748B] hover:text-[#0F172A]">
+              <span>{UI_CONFIG.harvest.consoleCollapsedLabel}</span>
+              <ChevronDownIcon className="h-4 w-4" />
+            </summary>
+            <div className="mt-3">
+              <RealTimeDiagnosticConsole fallbackLogs={logs} onNotify={onNotify} />
+            </div>
+          </details>
+        )}
+      </section>
+
+      {/* BLOCK 1: 4 Equal Source Bento Cards + Thin Session Strip */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {UI_CONFIG.harvest.sources.items.map((src) => {
+            const srcId = src.id as DirectorySourceId;
+            const isChecked = selectedSources.includes(srcId);
+            const isViewing = activeViewSource === srcId;
+            const stDot = getSourceStatusDot(srcId);
+            return (
+              <div
+                key={srcId}
+                onClick={() => setActiveViewSource(srcId)}
+                className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3 transition ${
+                  isViewing
+                    ? 'border-blue-700 bg-white ring-1 ring-blue-700/20'
+                    : 'border-[#E2E8F0] bg-[#F8FAFC] hover:border-slate-300 hover:bg-white'
+                }`}
+              >
+                <div>
                   <div className="flex items-start justify-between gap-2">
                     <label
                       onClick={(e) => e.stopPropagation()}
-                      className="flex cursor-pointer items-center gap-2 text-xs font-bold text-[#0F172A]"
+                      className="flex min-w-0 cursor-pointer items-center gap-2 text-xs font-semibold text-[#0F172A]"
                     >
                       <input
                         type="checkbox"
@@ -1000,70 +1215,97 @@ export function DirectoryHarvestTab({
                         onChange={() => toggleSourceSelected(srcId)}
                         className="h-4 w-4 shrink-0 rounded border-slate-300"
                       />
-                      <span>{src.name}</span>
+                      <span className="truncate">{src.shortName}</span>
                     </label>
-                    <span className="shrink-0 rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#1D4ED8]">
-                      {src.badge}
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded border border-[#E2E8F0] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#64748B]">
+                      <span className={`h-1.5 w-1.5 rounded-full ${stDot.dot}`} />
+                      <span>{stDot.label}</span>
                     </span>
                   </div>
-                  <p className="mt-1.5 text-[11px] text-slate-600">{src.description}</p>
+                  <p className="mt-1.5 line-clamp-2 text-[11px] text-[#64748B]">
+                    {src.description}
+                  </p>
                 </div>
-              );
-            })}
-          </div>
-
-          {(activeViewSource === 'TRANGVANGVIETNAM' ||
-            selectedSources.includes('TRANGVANGVIETNAM')) && (
-            <label className="mt-2.5 flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A]">
-              <input
-                type="checkbox"
-                checked={deepFetchTvvnDetail}
-                disabled={running}
-                onChange={(e) => setDeepFetchTvvnDetail(e.target.checked)}
-                className="h-4 w-4 shrink-0 rounded border-slate-300"
-              />
-              <span>{UI_CONFIG.harvest.sources.tvvnDeepDetailLabel}</span>
-            </label>
-          )}
-
-          {selectedSources.length === 0 && getDirectUrlList().length === 0 && (
-            <div className="mt-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
-              {UI_CONFIG.errors.noSourceSelected}
-            </div>
-          )}
+                <div className="mt-2 flex items-center justify-between text-[10px] font-medium text-[#64748B]">
+                  <span>{src.badge}</span>
+                  {isViewing && <span className="text-blue-700">Đang cấu hình</span>}
+                </div>
+              </div>
+            );
+          })}
         </div>
 
-        {/* VBC Hybrid Auth Session Manager (Shown when CONGDONGDOANHNGHIEP is active or selected) */}
-        {(activeViewSource === 'CONGDONGDOANHNGHIEP' ||
-          selectedSources.includes('CONGDONGDOANHNGHIEP')) && (
-          <div className="mt-3 space-y-3 rounded-xl border border-blue-200 bg-white p-3.5">
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <h3 className="text-xs font-bold text-[#0F172A]">
+        {/* Thin 1-Line Session Strip (only for VBC / TVVN when selected or viewed) */}
+        {(selectedSources.includes('CONGDONGDOANHNGHIEP') ||
+          selectedSources.includes('TRANGVANGVIETNAM')) && (
+          <div className="mt-3 flex flex-col gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            {selectedSources.includes('CONGDONGDOANHNGHIEP') && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full ${vbcUnlocked ? 'bg-emerald-500' : 'bg-amber-500'}`}
+                />
+                <span className="text-[#0F172A]">
+                  <strong>{UI_CONFIG.harvest.vbcSessionBarPrefix}</strong>{' '}
+                  {vbcUnlocked ? 'Đã đăng nhập mở khóa Email' : 'Chưa đăng nhập / Hết hạn'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowCddnAuthDrawer((v) => !v)}
+                  className="min-h-[30px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {showCddnAuthDrawer ? 'Ẩn cấu hình' : UI_CONFIG.harvest.vbcConfigBtn}
+                </button>
+              </div>
+            )}
+
+            {selectedSources.includes('TRANGVANGVIETNAM') && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full ${tvvnBridgeReady ? 'bg-emerald-500' : 'bg-slate-400'}`}
+                />
+                <span className="text-[#0F172A]">
+                  <strong>{UI_CONFIG.harvest.tvvnBridgeBarPrefix}</strong>{' '}
+                  {tvvnBridgeReady
+                    ? UI_CONFIG.harvest.tvvnBridgeReadyText
+                    : UI_CONFIG.harvest.tvvnBridgeStandbyText}
+                </span>
+                <button
+                  type="button"
+                  disabled={openingTvvnBridge}
+                  onClick={() => void handleOpenTvvnBridge()}
+                  className="min-h-[30px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {openingTvvnBridge
+                    ? UI_CONFIG.harvest.sources.tvvnCfBridgeOpeningBtn
+                    : UI_CONFIG.harvest.tvvnBridgeActionBtn}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Expandable VBC Auth Drawer (only opens when user clicks "Cấu hình lại") */}
+        {showCddnAuthDrawer && selectedSources.includes('CONGDONGDOANHNGHIEP') && (
+          <div className="mt-3 space-y-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[#0F172A]">
                 {UI_CONFIG.harvest.sources.cddnAuth.panelTitle}
               </h3>
-              <span
-                className={`inline-block rounded-md border px-2.5 py-1 text-[11px] font-bold ${
-                  cddnAuthStatus?.status === 'AUTHENTICATED_UNLOCKED'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : 'border-amber-200 bg-amber-50 text-amber-900'
-                }`}
-              >
-                {cddnAuthStatus?.status === 'AUTHENTICATED_UNLOCKED'
+              <span className="text-[11px] font-medium text-[#64748B]">
+                {vbcUnlocked
                   ? UI_CONFIG.harvest.sources.cddnAuth.statusUnlocked
                   : UI_CONFIG.harvest.sources.cddnAuth.statusLocked}
               </span>
             </div>
-
             {cddnAuthStatus?.message && (
-              <p className="text-xs text-slate-600">{cddnAuthStatus.message}</p>
+              <p className="text-xs text-[#64748B]">{cddnAuthStatus.message}</p>
             )}
-
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={Boolean(cddnBusyAction) || running}
                 onClick={() => void handleCddnAuthAction('OPEN_CHROME_LOGIN')}
-                className="min-h-[40px] rounded-lg border border-[#1D4ED8] bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+                className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 {UI_CONFIG.harvest.sources.cddnAuth.openChromeBtn}
               </button>
@@ -1071,7 +1313,7 @@ export function DirectoryHarvestTab({
                 type="button"
                 disabled={Boolean(cddnBusyAction) || running}
                 onClick={() => void handleCddnAuthAction('CAPTURE_CHROME_COOKIES')}
-                className="min-h-[40px] rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-[#0F172A] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 {UI_CONFIG.harvest.sources.cddnAuth.captureCookieBtn}
               </button>
@@ -1079,7 +1321,7 @@ export function DirectoryHarvestTab({
                 type="button"
                 disabled={Boolean(cddnBusyAction) || running}
                 onClick={() => void handleCddnAuthAction('VERIFY_UNLOCK')}
-                className="min-h-[40px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
+                className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 {UI_CONFIG.harvest.sources.cddnAuth.verifyUnlockBtn}
               </button>
@@ -1088,21 +1330,21 @@ export function DirectoryHarvestTab({
                   type="button"
                   disabled={Boolean(cddnBusyAction) || running}
                   onClick={() => void handleCddnAuthAction('CLEAR_SESSION')}
-                  className="min-h-[40px] rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                  className="min-h-[38px] rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                 >
                   {UI_CONFIG.harvest.sources.cddnAuth.clearSessionBtn}
                 </button>
               )}
             </div>
 
-            <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-              <div className="mb-2 flex flex-wrap gap-2">
+            <div className="rounded-lg border border-[#E2E8F0] bg-white p-3">
+              <div className="mb-2 flex flex-wrap gap-1.5">
                 <button
                   type="button"
                   onClick={() => setCddnAuthTab('CREDENTIALS')}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium ${
                     cddnAuthTab === 'CREDENTIALS'
-                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      ? 'border-[#0F172A] bg-[#0F172A] text-white'
                       : 'border-[#E2E8F0] bg-white text-slate-700'
                   }`}
                 >
@@ -1111,16 +1353,15 @@ export function DirectoryHarvestTab({
                 <button
                   type="button"
                   onClick={() => setCddnAuthTab('RAW_COOKIE')}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium ${
                     cddnAuthTab === 'RAW_COOKIE'
-                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      ? 'border-[#0F172A] bg-[#0F172A] text-white'
                       : 'border-[#E2E8F0] bg-white text-slate-700'
                   }`}
                 >
                   {UI_CONFIG.harvest.sources.cddnAuth.tabRawCookie}
                 </button>
               </div>
-
               {cddnAuthTab === 'CREDENTIALS' ? (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <input
@@ -1129,7 +1370,7 @@ export function DirectoryHarvestTab({
                     disabled={Boolean(cddnBusyAction)}
                     onChange={(e) => setCddnEmailInput(e.target.value)}
                     placeholder={UI_CONFIG.harvest.sources.cddnAuth.emailPlaceholder}
-                    className="min-h-[42px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                    className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
                   />
                   <input
                     type="password"
@@ -1137,13 +1378,13 @@ export function DirectoryHarvestTab({
                     disabled={Boolean(cddnBusyAction)}
                     onChange={(e) => setCddnPasswordInput(e.target.value)}
                     placeholder={UI_CONFIG.harvest.sources.cddnAuth.passwordPlaceholder}
-                    className="min-h-[42px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                    className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
                   />
                   <button
                     type="button"
                     disabled={Boolean(cddnBusyAction)}
                     onClick={() => void handleCddnAuthAction('DIRECT_CREDENTIALS_LOGIN')}
-                    className="min-h-[42px] rounded-lg bg-[#0F172A] px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                    className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 disabled:opacity-50"
                   >
                     {UI_CONFIG.harvest.sources.cddnAuth.loginCredsBtn}
                   </button>
@@ -1156,55 +1397,34 @@ export function DirectoryHarvestTab({
                     disabled={Boolean(cddnBusyAction)}
                     onChange={(e) => setCddnRawCookieInput(e.target.value)}
                     placeholder={UI_CONFIG.harvest.sources.cddnAuth.rawCookiePlaceholder}
-                    className="min-h-[42px] min-w-0 flex-1 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                    className="min-h-[38px] min-w-0 flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
                   />
                   <button
                     type="button"
                     disabled={Boolean(cddnBusyAction)}
                     onClick={() => void handleCddnAuthAction('SAVE_RAW_COOKIE')}
-                    className="min-h-[42px] shrink-0 rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                    className="min-h-[38px] shrink-0 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 disabled:opacity-50"
                   >
                     {UI_CONFIG.harvest.sources.cddnAuth.saveRawCookieBtn}
                   </button>
                 </div>
               )}
             </div>
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A]">
-                <input
-                  type="checkbox"
-                  checked={cddnScanSitemap}
-                  disabled={running}
-                  onChange={(e) => setCddnScanSitemap(e.target.checked)}
-                  className="h-4 w-4 shrink-0 rounded border-slate-300"
-                />
-                <span>{UI_CONFIG.harvest.sources.cddnAuth.scanSitemapLabel}</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A]">
-                <input
-                  type="checkbox"
-                  checked={cddnGmailOnlyUnlock}
-                  disabled={running}
-                  onChange={(e) => setCddnGmailOnlyUnlock(e.target.checked)}
-                  className="h-4 w-4 shrink-0 rounded border-slate-300"
-                />
-                <span>{UI_CONFIG.harvest.sources.cddnAuth.gmailOnlyUnlockLabel}</span>
-              </label>
-            </div>
-            <p className="text-[11px] font-medium text-slate-600">
-              {UI_CONFIG.harvest.sources.cddnAuth.scopeNote}
-            </p>
           </div>
         )}
 
-        {/* Active Source Taxonomy Switcher Bar (prevents selecting an unchecked source's tree) */}
-        {selectedSources.length > 0 && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2">
+        {selectedSources.length === 0 && getDirectUrlList().length === 0 && (
+          <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+            {UI_CONFIG.errors.noSourceSelected}
+          </div>
+        )}
+      </section>
+
+      {/* BLOCK 2: Region & Native Catalog Selector (Glued Province Fix + 4 Compact Chips) */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
+        {selectedSources.length > 1 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-xs font-medium text-slate-700">
-                {UI_CONFIG.harvest.sources.configTabsTitle}
-              </span>
               {selectedSources.map((srcId) => {
                 const counts = getSourceSelectedCounts(srcId);
                 const active = activeViewSource === srcId;
@@ -1213,14 +1433,14 @@ export function DirectoryHarvestTab({
                     key={srcId}
                     type="button"
                     onClick={() => setActiveViewSource(srcId)}
-                    className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                    className={`min-h-[32px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
                       active
-                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-slate-300'
+                        ? 'border-[#0F172A] bg-[#0F172A] text-white'
+                        : 'border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}: {counts.regCount} tỉnh,{' '}
-                    {counts.catCount} mục
+                    {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}: {counts.regCount}{' '}
+                    tỉnh, {counts.catCount} mục
                   </button>
                 );
               })}
@@ -1230,7 +1450,7 @@ export function DirectoryHarvestTab({
                 type="button"
                 disabled={running}
                 onClick={handleSelectAll34Tvvn}
-                className="min-h-[36px] rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
+                className="min-h-[32px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 {UI_CONFIG.harvest.sources.selectAll34TvvnBtn}
               </button>
@@ -1238,50 +1458,21 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
-        {/* Priority region presets (TrangVang247 view) */}
-        {activeViewSource === 'TRANGVANG247' && (
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-xs font-medium text-slate-600">
-              {UI_CONFIG.harvest.quickPresetsLabel}
-            </span>
-            {PRIORITY_REGION_CODES.map((code) => {
-              const reg = activeRegions.find((r) => r.code === code);
-              if (!reg) return null;
-              const active = selectedRegions.includes(code);
-              return (
-                <button
-                  key={code}
-                  type="button"
-                  disabled={running}
-                  onClick={() => toggleRegion(code)}
-                  className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                    active
-                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                      : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:border-slate-300'
-                  }`}
-                >
-                  {reg.name}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Source-Specific Native Catalog Controls (Zero fake Cartesian trees) */}
+        {/* ONLINEGOV Native 54.795 Website Panel */}
         {activeViewSource === 'ONLINEGOV' && (
-          <div className="mt-4 space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/30 p-4">
+          <div className="mb-4 space-y-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h3 className="text-sm font-bold text-[#0F172A]">
+                <h3 className="text-xs font-semibold text-[#0F172A]">
                   {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.title}
                 </h3>
-                <p className="mt-0.5 text-xs text-slate-600">
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
                   {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.subtitle}
                 </p>
               </div>
-              <span className="shrink-0 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800">
+              <span className="shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A]">
                 {ogovPreviewData
-                  ? `KHO GỐC: ${ogovPreviewData.totalWebsites.toLocaleString('vi-VN')} WEBSITE`
+                  ? `KHO GỐC: ${ogovPreviewData.totalWebsites.toLocaleString('vi-VN')} WEB`
                   : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.scaleBadge}
               </span>
             </div>
@@ -1295,10 +1486,10 @@ export function DirectoryHarvestTab({
                     type="button"
                     disabled={running}
                     onClick={() => setOgovMode(m.code as OnlineGovCrawlMode)}
-                    className={`min-h-[44px] rounded-lg border px-3 py-2 text-left text-xs font-semibold transition ${
+                    className={`min-h-[38px] rounded-lg border px-3 py-1.5 text-left text-xs font-medium transition ${
                       active
-                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                        : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-slate-300'
+                        ? 'border-[#0F172A] bg-[#0F172A] text-white'
+                        : 'border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
                     {m.label}
@@ -1310,7 +1501,7 @@ export function DirectoryHarvestTab({
             {ogovMode === 'INDEX_TIMKIEM_ALL' && (
               <div className="flex flex-wrap items-end gap-3 rounded-lg border border-[#E2E8F0] bg-white p-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700">
+                  <label className="block text-[11px] font-medium text-[#64748B]">
                     {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.startPageLabel}
                   </label>
                   <input
@@ -1320,11 +1511,11 @@ export function DirectoryHarvestTab({
                     disabled={running}
                     value={ogovStartPage}
                     onChange={(e) => setOgovStartPage(Math.max(1, Number(e.target.value) || 1))}
-                    className="mt-1 min-h-[42px] w-28 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                    className="mt-1 min-h-[38px] w-24 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-base text-[#0F172A] sm:text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700">
+                  <label className="block text-[11px] font-medium text-[#64748B]">
                     {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.endPageLabel}
                   </label>
                   <input
@@ -1336,7 +1527,7 @@ export function DirectoryHarvestTab({
                     onChange={(e) =>
                       setOgovEndPage(Math.max(ogovStartPage, Number(e.target.value) || ogovStartPage))
                     }
-                    className="mt-1 min-h-[42px] w-28 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                    className="mt-1 min-h-[38px] w-24 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-base text-[#0F172A] sm:text-sm"
                   />
                 </div>
                 {ogovLastSavedPage > 0 && (
@@ -1348,22 +1539,36 @@ export function DirectoryHarvestTab({
                       setOgovStartPage(nextStart);
                       setOgovEndPage(nextStart + 19);
                     }}
-                    className="min-h-[42px] rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100"
+                    className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
-                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.continueFromPrefix} {ogovLastSavedPage + 1}
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.continueFromPrefix}{' '}
+                    {ogovLastSavedPage + 1}
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={ogovPreviewLoading || running}
+                  onClick={() => void handlePreviewOnlineGovIndex(ogovStartPage)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <EyeIcon className="h-3.5 w-3.5" />
+                  <span>
+                    {ogovPreviewLoading
+                      ? UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewingBtn
+                      : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewBtn}
+                  </span>
+                </button>
               </div>
             )}
 
             {ogovMode === 'INDEX_TIMKIEM_SEARCH' && (
-              <div className="space-y-2.5 rounded-lg border border-[#E2E8F0] bg-white p-3">
+              <div className="space-y-2 rounded-lg border border-[#E2E8F0] bg-white p-3">
                 <div className="flex flex-wrap items-center gap-3">
-                  <span className="text-xs font-semibold text-slate-700">
-                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radioSearchLabel}
-                  </span>
                   {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radios.map((r) => (
-                    <label key={r.code} className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
+                    <label
+                      key={r.code}
+                      className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]"
+                    >
                       <input
                         type="radio"
                         name="ogov-radio-search"
@@ -1375,12 +1580,8 @@ export function DirectoryHarvestTab({
                     </label>
                   ))}
                 </div>
-
                 {ogovRadioSearch === 'opt-mst' && ogovMstPrefixes.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mr-1 text-[11px] font-medium text-slate-600">
-                      {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.mstPresetsLabel}
-                    </span>
                     {ogovMstPrefixes.map((m) => {
                       const active = ogovKeywordsText
                         .split(/[,\r\n;]+/)
@@ -1391,10 +1592,10 @@ export function DirectoryHarvestTab({
                           key={m.prefix}
                           type="button"
                           onClick={() => toggleOgovMstPrefix(m.prefix)}
-                          className={`rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                          className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                             active
-                              ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                              : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]'
+                              ? 'border-[#0F172A] bg-[#0F172A] text-white'
+                              : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700'
                           }`}
                         >
                           {m.prefix} - {m.name}
@@ -1403,128 +1604,79 @@ export function DirectoryHarvestTab({
                     })}
                   </div>
                 )}
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700">
-                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.keywordsLabel}
-                  </label>
-                  <input
-                    type="text"
-                    disabled={running}
-                    value={ogovKeywordsText}
-                    onChange={(e) => setOgovKeywordsText(e.target.value)}
-                    placeholder={UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.keywordsPlaceholder}
-                    className="mt-1 min-h-[42px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
-                  />
-                </div>
+                <input
+                  type="text"
+                  disabled={running}
+                  value={ogovKeywordsText}
+                  onChange={(e) => setOgovKeywordsText(e.target.value)}
+                  placeholder={UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.keywordsPlaceholder}
+                  className="min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                />
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={ogovPreviewLoading || running}
-                onClick={() => void handlePreviewOnlineGovIndex(ogovMode === 'INDEX_TIMKIEM_ALL' ? ogovStartPage : 1)}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-              >
-                <EyeIcon className="h-4 w-4 shrink-0" />
-                <span>
-                  {ogovPreviewLoading
-                    ? UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewingBtn
-                    : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewBtn}
-                </span>
-              </button>
-              {ogovPreviewData && (
-                <span className="text-xs font-medium text-slate-700">
-                  Trang {ogovPreviewData.page} / {ogovPreviewData.maxPage.toLocaleString('vi-VN')} (Tổng:{' '}
-                  {ogovPreviewData.totalWebsites.toLocaleString('vi-VN')} website)
-                </span>
-              )}
-            </div>
-
             {ogovPreviewData && ogovPreviewData.rows.length > 0 && (
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-3">
-                <div className="mb-2 text-xs font-semibold text-[#0F172A]">
-                  {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewTableTitle}
-                </div>
-                <div className="touch-scroll-x overflow-x-auto">
-                  <table className="w-full min-w-[720px] border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
-                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.stt}</th>
-                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.domain}</th>
-                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.company}</th>
-                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.taxCode}</th>
-                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.type}</th>
-                        <th className="px-2 py-2 font-semibold">{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.detail}</th>
+              <div className="touch-scroll-x overflow-x-auto rounded-lg border border-[#E2E8F0] bg-white p-2.5">
+                <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[#64748B]">
+                      <th className="px-2 py-1.5 font-semibold">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.stt}
+                      </th>
+                      <th className="px-2 py-1.5 font-semibold">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.domain}
+                      </th>
+                      <th className="px-2 py-1.5 font-semibold">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.company}
+                      </th>
+                      <th className="px-2 py-1.5 font-semibold">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.taxCode}
+                      </th>
+                      <th className="px-2 py-1.5 font-semibold">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.previewCols.type}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0]">
+                    {ogovPreviewData.rows.map((r) => (
+                      <tr key={`${r.stt}-${r.rawDomain}`}>
+                        <td className="px-2 py-1.5 text-[#64748B]">{r.stt}</td>
+                        <td className="px-2 py-1.5 font-medium text-[#0F172A]">{r.rawDomain}</td>
+                        <td className="px-2 py-1.5 text-slate-700">{r.companyName}</td>
+                        <td className="px-2 py-1.5 font-mono text-[#64748B]">{r.taxCode || '-'}</td>
+                        <td className="px-2 py-1.5 text-[#64748B]">{r.websiteType}</td>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#E2E8F0]">
-                      {ogovPreviewData.rows.map((r) => (
-                        <tr key={`${r.stt}-${r.rawDomain}`}>
-                          <td className="px-2 py-2 text-slate-600">{r.stt}</td>
-                          <td className="px-2 py-2">
-                            <div className="font-semibold text-[#0F172A]">{r.rawDomain}</div>
-                            <span
-                              className={`mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                                r.websiteStatus === 'VALID'
-                                  ? 'bg-emerald-50 text-emerald-800'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {r.websiteStatus === 'VALID'
-                                ? UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.validDomainBadge
-                                : UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.skippedDomainBadge}
-                            </span>
-                          </td>
-                          <td className="px-2 py-2 text-slate-800">{r.companyName}</td>
-                          <td className="px-2 py-2 font-mono text-slate-700">{r.taxCode || '-'}</td>
-                          <td className="px-2 py-2 text-slate-600">{r.websiteType}</td>
-                          <td className="px-2 py-2">
-                            <a
-                              href={r.detailUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 font-semibold text-[#1D4ED8] hover:underline"
-                            >
-                              <span>{UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.detailLinkText}</span>
-                              <ExternalLinkIcon className="h-3.5 w-3.5" />
-                            </a>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         )}
 
+        {/* TVVN Native /findex A-Z Panel */}
         {activeViewSource === 'TRANGVANGVIETNAM' && (
-          <div className="mt-4 space-y-3 rounded-xl border border-blue-200 bg-blue-50/30 p-4">
-            <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-[#0F172A]">
+          <div className="mb-4 space-y-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <h3 className="text-xs font-semibold text-[#0F172A]">
                   {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.title}
                 </h3>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.subtitle}
-                </p>
                 {tvvnFindexMirrorNote && (
-                  <p className="mt-1 text-[11px] font-semibold text-emerald-800">
-                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.mirrorNoticePrefix} {tvvnFindexMirrorNote}
+                  <p className="text-[11px] text-emerald-700">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.mirrorNoticePrefix}{' '}
+                    {tvvnFindexMirrorNote}
                   </p>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   disabled={tvvnSyncingFindex || running}
                   onClick={() => void handleSyncTvvnFindex()}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
-                  <RefreshIcon className={`h-4 w-4 ${tvvnSyncingFindex ? 'animate-spin' : ''}`} />
+                  <RefreshIcon className={`h-3.5 w-3.5 ${tvvnSyncingFindex ? 'animate-spin' : ''}`} />
                   <span>
                     {tvvnSyncingFindex
                       ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.syncingBtn
@@ -1536,40 +1688,32 @@ export function DirectoryHarvestTab({
                     type="button"
                     disabled={tvvnSyncingFindex || running}
                     onClick={() => void handleSyncTvvnFindex(tvvnActiveLetter)}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 disabled:opacity-50"
+                    className="min-h-[34px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
-                    <span>
-                      {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.syncLetterBtn} ({tvvnActiveLetter})
-                    </span>
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.syncLetterBtn} ({tvvnActiveLetter})
                   </button>
                 )}
               </div>
             </div>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-blue-200 bg-white p-2.5 text-xs font-semibold text-[#0F172A]">
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A]">
                 <input
                   type="checkbox"
                   checked={tvvnFindexAutoSweep}
                   disabled={running}
                   onChange={(e) => setTvvnFindexAutoSweep(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                  className="h-4 w-4 shrink-0 rounded border-slate-300"
                 />
-                <span>
-                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.autoSweepLabel}
-                  <span className="mt-0.5 block text-[11px] font-normal text-slate-600">
-                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.autoSweepHint}
-                  </span>
-                </span>
+                <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.autoSweepLabel}</span>
               </label>
-
-              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs font-medium text-[#0F172A]">
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A]">
                 <input
                   type="checkbox"
                   checked={tvvnIncludePsearchEmail}
                   disabled={running}
                   onChange={(e) => setTvvnIncludePsearchEmail(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                  className="h-4 w-4 shrink-0 rounded border-slate-300"
                 />
                 <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.psearchEmailLabel}</span>
               </label>
@@ -1583,60 +1727,58 @@ export function DirectoryHarvestTab({
                       key={ltr}
                       type="button"
                       onClick={() => setTvvnActiveLetter(ltr)}
-                      className={`min-h-[30px] min-w-[30px] rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                      className={`min-h-[28px] min-w-[28px] rounded border px-1.5 text-[11px] font-medium ${
                         tvvnActiveLetter === ltr
-                          ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                          : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:border-slate-300'
+                          ? 'border-[#0F172A] bg-[#0F172A] text-white'
+                          : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700'
                       }`}
                     >
-                      {ltr === 'ALL' ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.allLettersLabel : ltr}
+                      {ltr === 'ALL'
+                        ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.allLettersLabel
+                        : ltr}
                     </button>
                   )
                 )}
               </div>
-
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                 <input
                   type="text"
                   value={categoryQuery}
                   onChange={(e) => setCategoryQuery(e.target.value)}
                   placeholder={UI_CONFIG.harvest.sources.nativeCatalog.tvvn.searchPlaceholder}
-                  className="min-h-[40px] flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
+                  className="min-h-[38px] flex-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
                 />
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={tvvnSortBy}
-                    onChange={(e) => setTvvnSortBy(e.target.value as 'COUNT_DESC' | 'NAME_ASC')}
-                    className="min-h-[40px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#0F172A]"
-                  >
-                    <option value="COUNT_DESC">
-                      {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.sortCountDescLabel}
-                    </option>
-                    <option value="NAME_ASC">
-                      {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.sortNameAscLabel}
-                    </option>
-                  </select>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
-                    <input
-                      type="checkbox"
-                      checked={tvvnOnlyParentBold}
-                      onChange={(e) => setTvvnOnlyParentBold(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300"
-                    />
-                    <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.onlyParentBoldLabel}</span>
-                  </label>
-                </div>
+                <select
+                  value={tvvnSortBy}
+                  onChange={(e) => setTvvnSortBy(e.target.value as 'COUNT_DESC' | 'NAME_ASC')}
+                  className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-base text-[#0F172A] sm:text-xs"
+                >
+                  <option value="COUNT_DESC">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.sortCountDescLabel}
+                  </option>
+                  <option value="NAME_ASC">
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.sortNameAscLabel}
+                  </option>
+                </select>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
+                  <input
+                    type="checkbox"
+                    checked={tvvnOnlyParentBold}
+                    onChange={(e) => setTvvnOnlyParentBold(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300"
+                  />
+                  <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.onlyParentBoldLabel}</span>
+                </label>
               </div>
-
-              <div className="mt-2.5 grid max-h-64 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="mt-2 grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
                 {filteredCategories.map((cat) => {
                   const checked = selectedCategories.includes(cat.code);
                   return (
                     <label
                       key={cat.code}
-                      className={`flex min-h-[38px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                      className={`flex min-h-[36px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1 text-xs ${
                         checked
-                          ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                          ? 'border-blue-700 bg-blue-50/40 text-blue-700'
                           : 'border-[#E2E8F0] bg-white text-[#0F172A]'
                       }`}
                     >
@@ -1648,74 +1790,67 @@ export function DirectoryHarvestTab({
                           onChange={() => toggleCategory(cat.code)}
                           className="h-4 w-4 shrink-0 rounded border-slate-300"
                         />
-                        <span className={`truncate ${cat.isParentBold ? 'font-bold' : 'font-normal'}`}>
+                        <span className={`truncate ${cat.isParentBold ? 'font-semibold' : ''}`}>
                           {cat.name}
                         </span>
                       </span>
                       {typeof cat.companyCount === 'number' && cat.companyCount > 0 && (
-                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                          ({cat.companyCount.toLocaleString('vi-VN')})
+                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-[#64748B]">
+                          {cat.companyCount.toLocaleString('vi-VN')}
                         </span>
                       )}
                     </label>
                   );
                 })}
                 {filteredCategories.length === 0 && (
-                  <p className="col-span-full py-3 text-center text-xs text-slate-500">
+                  <p className="col-span-full py-3 text-center text-xs text-[#64748B]">
                     {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.noCatalogHint}
                   </p>
                 )}
               </div>
-
-              <div className="mt-3 border-t border-[#E2E8F0] pt-2.5 text-xs">
-                <div className="font-semibold text-[#0F172A]">
-                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeModeTitle}
-                </div>
-                <div className="mt-1.5 flex flex-wrap gap-3">
-                  <label className="inline-flex cursor-pointer items-center gap-1.5">
-                    <input
-                      type="radio"
-                      name="tvvn-scope-mode"
-                      checked={tvvnProvinceScopeMode === 'NATIONWIDE'}
-                      onChange={() => setTvvnProvinceScopeMode('NATIONWIDE')}
-                      className="h-4 w-4"
-                    />
-                    <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeNationwideLabel}</span>
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5">
-                    <input
-                      type="radio"
-                      name="tvvn-scope-mode"
-                      checked={tvvnProvinceScopeMode === 'BY_PROVINCE'}
-                      onChange={() => setTvvnProvinceScopeMode('BY_PROVINCE')}
-                      className="h-4 w-4"
-                    />
-                    <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeByProvinceLabel}</span>
-                  </label>
-                </div>
+              <div className="mt-2.5 flex flex-wrap gap-3 border-t border-[#E2E8F0] pt-2 text-xs">
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="radio"
+                    name="tvvn-scope-mode"
+                    checked={tvvnProvinceScopeMode === 'NATIONWIDE'}
+                    onChange={() => setTvvnProvinceScopeMode('NATIONWIDE')}
+                    className="h-4 w-4"
+                  />
+                  <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeNationwideLabel}</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="radio"
+                    name="tvvn-scope-mode"
+                    checked={tvvnProvinceScopeMode === 'BY_PROVINCE'}
+                    onChange={() => setTvvnProvinceScopeMode('BY_PROVINCE')}
+                    className="h-4 w-4"
+                  />
+                  <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.scopeByProvinceLabel}</span>
+                </label>
               </div>
             </div>
           </div>
         )}
 
+        {/* CDDN Native Summary Strip */}
         {activeViewSource === 'CONGDONGDOANHNGHIEP' && (
-          <div className="mt-4 flex flex-col gap-2 rounded-xl border border-indigo-200 bg-indigo-50/30 p-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h3 className="text-xs font-bold text-[#0F172A]">
-                {UI_CONFIG.harvest.sources.nativeCatalog.cddn.title}
-              </h3>
-              <p className="mt-0.5 text-[11px] text-slate-600">
-                {UI_CONFIG.harvest.sources.nativeCatalog.cddn.autoCollapseNote} ({UI_CONFIG.harvest.sources.nativeCatalog.cddn.totalProfilesPrefix}{' '}
-                <strong>{cddnTotalProfiles}</strong>)
-              </p>
-            </div>
+          <div className="mb-3 flex flex-col gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-[#64748B]">
+              <strong className="text-[#0F172A]">
+                {UI_CONFIG.harvest.sources.nativeCatalog.cddn.totalProfilesPrefix}{' '}
+                {cddnTotalProfiles}
+              </strong>{' '}
+              — {UI_CONFIG.harvest.sources.nativeCatalog.cddn.autoCollapseNote}
+            </span>
             <button
               type="button"
               disabled={cddnSyncingNative || running}
               onClick={() => void handleSyncCddnNative()}
-              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 disabled:opacity-50"
+              className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
-              <RefreshIcon className={`h-4 w-4 ${cddnSyncingNative ? 'animate-spin' : ''}`} />
+              <RefreshIcon className={`h-3.5 w-3.5 ${cddnSyncingNative ? 'animate-spin' : ''}`} />
               <span>
                 {cddnSyncingNative
                   ? UI_CONFIG.harvest.sources.nativeCatalog.cddn.syncingBtn
@@ -1725,148 +1860,174 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
-        {/* Region + Category Dual Selectors (Hidden for ONLINEGOV IndexTimKiem modes and TVVN Nationwide /findex mode) */}
-        {((activeViewSource === 'TRANGVANG247') ||
-          (activeViewSource === 'CONGDONGDOANHNGHIEP') ||
+        {/* Clean Dual Selector: Regions (Deduplicated + Clean Name) & Categories */}
+        {(activeViewSource === 'TRANGVANG247' ||
+          activeViewSource === 'CONGDONGDOANHNGHIEP' ||
           (activeViewSource === 'ONLINEGOV' && ogovMode === 'PROVINCE_PORTAL') ||
           (activeViewSource === 'TRANGVANGVIETNAM' && tvvnProvinceScopeMode === 'BY_PROVINCE')) && (
-        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#0F172A]">
-                {UI_CONFIG.harvest.regionsLabel} ({activeSelectedRegionCount}/{activeRegions.length})
-              </span>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() =>
-                    setSelectedRegions((prev) =>
-                      Array.from(new Set([...prev, ...activeRegions.map((r) => r.code)]))
-                    )
-                  }
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-[#1D4ED8]"
-                >
-                  {UI_CONFIG.harvest.selectAllBtn}
-                </button>
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => {
-                    const activeSet = new Set(activeRegions.map((r) => r.code));
-                    setSelectedRegions((prev) => prev.filter((code) => !activeSet.has(code)));
-                  }}
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600"
-                >
-                  {UI_CONFIG.harvest.clearSelectBtn}
-                </button>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#0F172A]">
+                  Khu vực ({activeSelectedRegionCount}/{activeRegions.length})
+                </span>
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => selectRegionPreset(SOUTHEAST_CLUSTER_REGION_CODES)}
+                    className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    {UI_CONFIG.harvest.southeastClusterChip}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => selectRegionPreset(PRIORITY_REGION_CODES)}
+                    className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    {UI_CONFIG.harvest.priority8Chip}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() =>
+                      setSelectedRegions((prev) =>
+                        Array.from(new Set([...prev, ...activeRegions.map((r) => r.code)]))
+                      )
+                    }
+                    className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    {UI_CONFIG.harvest.selectAllBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => {
+                      const activeSet = new Set(activeRegions.map((r) => r.code));
+                      setSelectedRegions((prev) => prev.filter((code) => !activeSet.has(code)));
+                    }}
+                    className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#64748B] hover:bg-slate-50"
+                  >
+                    {UI_CONFIG.harvest.clearSelectBtn}
+                  </button>
+                </div>
+              </div>
+              <input
+                type="text"
+                value={regionQuery}
+                onChange={(e) => setRegionQuery(e.target.value)}
+                placeholder={UI_CONFIG.harvest.regionSearchPlaceholder}
+                className="mt-2 min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+              />
+              <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+                {filteredRegions.map((reg) => {
+                  const checked = selectedRegions.includes(reg.code);
+                  return (
+                    <label
+                      key={reg.code}
+                      className={`flex min-h-[36px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1 text-xs ${
+                        checked
+                          ? 'border-blue-700 bg-white font-semibold text-blue-700'
+                          : 'border-[#E2E8F0] bg-white text-[#0F172A]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={running}
+                          onChange={() => toggleRegion(reg.code)}
+                          className="h-4 w-4 shrink-0 rounded border-slate-300"
+                        />
+                        <span className="truncate">{reg.cleanName}</span>
+                      </span>
+                      {reg.countLabel && (
+                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-[#64748B]">
+                          {reg.countLabel}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
               </div>
             </div>
-            <input
-              type="text"
-              value={regionQuery}
-              onChange={(e) => setRegionQuery(e.target.value)}
-              placeholder={UI_CONFIG.harvest.regionSearchPlaceholder}
-              className="mt-2 min-h-[42px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
-            />
-            <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
-              {filteredRegions.map((reg) => {
-                const checked = selectedRegions.includes(reg.code);
-                return (
-                  <label
-                    key={reg.code}
-                    className={`flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-                      checked
-                        ? 'border-[#1D4ED8] bg-white font-semibold text-[#1D4ED8]'
-                        : 'border-[#E2E8F0] bg-white text-[#0F172A]'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={running}
-                      onChange={() => toggleRegion(reg.code)}
-                      className="h-4 w-4 shrink-0 rounded border-slate-300"
-                    />
-                    <span className="truncate">{reg.name}</span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
 
-          <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#0F172A]">
-                {UI_CONFIG.harvest.categoriesLabel} ({activeSelectedCategoryCount}/
-                {activeCategories.length})
-              </span>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() =>
-                    setSelectedCategories((prev) =>
-                      Array.from(new Set([...prev, ...activeCategories.map((c) => c.code)]))
-                    )
-                  }
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-[#1D4ED8]"
-                >
-                  {UI_CONFIG.harvest.selectAllBtn}
-                </button>
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => {
-                    const activeSet = new Set(activeCategories.map((c) => c.code));
-                    setSelectedCategories((prev) => prev.filter((code) => !activeSet.has(code)));
-                  }}
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600"
-                >
-                  {UI_CONFIG.harvest.clearSelectBtn}
-                </button>
-              </div>
-            </div>
-            <input
-              type="text"
-              value={categoryQuery}
-              onChange={(e) => setCategoryQuery(e.target.value)}
-              placeholder={UI_CONFIG.harvest.categorySearchPlaceholder}
-              className="mt-2 min-h-[42px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
-            />
-            <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
-              {filteredCategories.map((cat) => {
-                const checked = selectedCategories.includes(cat.code);
-                return (
-                  <label
-                    key={cat.code}
-                    className={`flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-                      checked
-                        ? 'border-[#1D4ED8] bg-white font-semibold text-[#1D4ED8]'
-                        : 'border-[#E2E8F0] bg-white text-[#0F172A]'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
+            {activeViewSource !== 'TRANGVANGVIETNAM' && (
+              <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#0F172A]">
+                    Ngành nghề ({activeSelectedCategoryCount}/{activeCategories.length})
+                  </span>
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
                       disabled={running}
-                      onChange={() => toggleCategory(cat.code)}
-                      className="h-4 w-4 shrink-0 rounded border-slate-300"
-                    />
-                    <span className="truncate">{cat.name}</span>
-                  </label>
-                );
-              })}
-            </div>
+                      onClick={() =>
+                        setSelectedCategories((prev) =>
+                          Array.from(new Set([...prev, ...activeCategories.map((c) => c.code)]))
+                        )
+                      }
+                      className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      {UI_CONFIG.harvest.selectAllBtn}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={running}
+                      onClick={() => {
+                        const activeSet = new Set(activeCategories.map((c) => c.code));
+                        setSelectedCategories((prev) =>
+                          prev.filter((code) => !activeSet.has(code))
+                        );
+                      }}
+                      className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#64748B] hover:bg-slate-50"
+                    >
+                      {UI_CONFIG.harvest.clearSelectBtn}
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  value={categoryQuery}
+                  onChange={(e) => setCategoryQuery(e.target.value)}
+                  placeholder={UI_CONFIG.harvest.categorySearchPlaceholder}
+                  className="mt-2 min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                />
+                <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+                  {filteredCategories.map((cat) => {
+                    const checked = selectedCategories.includes(cat.code);
+                    return (
+                      <label
+                        key={cat.code}
+                        className={`flex min-h-[36px] cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1 text-xs ${
+                          checked
+                            ? 'border-blue-700 bg-white font-semibold text-blue-700'
+                            : 'border-[#E2E8F0] bg-white text-[#0F172A]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={running}
+                          onChange={() => toggleCategory(cat.code)}
+                          className="h-4 w-4 shrink-0 rounded border-slate-300"
+                        />
+                        <span className="truncate">{cat.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
-        </div>
         )}
 
-        {/* Keyword, Direct URLs, and Max Pages */}
-        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
-          <div>
-            <label className="block text-xs font-semibold text-[#0F172A]">
-              {UI_CONFIG.harvest.keywordLabel}
+        {/* Compact 1-Line Keyword & Max Pages Bar */}
+        <div className="mt-3 flex flex-col gap-2.5 border-t border-[#E2E8F0] pt-3 sm:flex-row sm:items-end">
+          <div className="min-w-0 flex-1">
+            <label className="block text-[11px] font-medium text-[#64748B]">
+              {UI_CONFIG.harvest.keywordShortLabel}
             </label>
             <input
               type="text"
@@ -1874,10 +2035,12 @@ export function DirectoryHarvestTab({
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               placeholder={UI_CONFIG.harvest.keywordPlaceholder}
-              className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
             />
-            <label className="mt-3 block text-xs font-semibold text-[#0F172A]">
-              {UI_CONFIG.harvest.maxPagesLabel}
+          </div>
+          <div className="w-full sm:w-36">
+            <label className="block text-[11px] font-medium text-[#64748B]">
+              {UI_CONFIG.harvest.maxPagesShortLabel}
             </label>
             <input
               type="number"
@@ -1886,52 +2049,43 @@ export function DirectoryHarvestTab({
               disabled={running}
               value={maxPages}
               onChange={(e) => setMaxPages(Number(e.target.value))}
-              className="mt-1.5 min-h-[44px] w-32 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
-            />
-          </div>
-
-          <div className="lg:col-span-2">
-            <label className="block text-xs font-semibold text-[#0F172A]">
-              {UI_CONFIG.harvest.directUrlLabel}
-            </label>
-            <textarea
-              rows={3}
-              disabled={running}
-              value={directUrlsText}
-              onChange={(e) => setDirectUrlsText(e.target.value)}
-              placeholder={UI_CONFIG.harvest.directUrlPlaceholder}
-              className="mt-1.5 w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base text-[#0F172A] sm:text-sm"
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
             />
           </div>
         </div>
+      </section>
 
-        {/* Turbo Streaming Speed Profile & Pipeline Options */}
-        <div className="mt-4 rounded-xl border border-blue-200 bg-[#F8FAFC] p-3.5">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <h3 className="text-xs font-semibold text-[#0F172A]">
-              {UI_CONFIG.harvest.turbo.panelTitle}
-            </h3>
-            {useChrome9222 && (
-              <span className="text-[11px] font-medium text-amber-800">
-                Đang bật Chrome 9222 tuần tự (tắt Chrome 9222 để chạy đa luồng Turbo tối đa)
+      {/* BLOCK 3: Collapsed Advanced Settings Drawer */}
+      <details
+        className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF]"
+        open={UI_VISIBILITY_FLAGS.defaultExpandAdvancedSettings}
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-medium text-[#0F172A] hover:bg-slate-50 sm:px-5">
+          <span className="flex min-w-0 items-center gap-2">
+            <SlidersIcon className="h-4 w-4 shrink-0 text-[#64748B]" />
+            <span className="truncate">
+              <strong>{UI_CONFIG.harvest.advancedSettingsTitle}</strong>{' '}
+              <span className="font-normal text-[#64748B]">
+                (Đang dùng: {TURBO_SPEED_PROFILES[speedProfile].shortLabel} |{' '}
+                {incrementalFastSkip ? 'Tự bỏ qua hồ sơ cũ' : 'Quét lại toàn bộ'} |{' '}
+                {contactFirstCrawl ? 'Ưu tiên trang Liên hệ' : 'Chỉ trang chủ'})
               </span>
-            )}
-          </div>
+            </span>
+          </span>
+          <ChevronDownIcon className="h-4 w-4 shrink-0 text-[#64748B]" />
+        </summary>
 
-          <div className="mt-2.5 grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 border-t border-[#E2E8F0] p-4 lg:grid-cols-2 sm:p-5">
+          <div className="space-y-3">
             <div>
-              <label
-                htmlFor="turbo-speed-select"
-                className="block text-xs font-medium text-slate-700"
-              >
+              <label className="block text-[11px] font-medium text-[#64748B]">
                 {UI_CONFIG.harvest.turbo.speedLabel}
               </label>
               <select
-                id="turbo-speed-select"
                 disabled={running}
                 value={speedProfile}
                 onChange={(e) => setSpeedProfile(e.target.value as TurboSpeedProfileId)}
-                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base font-medium text-[#0F172A] sm:text-sm"
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
               >
                 {(Object.keys(TURBO_SPEED_PROFILES) as TurboSpeedProfileId[]).map((key) => (
                   <option key={key} value={key}>
@@ -1939,24 +2093,17 @@ export function DirectoryHarvestTab({
                   </option>
                 ))}
               </select>
-              <p className="mt-1 text-[11px] text-slate-600">
-                {TURBO_SPEED_PROFILES[speedProfile].description}
-              </p>
             </div>
 
             <div>
-              <label
-                htmlFor="tv247-pace-select"
-                className="block text-xs font-medium text-slate-700"
-              >
+              <label className="block text-[11px] font-medium text-[#64748B]">
                 {UI_CONFIG.harvest.turbo.paceLabel}
               </label>
               <select
-                id="tv247-pace-select"
                 disabled={running}
                 value={tv247PaceMode}
                 onChange={(e) => setTv247PaceMode(e.target.value as Tv247PaceModeId)}
-                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-base font-medium text-[#0F172A] sm:text-sm"
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
               >
                 {(Object.keys(TV247_PACE_MODES) as Tv247PaceModeId[]).map((key) => (
                   <option key={key} value={key}>
@@ -1964,358 +2111,171 @@ export function DirectoryHarvestTab({
                   </option>
                 ))}
               </select>
-              <p className="mt-1 text-[11px] text-slate-600">
-                {TV247_PACE_MODES[tv247PaceMode].description}
-              </p>
+            </div>
+
+            <div className="space-y-1.5 text-xs text-[#0F172A]">
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={earlyExitOnEmail}
+                  disabled={running}
+                  onChange={(e) => setEarlyExitOnEmail(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.turbo.earlyExitLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={contactFirstCrawl}
+                  disabled={running}
+                  onChange={(e) => setContactFirstCrawl(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.turbo.contactFirstLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={incrementalFastSkip}
+                  disabled={running}
+                  onChange={(e) => setIncrementalFastSkip(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.turbo.incrementalFastSkipLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={skipVerification}
+                  disabled={running}
+                  onChange={(e) => setSkipVerification(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.turbo.skipVerifyLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={autoGeminiAudit}
+                  disabled={running}
+                  onChange={(e) => setAutoGeminiAudit(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.turbo.autoGeminiAuditLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={deepFetchTvvnDetail}
+                  disabled={running}
+                  onChange={(e) => setDeepFetchTvvnDetail(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.tvvnDeepDetailLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={cddnScanSitemap}
+                  disabled={running}
+                  onChange={(e) => setCddnScanSitemap(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.cddnAuth.scanSitemapLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={cddnGmailOnlyUnlock}
+                  disabled={running}
+                  onChange={(e) => setCddnGmailOnlyUnlock(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.cddnAuth.gmailOnlyUnlockLabel}</span>
+              </label>
             </div>
           </div>
 
-          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
-              <input
-                type="checkbox"
-                checked={earlyExitOnEmail}
+          <div className="space-y-3">
+            <div>
+              <label className="block text-[11px] font-medium text-[#64748B]">
+                {UI_CONFIG.harvest.directUrlLabel}
+              </label>
+              <textarea
+                rows={4}
                 disabled={running}
-                onChange={(e) => setEarlyExitOnEmail(e.target.checked)}
-                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
+                value={directUrlsText}
+                onChange={(e) => setDirectUrlsText(e.target.value)}
+                placeholder={UI_CONFIG.harvest.directUrlPlaceholder}
+                className="mt-1 w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-base text-[#0F172A] sm:text-sm"
               />
-              <span>{UI_CONFIG.harvest.turbo.earlyExitLabel}</span>
-            </label>
+            </div>
 
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
-              <input
-                type="checkbox"
-                checked={contactFirstCrawl}
-                disabled={running}
-                onChange={(e) => setContactFirstCrawl(e.target.checked)}
-                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
-              />
-              <span>{UI_CONFIG.harvest.turbo.contactFirstLabel}</span>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs text-[#0F172A]">
-              <input
-                type="checkbox"
-                checked={skipVerification}
-                disabled={running}
-                onChange={(e) => setSkipVerification(e.target.checked)}
-                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
-              />
-              <span>{UI_CONFIG.harvest.turbo.skipVerifyLabel}</span>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 p-2.5 text-xs font-medium text-[#0F172A] sm:col-span-3">
-              <input
-                type="checkbox"
-                checked={incrementalFastSkip}
-                disabled={running}
-                onChange={(e) => setIncrementalFastSkip(e.target.checked)}
-                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
-              />
-              <span>{UI_CONFIG.harvest.turbo.incrementalFastSkipLabel}</span>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50/40 p-2.5 text-xs text-[#0F172A] sm:col-span-3">
-              <input
-                type="checkbox"
-                checked={autoGeminiAudit}
-                disabled={running}
-                onChange={(e) => setAutoGeminiAudit(e.target.checked)}
-                className="mt-0.5 h-5 w-5 shrink-0 rounded border-slate-300"
-              />
-              <span>{UI_CONFIG.harvest.turbo.autoGeminiAuditLabel}</span>
-            </label>
-          </div>
-        </div>
-
-        {/* Optional Lightweight Chrome 9222 Temp Profile Toggle */}
-        <div className="mt-4 flex flex-col gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 sm:flex-row sm:items-center sm:justify-between">
-          <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-[#0F172A]">
-            <input
-              type="checkbox"
-              checked={useChrome9222}
-              disabled={running}
-              onChange={(e) => {
-                const next = e.target.checked;
-                setUseChrome9222(next);
-                if (!next) void handleCloseTempChrome();
-              }}
-              className="h-5 w-5 shrink-0 rounded border-slate-300"
-            />
-            <span>{UI_CONFIG.harvest.chromeSectionLabel}</span>
-          </label>
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-600">
-              {chromeStatus?.isOpen
-                ? UI_CONFIG.harvest.chromeStatusOpen
-                : UI_CONFIG.harvest.chromeStatusClosed}
-            </span>
-            <button
-              type="button"
-              onClick={() => void handleCloseTempChrome()}
-              className="min-h-[36px] rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
-            >
-              {chromeStatus?.isOpen
-                ? UI_CONFIG.harvest.closeChromeBtn
-                : UI_CONFIG.harvest.closeChromeAlwaysBtn}
-            </button>
-          </div>
-        </div>
-
-        {/* 3 Clear Execution Buttons + Pause/Stop */}
-        <div className="mt-4 flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={running || previewing || (selectedSources.length === 0 && getDirectUrlList().length === 0)}
-            onClick={() => void handlePreview()}
-            className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-[#0F172A] bg-white px-4 py-2 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 disabled:opacity-50"
-          >
-            <EyeIcon className="h-4 w-4 shrink-0" />
-            <span>
-              {previewing ? UI_CONFIG.harvest.previewingBtn : UI_CONFIG.harvest.previewBtn}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            disabled={running || (selectedSources.length === 0 && getDirectUrlList().length === 0)}
-            onClick={() => void handleRunFullPipeline()}
-            className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            <PlayIcon className="h-4 w-4 shrink-0" />
-            <span>{UI_CONFIG.harvest.runFullBtn}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={running || pendingWebsitesCount === 0}
-            onClick={() => void handleCrawlPendingOnly()}
-            className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 disabled:opacity-50"
-          >
-            <PlayIcon className="h-4 w-4 shrink-0" />
-            <span>
-              {UI_CONFIG.harvest.crawlPendingBtn} ({pendingWebsitesCount})
-            </span>
-          </button>
-
-          <button
-            type="button"
-            disabled={running || retryingDeadDns}
-            onClick={() => void handleRetryDeadDns()}
-            className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
-          >
-            <span>
-              {retryingDeadDns
-                ? UI_CONFIG.harvest.retryingDeadDnsBtn
-                : UI_CONFIG.harvest.retryDeadDnsBtn}
-            </span>
-          </button>
-
-          {running && (
-            <>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 text-xs">
+              <label className="flex cursor-pointer items-center gap-2 text-[#0F172A]">
+                <input
+                  type="checkbox"
+                  checked={useChrome9222}
+                  disabled={running}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setUseChrome9222(next);
+                  }}
+                  className="h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>Quan sát Chrome cổng 9222</span>
+              </label>
               <button
                 type="button"
-                onClick={() => void handleTogglePause()}
-                className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900"
+                onClick={() => void handleCloseTempChrome()}
+                className="min-h-[32px] rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
               >
-                {paused ? <PlayIcon className="h-4 w-4" /> : <PauseIcon className="h-4 w-4" />}
+                {UI_CONFIG.harvest.closeChromeAlwaysBtn}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={checkingHealth}
+                onClick={() => void handleCheckTv247Health()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshIcon className={`h-3.5 w-3.5 ${checkingHealth ? 'animate-spin' : ''}`} />
                 <span>
-                  {paused ? UI_CONFIG.harvest.resumeBtn : UI_CONFIG.harvest.pauseBtn}
+                  {checkingHealth
+                    ? UI_CONFIG.harvest.tv247Health.checkingBtn
+                    : UI_CONFIG.harvest.tv247Health.checkBtn}
                 </span>
               </button>
-
               <button
                 type="button"
-                onClick={() => void handleStop()}
-                className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-800"
+                disabled={syncingTax || running}
+                onClick={() => void handleSyncClick()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
-                <StopIcon className="h-4 w-4" />
-                <span>{UI_CONFIG.harvest.stopBtn}</span>
+                <RefreshIcon className={`h-3.5 w-3.5 ${syncingTax ? 'animate-spin' : ''}`} />
+                <span>
+                  {syncingTax
+                    ? UI_CONFIG.harvest.syncingTaxonomyBtn
+                    : UI_CONFIG.harvest.syncTaxonomyBtn}
+                </span>
               </button>
-            </>
-          )}
+              <button
+                type="button"
+                disabled={running || retryingDeadDns}
+                onClick={() => void handleRetryDeadDns()}
+                className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {retryingDeadDns
+                  ? UI_CONFIG.harvest.retryingDeadDnsBtn
+                  : UI_CONFIG.harvest.retryDeadDnsBtn}
+              </button>
+            </div>
+          </div>
         </div>
-
-        {/* Live Progress Strip */}
-        {(running || progressPct > 0) && (
-          <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#0F172A]">
-              <span>{paused ? 'Đang tạm dừng...' : progressText}</span>
-              <span>{progressPct}%</span>
-            </div>
-            <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
-              <div
-                className="h-full rounded-full bg-[#1D4ED8] transition-all duration-300"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Live Speed Gauge & 3-Lane Telemetry Strip */}
-        {turboStatus && turboStatus.state !== 'IDLE' && (
-          <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-[#0F172A]">
-                {UI_CONFIG.harvest.turbo.gaugeTitle}
-              </h3>
-              <span className="rounded-md border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#1D4ED8]">
-                {UI_CONFIG.harvest.turbo.stateLabels[turboStatus.state] || turboStatus.state} -{' '}
-                {turboStatus.elapsedSec}s
-              </span>
-            </div>
-
-            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-5">
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                <div className="text-[11px] text-slate-500">
-                  {UI_CONFIG.harvest.turbo.websitesPerMinLabel}
-                </div>
-                <div className="mt-0.5 text-lg font-bold text-[#1D4ED8]">
-                  {turboStatus.websitesPerMin}
-                </div>
-              </div>
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                <div className="text-[11px] text-slate-500">
-                  {UI_CONFIG.harvest.turbo.emailsPerMinLabel}
-                </div>
-                <div className="mt-0.5 text-lg font-bold text-emerald-700">
-                  {turboStatus.emailsPerMin}
-                </div>
-              </div>
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                <div className="text-[11px] text-slate-500">
-                  {UI_CONFIG.harvest.turbo.verifiedPerMinLabel}
-                </div>
-                <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
-                  {turboStatus.lane3.enabled ? turboStatus.verifiedPerMin : 'Tắt'}
-                </div>
-              </div>
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                <div className="text-[11px] text-slate-500">
-                  {UI_CONFIG.harvest.turbo.elapsedLabel}
-                </div>
-                <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
-                  {Math.floor(turboStatus.elapsedSec / 60)}:
-                  {String(turboStatus.elapsedSec % 60).padStart(2, '0')}
-                </div>
-              </div>
-              <div className="col-span-2 rounded-lg border border-blue-200 bg-blue-50/40 p-2.5 sm:col-span-1">
-                <div className="text-[11px] text-slate-600">
-                  {UI_CONFIG.harvest.turbo.etaLabel}
-                </div>
-                <div className="mt-0.5 text-lg font-bold text-[#1D4ED8]">
-                  {typeof turboStatus.etaSeconds === 'number'
-                    ? turboStatus.etaSeconds >= 3600
-                      ? `${Math.floor(turboStatus.etaSeconds / 3600)}h ${Math.floor(
-                          (turboStatus.etaSeconds % 3600) / 60
-                        )}m`
-                      : `${Math.floor(turboStatus.etaSeconds / 60)}:${String(
-                          turboStatus.etaSeconds % 60
-                        ).padStart(2, '0')}`
-                    : UI_CONFIG.harvest.turbo.etaComputingText}
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-3">
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
-                <div className="font-semibold text-[#0F172A]">
-                  {turboStatus.activeSources && turboStatus.activeSources.length > 0
-                    ? `${UI_CONFIG.harvest.turbo.lane1DynamicPrefix} ${turboStatus.activeSources
-                        .map((s) => UI_CONFIG.companies.sourceDirectoryLabels[s] || s)
-                        .join(' + ')})`
-                    : UI_CONFIG.harvest.turbo.lane1Label}
-                </div>
-                <div className="mt-1 text-slate-600">
-                  Trang: {turboStatus.lane1.pagesScanned} | DN mới: {turboStatus.lane1.companiesSaved} |{' '}
-                  {UI_CONFIG.harvest.turbo.skippedOldLabel}: {turboStatus.lane1.skippedOldCount ?? 0} | Web đẩy:{' '}
-                  {turboStatus.lane1.websitesQueued} | {UI_CONFIG.harvest.turbo.lane1DirectEmailsLabel}:{' '}
-                  {turboStatus.lane1.directEmailsSaved}
-                </div>
-                {turboStatus.tv247CooldownActive && turboStatus.tv247CooldownMessage && (
-                  <div className="mt-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-900">
-                    {turboStatus.tv247CooldownMessage}
-                  </div>
-                )}
-              </div>
-
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
-                <div className="font-semibold text-[#0F172A]">
-                  {UI_CONFIG.harvest.turbo.lane2Label}
-                </div>
-                <div className="mt-1 text-slate-600">
-                  Đang chạy: {turboStatus.lane2.active} | Chờ: {turboStatus.lane2.pending} | Xong:{' '}
-                  {turboStatus.lane2.completed} | {UI_CONFIG.harvest.turbo.lane2WebEmailsLabel}:{' '}
-                  {turboStatus.lane2.newEmailsSaved}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
-                <div className="font-semibold text-[#0F172A]">
-                  {UI_CONFIG.harvest.turbo.lane3Label}
-                </div>
-                {turboStatus.lane3.enabled ? (
-                  <div className="mt-1 text-slate-600">
-                    {UI_CONFIG.harvest.turbo.lane3CheckedLabel}: {turboStatus.lane3.checkedCount} | Cty (
-                    {turboStatus.lane3.corpActive}/{turboStatus.lane3.corpPending}) | Gmail (
-                    {turboStatus.lane3.gmailActive}/{turboStatus.lane3.gmailPending}) | 250 OK:{' '}
-                    {turboStatus.lane3.liveCount}
-                  </div>
-                ) : (
-                  <div className="mt-1 text-slate-500">
-                    {UI_CONFIG.harvest.turbo.lane3BypassedText}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {turboStatus.lane1BySource && turboStatus.lane1BySource.length > 0 && (
-              <div className="mt-2.5">
-                <div className="mb-1.5 text-[11px] font-semibold text-slate-600">
-                  {UI_CONFIG.harvest.turbo.lane1ParallelTitle}
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                  {turboStatus.lane1BySource.map((sp) => (
-                    <div
-                      key={sp.source}
-                      className="rounded-lg border border-[#E2E8F0] bg-white p-2 text-[11px]"
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate font-semibold text-[#0F172A]">
-                          {UI_CONFIG.companies.sourceDirectoryLabels[sp.source] || sp.source}
-                        </span>
-                        <span
-                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                            sp.state === 'RUNNING'
-                              ? 'bg-blue-50 text-[#1D4ED8]'
-                              : sp.state === 'DONE'
-                                ? 'bg-emerald-50 text-emerald-800'
-                                : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {sp.state === 'RUNNING'
-                            ? 'Đang chạy'
-                            : sp.state === 'DONE'
-                              ? 'Hoàn tất'
-                              : sp.state === 'STOPPED'
-                                ? 'Đã dừng'
-                                : 'Chờ'}
-                        </span>
-                      </div>
-                      <div className="mt-1 text-slate-600">
-                        Chặng: {sp.completedCombos}/{sp.totalCombos} | Trang: {sp.pagesScanned}
-                      </div>
-                      <div className="text-slate-600">
-                        DN mới: {sp.companiesSaved} | Bỏ qua cũ: {sp.skippedOldCount}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+      </details>
 
       {/* Preview Result Table */}
       {previewItems.length > 0 && (
@@ -2325,15 +2285,15 @@ export function DirectoryHarvestTab({
               {UI_CONFIG.harvest.progressPreviewDone}
             </h3>
             {previewTotal !== null && (
-              <span className="text-xs font-medium text-slate-600">
-                Tổng kết quả trên TV247: {previewTotal.toLocaleString('vi-VN')}
+              <span className="text-xs text-[#64748B]">
+                Tổng kết quả: {previewTotal.toLocaleString('vi-VN')}
               </span>
             )}
           </div>
           <div className="touch-scroll-x mt-3 overflow-x-auto">
             <table className="w-full min-w-[700px] border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-slate-600">
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[#64748B]">
                   <th className="px-3 py-2 font-semibold">{UI_CONFIG.harvest.previewCols.company}</th>
                   <th className="px-3 py-2 font-semibold">
                     {UI_CONFIG.harvest.previewCols.regionCategory}
@@ -2345,42 +2305,46 @@ export function DirectoryHarvestTab({
               </thead>
               <tbody className="divide-y divide-[#E2E8F0]">
                 {previewItems.map((it) => (
-                  <tr key={it.slug} className="hover:bg-slate-50">
-                    <td className="px-3 py-2.5 font-medium text-[#0F172A]">
+                  <tr key={it.slug} className="hover:bg-slate-50/70">
+                    <td className="px-3 py-2 font-medium text-[#0F172A]">
                       <a
                         href={it.tv247ListingUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 hover:text-[#1D4ED8]"
+                        className="inline-flex items-center gap-1 hover:text-blue-700"
                       >
                         <span>{it.companyName}</span>
                         <ExternalLinkIcon />
                       </a>
-                      {it.address && <div className="mt-0.5 text-[11px] text-slate-500">{it.address}</div>}
+                      {it.address && (
+                        <div className="mt-0.5 text-[11px] font-normal text-[#64748B]">
+                          {it.address}
+                        </div>
+                      )}
                     </td>
-                    <td className="px-3 py-2.5 text-slate-700">
+                    <td className="px-3 py-2 text-slate-700">
                       <div>{it.regionName}</div>
-                      <div className="text-[11px] text-slate-500">{it.categoryName}</div>
+                      <div className="text-[11px] text-[#64748B]">{it.categoryName}</div>
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td className="px-3 py-2">
                       {it.websiteUrl ? (
                         <a
                           href={it.websiteUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="font-medium text-[#1D4ED8] hover:underline"
+                          className="font-medium text-blue-700 hover:underline"
                         >
                           {it.cleanDomain}
                         </a>
                       ) : (
-                        <span className="text-slate-400">
+                        <span className="text-[#64748B]">
                           {it.websiteStatus === 'SOCIAL_SKIPPED'
                             ? `MXH/TMĐT (${it.cleanDomain || '-'})`
-                            : 'Không có'}
+                            : UI_CONFIG.companies.noWebsiteLabel}
                         </span>
                       )}
                     </td>
-                    <td className="px-3 py-2.5 text-slate-700">
+                    <td className="px-3 py-2 text-slate-700">
                       <div>{it.phone || '-'}</div>
                       {it.directoryGmails.length > 0 && (
                         <div className="mt-0.5 font-medium text-emerald-700">
@@ -2388,7 +2352,7 @@ export function DirectoryHarvestTab({
                         </div>
                       )}
                     </td>
-                    <td className="px-3 py-2.5 text-[11px] text-slate-500">
+                    <td className="px-3 py-2 text-[11px] text-[#64748B]">
                       {it.websiteSourceMethod}
                     </td>
                   </tr>
@@ -2398,9 +2362,6 @@ export function DirectoryHarvestTab({
           </div>
         </section>
       )}
-
-      {/* Real-Time SSE Diagnostic Console */}
-      <RealTimeDiagnosticConsole fallbackLogs={logs} onNotify={onNotify} />
     </div>
   );
 }

@@ -195,14 +195,12 @@ export default function HomePage() {
         funnel={funnel}
         refreshing={refreshing}
         onRefresh={() => void loadDashboard()}
-        exportCsvHref={exportCsvHref}
-        exportXlsxHref={exportXlsxHref}
       />
 
-      <main className="mx-auto max-w-7xl px-3 py-4 sm:px-6 sm:py-6">
+      <main className="mx-auto max-w-7xl px-3 py-3 sm:px-6 sm:py-5">
         {notice && (
           <div
-            className={`mb-4 rounded-xl border px-4 py-3 text-xs font-semibold sm:text-sm ${
+            className={`mb-3 rounded-xl border px-3.5 py-2.5 text-xs font-medium sm:text-sm ${
               notice.type === 'success'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
                 : 'border-rose-200 bg-rose-50 text-rose-900'
@@ -212,38 +210,40 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* 3 Minimal Light Tabs */}
-        <nav className="mb-4 flex flex-wrap gap-2 border-b border-[#E2E8F0] pb-3">
-          {(
-            [
-              { key: 'harvest', label: UI_CONFIG.tabs.harvest },
-              {
-                key: 'companies',
-                label: `${UI_CONFIG.tabs.companies} (${funnel.totalCompanies})`,
-              },
-              {
-                key: 'gmails',
-                label: `${UI_CONFIG.tabs.gmails} (${funnel.totalGmailsCount})`,
-              },
-            ] as const
-          ).map((t) => {
-            const active = activeTab === t.key;
-            return (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => setActiveTab(t.key)}
-                className={`min-h-[44px] rounded-xl border px-4 py-2 text-xs font-semibold transition sm:text-sm ${
-                  active
-                    ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
-                    : 'border-[#E2E8F0] bg-[#FFFFFF] text-[#0F172A] hover:bg-slate-50'
-                }`}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-        </nav>
+        {/* Clean Segmented Pill Tab Bar */}
+        <div className="touch-scroll-x mb-4 overflow-x-auto pb-1">
+          <nav className="inline-flex min-w-max items-center gap-1 rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-1">
+            {(
+              [
+                { key: 'harvest', label: UI_CONFIG.tabs.harvest },
+                {
+                  key: 'companies',
+                  label: `${UI_CONFIG.tabs.companies} (${funnel.totalCompanies.toLocaleString('vi-VN')})`,
+                },
+                {
+                  key: 'gmails',
+                  label: `${UI_CONFIG.tabs.gmails} (${funnel.totalGmailsCount.toLocaleString('vi-VN')})`,
+                },
+              ] as const
+            ).map((t) => {
+              const active = activeTab === t.key;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setActiveTab(t.key)}
+                  className={`min-h-[38px] whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-semibold transition sm:text-sm ${
+                    active
+                      ? 'bg-[#0F172A] text-white'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-[#0F172A]'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
         {activeTab === 'harvest' && (
           <DirectoryHarvestTab

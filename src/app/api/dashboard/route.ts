@@ -27,6 +27,7 @@ export async function GET(request: NextRequest) {
     const gmailCategory = sp.get('gmailCategory') || 'ALL';
     const gmailStatusMode = (sp.get('gmailStatusMode') || 'ALL_USABLE') as
       | 'ALL_USABLE'
+      | 'ALL_INCLUDING_DEAD'
       | 'ALL_VALID'
       | 'LIVE'
       | 'CATCH_ALL_OR_MX'

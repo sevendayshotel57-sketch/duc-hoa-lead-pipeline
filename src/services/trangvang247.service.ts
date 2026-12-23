@@ -24,6 +24,7 @@ import {
   validateGoogleAccountPolicy,
 } from '@/lib/email-extractor';
 import { evaluateEntityEmailCoherence } from '@/lib/entity-email-guard';
+import { formatCleanRegionDisplay } from '@/lib/ui-formatters';
 import {
   loadKnownEntityMemoryIndex,
   type KnownEntityMemoryIndex,
@@ -128,13 +129,8 @@ export interface ResolvedTv247Business {
 }
 
 export function cleanProvinceDisplayName(rawText: string): string {
-  const noEmoji = stripDecorativeEmoji(rawText);
-  return noEmoji
-    .replace(/^(?:Miền Bắc|Miền Trung|Miền Nam)\s+(?:TW\s+)?/i, '')
-    .replace(/\s+\d[\d.,]*\s*DN.*$/i, '')
-    .replace(/→/g, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+  const noEmoji = stripDecorativeEmoji(rawText).replace(/→/g, '');
+  return formatCleanRegionDisplay(noEmoji).cleanName;
 }
 
 export function cleanCategoryDisplayName(rawTitle: string): string {
@@ -339,14 +335,22 @@ export async function syncTaxonomyFromTrangVang247(): Promise<{
 export async function getTaxonomyGrouped() {
   let items = await prisma.taxonomyItem.findMany({
     where: {
-      NOT: [{ code: { startsWith: 'TVVN_' } }, { code: { startsWith: 'CDDN_' } }],
+      NOT: [
+        { code: { startsWith: 'TVVN_' } },
+        { code: { startsWith: 'CDDN_' } },
+        { code: { startsWith: 'OGOV_' } },
+      ],
     },
   });
   if (items.length === 0) {
     await syncTaxonomyFromTrangVang247().catch(() => {});
     items = await prisma.taxonomyItem.findMany({
       where: {
-        NOT: [{ code: { startsWith: 'TVVN_' } }, { code: { startsWith: 'CDDN_' } }],
+        NOT: [
+          { code: { startsWith: 'TVVN_' } },
+          { code: { startsWith: 'CDDN_' } },
+          { code: { startsWith: 'OGOV_' } },
+        ],
       },
     });
   }

@@ -8,6 +8,7 @@ export type EmailProviderType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
 
 export type EmailStatusFilterMode =
   | 'ALL_USABLE'
+  | 'ALL_INCLUDING_DEAD'
   | 'ALL_VALID'
   | 'LIVE'
   | 'CATCH_ALL_OR_MX'
@@ -515,6 +516,9 @@ export interface PmsExportOptions {
   chunkPage?: number;
   selectedIds?: string[];
   fallbackName?: string;
+  onlyNewSinceLastExport?: boolean;
+  markExportedWatermark?: boolean;
+  compression?: boolean;
 }
 
 export type OnlineGovCrawlMode = 'INDEX_TIMKIEM_ALL' | 'INDEX_TIMKIEM_SEARCH' | 'PROVINCE_PORTAL';
@@ -559,6 +563,8 @@ export interface PmsExportPreviewSummary {
   totalChunks: number;
   chunkSize: number;
   regionSlug: string;
+  lastExportedAt?: string | null;
+  newSinceLastExportCount?: number;
 }
 
 export type DiagnosticLevel = 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR' | 'CRITICAL';

@@ -34,7 +34,11 @@ import {
   createEmptyKnownEntityMemoryIndex,
   shouldSkipTvvnDetailFetch,
 } from '../src/lib/known-entity-index';
-import { TURBO_SPEED_PROFILES } from '../src/config/ui-config';
+import { TURBO_SPEED_PROFILES, UI_VISIBILITY_FLAGS } from '../src/config/ui-config';
+import {
+  formatCleanRegionDisplay,
+  getSafeDisplayWebsite,
+} from '../src/lib/ui-formatters';
 import { diagnosticLogger } from '../src/lib/diagnostic-logger';
 import {
   OGOV_CAT_PREFIX,
@@ -2311,7 +2315,76 @@ async function main() {
     `16. PASS: V2.9.0 (4-source parallel fast=${Math.max(parFinishMs.TRANGVANG247, parFinishMs.CONGDONGDOANHNGHIEP, parFinishMs.ONLINEGOV)}ms/total=${parTotalMs}ms, RAM index 0ms skip OK, Chrome 9222 preserve OK, SSL host cache OK, TVVN anti-explosion=${collapsedTvvn.combos.length} combos, profiles=20/48/80, DB intact ${group16SitesCount}/${group16EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 16 NHOM NGHIEM THU DA DAT 100% ===');
+  // 17. V3.0.0: Clean Bento UI Restructure (glued province fix, <a HTML debris filter, compressed 7000-row PMS < 750 KB)
+  const hcmClean = formatCleanRegionDisplay('Miền NamTWTP. Hồ Chí Minh6317 DN');
+  assert.equal(hcmClean.cleanName, 'TP. Hồ Chí Minh');
+  assert.equal(hcmClean.regionGroup, 'Miền Nam');
+  assert.equal(hcmClean.countLabel, '6.317');
+
+  const hnClean = formatCleanRegionDisplay('Miền BắcTWHà Nội8581 DN');
+  assert.equal(hnClean.cleanName, 'Hà Nội');
+  assert.equal(hnClean.regionGroup, 'Miền Bắc');
+  assert.equal(hnClean.countLabel, '8.581');
+
+  const tnClean = formatCleanRegionDisplay('Miền NamTây Ninh473 DN');
+  assert.equal(tnClean.cleanName, 'Tây Ninh');
+  assert.equal(tnClean.regionGroup, 'Miền Nam');
+  assert.equal(tnClean.countLabel, '473');
+
+  const tv247TaxV3 = await getTaxonomyGrouped();
+  assert.ok(
+    tv247TaxV3.regions.every((r) => !r.code.startsWith('OGOV_')),
+    'getTaxonomyGrouped() phai loai tru OGOV_REGION_* de khong nhan doi 68 dong'
+  );
+
+  assert.equal(getSafeDisplayWebsite('<a'), null);
+  assert.equal(getSafeDisplayWebsite('<a href="https://abc.vn">'), null);
+  assert.equal(getSafeDisplayWebsite('javascript:alert(1)'), null);
+  assert.equal(getSafeDisplayWebsite('   '), null);
+  assert.equal(
+    getSafeDisplayWebsite('https://www.congtyabc.com.vn/lien-he')?.label,
+    'congtyabc.com.vn'
+  );
+
+  const sample7000 = await prisma.businessGmail.findMany({
+    take: 7000,
+    select: {
+      email: true,
+      companyName: true,
+      suggestedCompany: true,
+      phone: true,
+    },
+  });
+  const pms7000 = buildPmsMarketingWorkbookFromRows(sample7000, {
+    pmsMode: 'ALL_RAW_NO_CHECK',
+    chunkSize: 7000,
+    chunkPage: 1,
+    compression: true,
+  });
+  assert.equal(pms7000.buffer.subarray(0, 2).toString('ascii'), 'PK');
+  assert.ok(
+    pms7000.buffer.length < 750 * 1024,
+    `File PMS 7000 dong nen phai < 750 KB (thuc te ${Math.round(pms7000.buffer.length / 1024)} KB)`
+  );
+  const wb7000 = XLSX.read(pms7000.buffer, { type: 'buffer' });
+  assert.deepEqual(wb7000.SheetNames, ['Danh sách Email']);
+
+  assert.equal(UI_VISIBILITY_FLAGS.showHeaderLegacyExportButtons, false);
+  assert.equal(UI_VISIBILITY_FLAGS.defaultExpandAdvancedSettings, false);
+  assert.equal(UI_VISIBILITY_FLAGS.showVerboseVerifyNoteInline, false);
+
+  const [group17SitesCount, group17EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group17SitesCount, sitesBefore);
+  assert.equal(group17EmailsCount, emailsBefore);
+
+  console.log(
+    `17. PASS: V3.0.0 (Region clean OK, HTML <a guard OK, TV247 regions=${tv247TaxV3.regions.length} no-OGOV, PMS ${pms7000.exportedRows} rows=${Math.round(pms7000.buffer.length / 1024)}KB < 750KB, DB intact ${group17SitesCount}/${group17EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 17 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

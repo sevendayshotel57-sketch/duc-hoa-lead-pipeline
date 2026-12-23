@@ -3,6 +3,7 @@ import {
   exportPmsMarketingExcelBuffer,
   generateGmailsExportBuffer,
   previewPmsMarketingExportStats,
+  resetPmsExportWatermark,
   type GmailExportFilter,
 } from '@/services/export-rollback.service';
 import { UI_CONFIG } from '@/config/ui-config';
@@ -24,6 +25,7 @@ function parseEmailType(raw: unknown): GmailExportFilter['emailType'] {
 
 function parseStatusMode(raw: unknown): GmailExportFilter['statusMode'] {
   if (
+    raw === 'ALL_INCLUDING_DEAD' ||
     raw === 'ALL_VALID' ||
     raw === 'LIVE' ||
     raw === 'CATCH_ALL_OR_MX' ||
@@ -137,6 +139,10 @@ export async function GET(request: NextRequest) {
         chunkPage: Number(sp.get('chunkPage') || 1),
         selectedIds: selectedIds.length > 0 ? selectedIds : undefined,
         fallbackName: sp.get('fallbackName') || '',
+        onlyNewSinceLastExport:
+          sp.get('onlyNewSinceLastExport') === '1' || sp.get('onlyNewSinceLastExport') === 'true',
+        markExportedWatermark:
+          sp.get('markExportedWatermark') === '1' || sp.get('markExportedWatermark') === 'true',
       },
     });
   } catch (err) {
@@ -150,6 +156,10 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const body = (await request.json()) as Record<string, unknown>;
+    if (body.action === 'RESET_PMS_WATERMARK') {
+      await resetPmsExportWatermark();
+      return NextResponse.json({ ok: true });
+    }
     const format = typeof body.format === 'string' ? body.format : 'pms_xlsx';
     const selectedIds = Array.isArray(body.selectedIds)
       ? body.selectedIds.map((v) => String(v || '').trim()).filter(Boolean)
@@ -175,6 +185,10 @@ export async function POST(request: NextRequest) {
         chunkPage: Number(body.chunkPage || 1),
         selectedIds: selectedIds && selectedIds.length > 0 ? selectedIds : undefined,
         fallbackName: typeof body.fallbackName === 'string' ? body.fallbackName : '',
+        onlyNewSinceLastExport:
+          body.onlyNewSinceLastExport === true || body.onlyNewSinceLastExport === '1',
+        markExportedWatermark:
+          body.markExportedWatermark === true || body.markExportedWatermark === '1',
       },
     });
   } catch (err) {
