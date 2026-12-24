@@ -12,7 +12,10 @@ import {
   checkHostnameDnsWithTimeout,
   clearDnsAliveCache,
   clearHostProtocolPreference,
+  computeDirectoryGateHardTimeoutMs,
+  dcdnOriginGate,
   fastFetchHtml,
+  fetchDcdnResilient,
   fetchDirectoryHtmlResilient,
   fetchHtmlSmart,
   fetchTv247Resilient,
@@ -100,6 +103,8 @@ import {
 } from '../src/lib/entity-email-guard';
 import {
   DCDN_CAT_PREFIX,
+  DCDN_DEFAULT_CATEGORIES,
+  DCDN_DEFAULT_REGIONS,
   DCDN_REGION_PREFIX,
   buildDcdnOptimizedCombos,
   checkDcdnHealth,
@@ -2546,7 +2551,54 @@ async function main() {
     true
   );
 
-  // Anti-explosion combos: 8 provinces x 8 categories + vnr500 => 8 province + 1 vnr500 = 9 combos
+  // Anti-explosion & priority ordering checks
+  dcdnOriginGate.setMode('SINGLE_MACHINE');
+  assert.equal(dcdnOriginGate.getEffectiveConcurrency(), 1, 'DCDN SINGLE_MACHINE phai concurrency=1');
+  dcdnOriginGate.setMode('MULTI_MACHINE_SAFE');
+  assert.equal(dcdnOriginGate.getEffectiveConcurrency(), 1, 'DCDN MULTI_MACHINE_SAFE phai concurrency=1');
+  dcdnOriginGate.setMode('SINGLE_MACHINE');
+
+  assert.equal(
+    computeDirectoryGateHardTimeoutMs(30000),
+    35000,
+    'gateHardTimeoutMs voi totalTimeoutMs=30000 phai dat 35000ms (khong cat som o 25000ms)'
+  );
+  assert.equal(computeDirectoryGateHardTimeoutMs(undefined), 25000);
+
+  // Full 63 provinces + toan-quoc + ALL categories => exactly 65 combos (vnr500, chung-khoan, ho-chi-minh...)
+  const dcdnAllCombos = buildDcdnOptimizedCombos({
+    regionCodes: [
+      `${DCDN_REGION_PREFIX}toan-quoc`,
+      ...DCDN_DEFAULT_REGIONS.map((r) => `${DCDN_REGION_PREFIX}${r.code}`),
+    ],
+    categoryCodes: DCDN_DEFAULT_CATEGORIES.map((c) => `${DCDN_CAT_PREFIX}${c.code}`),
+  });
+  assert.equal(
+    dcdnAllCombos.length,
+    DCDN_DEFAULT_REGIONS.length + 2,
+    `Chon toan bo tinh + nganh phai gop dung 65 combo (thuc te ${dcdnAllCombos.length})`
+  );
+  assert.equal(dcdnAllCombos[0]?.categorySlug, `${DCDN_CAT_PREFIX}vnr500`);
+  assert.equal(dcdnAllCombos[1]?.categorySlug, `${DCDN_CAT_PREFIX}chung-khoan`);
+  assert.equal(dcdnAllCombos[2]?.provinceSlug, `${DCDN_REGION_PREFIX}ho-chi-minh`);
+  assert.ok(
+    dcdnAllCombos.every((c) => c.provinceSlug !== `${DCDN_REGION_PREFIX}toan-quoc`),
+    'Khong duoc trung toan-quoc khi da co danh sach tinh cu the'
+  );
+
+  // Threshold >= 4 collapses; 2 x 2 keeps session cross-filter
+  const dcdn4x2 = buildDcdnOptimizedCombos({
+    regionCodes: ['ho-chi-minh', 'binh-duong', 'dong-nai', 'tay-ninh'].map((c) => `${DCDN_REGION_PREFIX}${c}`),
+    categoryCodes: ['dich-vu-thuong-mai-xnk', 'xay-dung-xay-lap'].map((c) => `${DCDN_CAT_PREFIX}${c}`),
+  });
+  assert.equal(dcdn4x2.length, 4, '4 tinh x 2 nganh phai tu gop ve 4 tinh');
+  const dcdn2x2 = buildDcdnOptimizedCombos({
+    regionCodes: ['ho-chi-minh', 'tay-ninh'].map((c) => `${DCDN_REGION_PREFIX}${c}`),
+    categoryCodes: ['dich-vu-thuong-mai-xnk', 'xay-dung-xay-lap'].map((c) => `${DCDN_CAT_PREFIX}${c}`),
+  });
+  assert.equal(dcdn2x2.length, 4, '2 tinh x 2 nganh giu nguyen 4 to hop session');
+
+  // 8 provinces x 8 categories + vnr500 => 8 province + 1 vnr500 = 9 combos
   const dcdnCombos = buildDcdnOptimizedCombos({
     regionCodes: Array.from({ length: 8 }, (_, i) => `${DCDN_REGION_PREFIX}tinh-${i}`),
     categoryCodes: [
@@ -2582,7 +2634,8 @@ async function main() {
   );
   assert.equal(pmsExcludeDcdnAdmin.totalEligible, 1, 'PMS export phai loai truyenthongcongnghe@gmail.com');
 
-  // Live read-only checks (strict assertion when online; graceful warning if remote IIS temporarily times out)
+  // Live read-only sequential 2-page stateless check (verify 0 HARD_TIMEOUT_CUT)
+  diagnosticLogger.clearLogs();
   const dcdnHealth = await checkDcdnHealth();
   assert.equal(dcdnHealth.source, 'DIACHIDOANHNGHIEP');
   assert.ok(
@@ -2590,14 +2643,27 @@ async function main() {
   );
   let dcdnLiveSummary = `live=${dcdnHealth.status}/${dcdnHealth.statusCode} (upstream timeout)`;
   if (dcdnHealth.status === 'ONLINE' || dcdnHealth.status === 'SLOW') {
-    const dcdnPreview = await previewDcdn({ provinceSlug: `${DCDN_REGION_PREFIX}ho-chi-minh` });
-    assert.ok(
-      dcdnPreview.items.length >= 5,
-      `DCDN preview HCM phai co >= 5 DN (thuc te ${dcdnPreview.items.length})`
+    const p1 = await fetchDcdnResilient('https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh&page=1');
+    const p2 = await fetchDcdnResilient('https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh&page=2');
+    assert.equal(p1.status, 200, `DCDN page 1 phai HTTP 200 (thuc te ${p1.status})`);
+    assert.equal(p2.status, 200, `DCDN page 2 phai HTTP 200 (thuc te ${p2.status})`);
+    const parsedP1 = parseDcdnListHtml(
+      p1.body,
+      'https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh&page=1',
+      'TP. Hồ Chí Minh',
+      'Tổng hợp'
     );
-    for (const it of dcdnPreview.items) {
+    const parsedP2 = parseDcdnListHtml(
+      p2.body,
+      'https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh&page=2',
+      'TP. Hồ Chí Minh',
+      'Tổng hợp'
+    );
+    assert.ok(parsedP1.companies.length >= 5, `Trang 1 phai >= 5 DN (thuc te ${parsedP1.companies.length})`);
+    assert.ok(parsedP2.companies.length >= 5, `Trang 2 phai >= 5 DN (thuc te ${parsedP2.companies.length})`);
+    for (const it of [...parsedP1.companies, ...parsedP2.companies]) {
       assert.ok(
-        !it.directoryGmails.some((g) => g.email.toLowerCase() === 'truyenthongcongnghe@gmail.com'),
+        !it.directEmails.some((g) => g.email.toLowerCase() === 'truyenthongcongnghe@gmail.com'),
         'Khong duoc ro ri truyenthongcongnghe@gmail.com'
       );
       assert.ok(
@@ -2605,8 +2671,13 @@ async function main() {
         'Khong duoc ro ri hotline 0915050067'
       );
     }
-    dcdnLiveSummary = `live HCM=${dcdnPreview.items.length} DN`;
+    const hardTimeoutHits = diagnosticLogger
+      .getSnapshot(50)
+      .events.filter((e) => e.source === 'DIACHIDOANHNGHIEP' && e.code === 'HARD_TIMEOUT_CUT').length;
+    assert.equal(hardTimeoutHits, 0, `Khong duoc co HARD_TIMEOUT_CUT tren DCDN (thuc te ${hardTimeoutHits})`);
+    dcdnLiveSummary = `2-page live p1=${parsedP1.companies.length}(${p1.elapsedMs}ms)/p2=${parsedP2.companies.length}(${p2.elapsedMs}ms), 0 HARD_TIMEOUT_CUT`;
   }
+  diagnosticLogger.clearLogs();
 
   const [group18SitesCount, group18EmailsCount] = await Promise.all([
     prisma.businessSite.count(),

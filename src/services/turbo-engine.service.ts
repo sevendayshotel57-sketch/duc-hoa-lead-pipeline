@@ -1495,7 +1495,12 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       if (rt.state !== 'RUNNING' || !rt.lane1.active) return;
       const nowMs = Date.now();
       for (const [, watcher] of activeComboWatchers) {
-        const thresholdMs = watcher.source === 'TRANGVANGVIETNAM' ? 65_000 : 45_000;
+        const thresholdMs =
+          watcher.source === 'DIACHIDOANHNGHIEP'
+            ? 90_000
+            : watcher.source === 'TRANGVANGVIETNAM'
+              ? 65_000
+              : 45_000;
         if (nowMs - watcher.lastActivityAtMs > thresholdMs) {
           appendTurboLog(
             rt,

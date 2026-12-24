@@ -1694,8 +1694,8 @@ export const onlineGovOriginGate: Tv247OriginGate =
 export const dcdnOriginGate: Tv247OriginGate =
   globalForTv247Gate.__dcdnOriginGate ??
   (globalForTv247Gate.__dcdnOriginGate = new Tv247OriginGate({
-    SINGLE_MACHINE: { concurrency: 3, minDelayMs: 180, maxDelayMs: 380 },
-    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 900, maxDelayMs: 1500 },
+    SINGLE_MACHINE: { concurrency: 1, minDelayMs: 450, maxDelayMs: 850 },
+    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1700 },
   }));
 
 async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2278,6 +2278,13 @@ function singleDirectoryHttpAttempt(
  * Dedicated streaming directory fetcher (pure http/https + IPv4 + TLS SNI + Z_SYNC_FLUSH zlib + 3.5MB cap).
  * Prevents false HTTP 0 caused by Undici cert checks, IPv6 hangs, Z_BUF_ERROR footers, or 220KB cutoffs.
  */
+export function computeDirectoryGateHardTimeoutMs(totalTimeoutMs?: number): number {
+  if (totalTimeoutMs !== undefined) {
+    return Math.min(45000, Math.max(totalTimeoutMs + 5000, 1500));
+  }
+  return 25000;
+}
+
 export async function fetchDirectoryHtmlResilient(
   url: string,
   options: FetchDirectoryHtmlOptions = {}
@@ -2286,10 +2293,7 @@ export async function fetchDirectoryHtmlResilient(
   const maxRetries = Math.max(0, options.maxRetries ?? 2);
   const headerTimeoutMs = options.headerTimeoutMs ?? 12000;
   const totalTimeoutMs = options.totalTimeoutMs ?? 16000;
-  const gateHardTimeoutMs =
-    options.totalTimeoutMs !== undefined
-      ? Math.min(25000, Math.max(totalTimeoutMs + 2000, 1500))
-      : 25000;
+  const gateHardTimeoutMs = computeDirectoryGateHardTimeoutMs(options.totalTimeoutMs);
   const maxBytes = options.maxBytes ?? Math.floor(3.5 * 1024 * 1024);
   const maxHops = options.maxHops ?? 6;
   const followRedirects = options.followRedirects !== false;
@@ -2382,7 +2386,9 @@ export async function fetchDirectoryHtmlResilient(
               : sourceTag === 'DCDN'
                 ? 'DIACHIDOANHNGHIEP'
                 : sourceTag;
-      if (lastResult.elapsedMs > 8000) {
+      const slowWarnThresholdMs =
+        sourceTag === 'DCDN' || metricSource === 'DIACHIDOANHNGHIEP' ? 18000 : 8000;
+      if (lastResult.elapsedMs > slowWarnThresholdMs) {
         diagnosticLogger.log({
           level: 'WARN',
           lane: 'LANE1_DIR',
@@ -2573,6 +2579,10 @@ export async function fetchDcdnResilient(
 ): Promise<Tv247ResilientResult> {
   return fetchDirectoryHtmlResilient(url, {
     ...options,
+    headerTimeoutMs: options.headerTimeoutMs ?? 24000,
+    totalTimeoutMs: options.totalTimeoutMs ?? 30000,
+    maxRetries: options.maxRetries ?? 1,
+    retryDelaysMs: options.retryDelaysMs ?? [3500],
     gate: dcdnOriginGate,
     sourceTag: 'DCDN',
   });

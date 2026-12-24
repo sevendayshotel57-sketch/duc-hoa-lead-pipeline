@@ -52,19 +52,37 @@ export interface DcdnCategoryDef {
   isSpecial?: boolean;
 }
 
+export const DCDN_PRIORITY_PROVINCE_CODES = [
+  'ho-chi-minh',
+  'binh-duong',
+  'dong-nai',
+  'tay-ninh',
+  'long-an',
+  'br-vung-tau',
+  'ha-noi',
+  'bac-ninh',
+  'hai-phong',
+  'da-nang',
+  'can-tho',
+] as const;
+
+const DCDN_PRIORITY_RANK = new Map<string, number>(
+  DCDN_PRIORITY_PROVINCE_CODES.map((code, idx) => [code, idx])
+);
+
 // Verified live province IDs from https://diachidoanhnghiep.com/ (63 provinces, priority first)
 export const DCDN_DEFAULT_REGIONS: DcdnRegionDef[] = [
-  { id: '208', code: 'tay-ninh', name: 'Tây Ninh' },
-  { id: '197', code: 'long-an', name: 'Long An' },
   { id: '90', code: 'ho-chi-minh', name: 'TP. Hồ Chí Minh' },
   { id: '171', code: 'binh-duong', name: 'Bình Dương' },
   { id: '178', code: 'dong-nai', name: 'Đồng Nai' },
-  { id: '89', code: 'ha-noi', name: 'Hà Nội' },
+  { id: '208', code: 'tay-ninh', name: 'Tây Ninh' },
+  { id: '197', code: 'long-an', name: 'Long An' },
   { id: '164', code: 'br-vung-tau', name: 'Bà Rịa - Vũng Tàu' },
-  { id: '92', code: 'da-nang', name: 'Đà Nẵng' },
-  { id: '186', code: 'hai-phong', name: 'Hải Phòng' },
-  { id: '213', code: 'can-tho', name: 'Cần Thơ' },
+  { id: '89', code: 'ha-noi', name: 'Hà Nội' },
   { id: '168', code: 'bac-ninh', name: 'Bắc Ninh' },
+  { id: '186', code: 'hai-phong', name: 'Hải Phòng' },
+  { id: '92', code: 'da-nang', name: 'Đà Nẵng' },
+  { id: '213', code: 'can-tho', name: 'Cần Thơ' },
   { id: '163', code: 'an-giang', name: 'An Giang' },
   { id: '165', code: 'bac-can', name: 'Bắc Cạn' },
   { id: '166', code: 'bac-giang', name: 'Bắc Giang' },
@@ -686,11 +704,7 @@ export async function syncDcdnTaxonomy(): Promise<{
     catMap.set(c.code, c);
   }
 
-  const res = await fetchDcdnResilient(`${DCDN_ORIGIN}/`, {
-    headerTimeoutMs: 12000,
-    totalTimeoutMs: 16000,
-    maxRetries: 1,
-  });
+  const res = await fetchDcdnResilient(`${DCDN_ORIGIN}/`);
 
   if (res.ok && res.body) {
     const $ = cheerio.load(res.body);
@@ -819,25 +833,43 @@ export interface DcdnComboPlanItem {
 
 /**
  * Prevents Cartesian explosion on diachidoanhnghiep.com:
- * - Special nationwide lists (vnr500, chung-khoan) run once independently.
- * - >= 6 provinces OR 0 or >= 6 regular categories -> direct province listing (/?diadanh=...).
- * - 1-5 provinces x 1-5 regular categories -> session-locked province + category combos.
+ * - Special nationwide lists (vnr500, chung-khoan) always run first & independently.
+ * - Drops 799/toan-quoc when specific provinces are selected.
+ * - Sorts provinces strictly by priority hubs (HCM, Binh Duong, Dong Nai, Tay Ninh, Long An, BR-VT, HN, Bac Ninh, Hai Phong, Da Nang, Can Tho).
+ * - >= 4 provinces OR 0 or >= 4 regular categories -> direct stateless province listing (/?diadanh=...).
+ * - 1-3 provinces x 1-3 regular categories -> short-lived local session-locked province + category combos.
  */
 export function buildDcdnOptimizedCombos(params: {
   regionCodes?: string[];
   categoryCodes?: string[];
 }): DcdnComboPlanItem[] {
-  const regCodes = Array.from(
+  const rawRegCodes = Array.from(
     new Set((params.regionCodes || []).filter((c) => c.startsWith(DCDN_REGION_PREFIX)))
   );
+  const specificRegCodes = rawRegCodes.filter((c) => {
+    const bare = c.replace(DCDN_REGION_PREFIX, '').toLowerCase();
+    return bare !== 'toan-quoc' && bare !== '799';
+  });
+  const regCodes = specificRegCodes.sort((a, b) => {
+    const bareA = a.replace(DCDN_REGION_PREFIX, '').toLowerCase();
+    const bareB = b.replace(DCDN_REGION_PREFIX, '').toLowerCase();
+    const ra = DCDN_PRIORITY_RANK.get(bareA) ?? 999;
+    const rb = DCDN_PRIORITY_RANK.get(bareB) ?? 999;
+    if (ra !== rb) return ra - rb;
+    return bareA.localeCompare(bareB, 'vi');
+  });
   const catCodes = Array.from(
     new Set((params.categoryCodes || []).filter((c) => c.startsWith(DCDN_CAT_PREFIX)))
   );
 
   const combos: DcdnComboPlanItem[] = [];
-  const specialCats = catCodes.filter((c) =>
-    SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase())
-  );
+  const specialCats = catCodes
+    .filter((c) => SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase()))
+    .sort((a, b) => {
+      const aVnr = a.toLowerCase().includes('vnr500') ? 0 : 1;
+      const bVnr = b.toLowerCase().includes('vnr500') ? 0 : 1;
+      return aVnr - bVnr;
+    });
   const regularCats = catCodes.filter(
     (c) => !SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase())
   );
@@ -863,7 +895,7 @@ export function buildDcdnOptimizedCombos(params: {
 
   if (regCodes.length > 0) {
     const collapseToProvinceOnly =
-      regCodes.length >= 6 || regularCats.length === 0 || regularCats.length >= 6;
+      regCodes.length >= 4 || regularCats.length === 0 || regularCats.length >= 4;
     if (collapseToProvinceOnly) {
       for (const r of regCodes) {
         const rDef = getRegionDefByCodeOrId(r);
@@ -985,8 +1017,6 @@ function buildDcdnPageUrl(params: {
 export async function checkDcdnHealth(): Promise<DirectorySourceHealthItem> {
   const startedAt = Date.now();
   const res = await fetchDcdnResilient(`${DCDN_ORIGIN}/?diadanh=90/ho-chi-minh&page=1`, {
-    headerTimeoutMs: 10000,
-    totalTimeoutMs: 12000,
     maxBytes: 160 * 1024,
     maxRetries: 0,
   });
@@ -995,12 +1025,12 @@ export async function checkDcdnHealth(): Promise<DirectorySourceHealthItem> {
   if (res.ok && res.status === 200) {
     return {
       source: 'DIACHIDOANHNGHIEP',
-      status: latencyMs > 4500 ? 'SLOW' : 'ONLINE',
+      status: latencyMs > 12000 ? 'SLOW' : 'ONLINE',
       statusCode: res.status,
       latencyMs,
       recommendation:
-        latencyMs > 4500
-          ? 'diachidoanhnghiep.com phản hồi chậm (> 4.5s), nên dùng nhịp An toàn.'
+        latencyMs > 12000
+          ? 'diachidoanhnghiep.com phản hồi chậm (> 12s), hệ thống đang chạy tuần tự 1 luồng không cookie.'
           : 'diachidoanhnghiep.com hoạt động ổn định (HTTP 200).',
     };
   }
@@ -1037,26 +1067,21 @@ export async function previewDcdn(params: {
 }> {
   const logs: string[] = [];
   const target = buildDcdnPageUrl({ ...params, page: 1 });
-  const jar = new OnlineGovCookieJar();
+  const useSession = Boolean(target.sessionProvinceUrl);
+  const localJar = useSession ? new OnlineGovCookieJar() : null;
 
-  if (target.sessionProvinceUrl) {
-    const lockRes = await fetchDcdnResilient(target.sessionProvinceUrl, {
-      headerTimeoutMs: 12000,
-      totalTimeoutMs: 15000,
-      maxRetries: 1,
-    });
-    if (lockRes.setCookies) jar.capture(lockRes.setCookies);
+  if (target.sessionProvinceUrl && localJar) {
+    const lockRes = await fetchDcdnResilient(target.sessionProvinceUrl);
+    if (lockRes.setCookies) localJar.capture(lockRes.setCookies);
     logs.push(
       formatTimeLog(`[DCDN PREVIEW] Đã khóa phiên tỉnh: ${target.regionLabel} (${target.sessionProvinceUrl}).`)
     );
   }
 
-  const res = await fetchDcdnResilient(target.url, {
-    headerTimeoutMs: 12000,
-    totalTimeoutMs: 16000,
-    maxRetries: 1,
-    cookieHeader: jar.toHeader(),
-  });
+  const res = await fetchDcdnResilient(
+    target.url,
+    localJar ? { cookieHeader: localJar.toHeader() } : {}
+  );
 
   if (!res.ok) {
     throw new Error(`Không tải được trang ${target.url} (HTTP ${res.status})`);
@@ -1142,7 +1167,6 @@ export async function streamHarvestDcdnForTurbo(params: {
   const maxPages = Math.max(1, Math.min(200, params.maxPages ?? 5));
   const incrementalFastSkip = params.incrementalFastSkip !== false;
   const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
-  const jar = new OnlineGovCookieJar();
 
   const firstTarget = buildDcdnPageUrl({
     provinceSlug: params.provinceSlug,
@@ -1151,19 +1175,32 @@ export async function streamHarvestDcdnForTurbo(params: {
     page: 1,
   });
 
-  if (firstTarget.sessionProvinceUrl) {
+  // Strictly stateless fetch for single-dimension queries (?diadanh=, ?n=, ?vnr=1, ?ck=1).
+  // Only create a short-lived local cookie jar for 1-3 province x 1-3 category cross-filters.
+  const useProvinceSession = Boolean(firstTarget.sessionProvinceUrl);
+  const localJar = useProvinceSession ? new OnlineGovCookieJar() : null;
+
+  const initLocalSession = async (): Promise<boolean> => {
+    if (!firstTarget.sessionProvinceUrl || !localJar) return false;
+    localJar.clear();
     const lockRes = await fetchDcdnResilient(firstTarget.sessionProvinceUrl, {
-      headerTimeoutMs: 12000,
-      totalTimeoutMs: 15000,
-      maxRetries: 1,
       signal: params.signal,
+      onRetryLog: params.onLog,
     });
-    if (lockRes.setCookies) jar.capture(lockRes.setCookies);
-    params.onLog?.(
-      formatTimeLog(
-        `[DCDN SESSION] Đã khóa tỉnh ${firstTarget.regionLabel} bằng cookie phiên ASP (${jar.size()} cookie).`
-      )
-    );
+    if (lockRes.ok && lockRes.setCookies) {
+      localJar.capture(lockRes.setCookies);
+      params.onLog?.(
+        formatTimeLog(
+          `[DCDN SESSION] Đã khóa phiên tỉnh ${firstTarget.regionLabel} cục bộ (${localJar.size()} cookie).`
+        )
+      );
+      return true;
+    }
+    return false;
+  };
+
+  if (useProvinceSession) {
+    await initLocalSession();
   }
 
   let pagesScanned = 0;
@@ -1172,6 +1209,7 @@ export async function streamHarvestDcdnForTurbo(params: {
   let directEmailsSaved = 0;
   let skippedOldCount = 0;
   let consecutiveZeroNewPages = 0;
+  let consecutiveTimeouts = 0;
   let discoveredMaxPage = maxPages;
 
   for (let page = 1; page <= maxPages; page += 1) {
@@ -1187,22 +1225,52 @@ export async function streamHarvestDcdnForTurbo(params: {
       page,
     });
 
-    const res = await fetchDcdnResilient(target.url, {
-      headerTimeoutMs: 12000,
-      totalTimeoutMs: 16000,
-      maxRetries: 2,
-      cookieHeader: jar.toHeader(),
+    let res = await fetchDcdnResilient(target.url, {
+      ...(useProvinceSession && localJar ? { cookieHeader: localJar.toHeader() } : {}),
       signal: params.signal,
       onRetryLog: params.onLog,
     });
-    if (res.setCookies) jar.capture(res.setCookies);
+
+    if (useProvinceSession && localJar && res.ok && res.setCookies) {
+      localJar.capture(res.setCookies);
+    }
+
+    if ((!res.ok || !res.body) && useProvinceSession && localJar && !params.signal?.aborted) {
+      params.onLog?.(
+        formatTimeLog(
+          `[DCDN SESSION RESET] Trang ${page} gặp HTTP ${res.status} -> Hủy cookie cũ, cấp phiên mới và thử lại 1 lần.`
+        )
+      );
+      const refreshed = await initLocalSession();
+      if (refreshed) {
+        res = await fetchDcdnResilient(target.url, {
+          cookieHeader: localJar.toHeader(),
+          maxRetries: 0,
+          signal: params.signal,
+          onRetryLog: params.onLog,
+        });
+      }
+    }
 
     if (!res.ok || !res.body) {
+      consecutiveTimeouts += 1;
       params.onLog?.(
-        formatTimeLog(`[DCDN HTTP ${res.status}] Dừng sớm ở trang ${page} (${target.url}).`)
+        formatTimeLog(
+          `[DCDN SKIP] Trang ${page} không phản hồi (HTTP ${res.status}${res.errorCode ? ` ${res.errorCode}` : ''}) - lần liên tiếp ${consecutiveTimeouts}/2.`
+        )
       );
-      break;
+      if (consecutiveTimeouts >= 2) {
+        params.onLog?.(
+          formatTimeLog(
+            `[DCDN EARLY EXIT] Kết thúc sớm chặng ${target.regionLabel} / ${target.categoryLabel} sau 2 lần lỗi liên tiếp để không treo luồng.`
+          )
+        );
+        break;
+      }
+      continue;
     }
+
+    consecutiveTimeouts = 0;
 
     const parsed = parseDcdnListHtml(
       res.body,
@@ -1248,11 +1316,8 @@ export async function streamHarvestDcdnForTurbo(params: {
         workingCard.directEmails.length === 0
       ) {
         const detRes = await fetchDcdnResilient(workingCard.listingUrl, {
-          headerTimeoutMs: 10000,
-          totalTimeoutMs: 13000,
-          maxRetries: 1,
-          cookieHeader: jar.toHeader(),
           signal: params.signal,
+          onRetryLog: params.onLog,
         });
         if (detRes.ok && detRes.body) {
           const det = parseDcdnDetailHtml(
