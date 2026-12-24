@@ -15,6 +15,10 @@ import {
   getOnlineGovTaxonomyGrouped,
   syncOnlineGovTaxonomy,
 } from '@/services/onlinegov.service';
+import {
+  getDcdnTaxonomyGrouped,
+  syncDcdnTaxonomy,
+} from '@/services/diachidoanhnghiep.service';
 import { UI_CONFIG } from '@/config/ui-config';
 import type { DirectorySourceId } from '@/types/tv247';
 
@@ -28,11 +32,12 @@ export async function GET(request: NextRequest) {
       | 'ALL';
 
     if (source === 'ALL') {
-      const [tv247, tvvn, cddn, ogov] = await Promise.all([
+      const [tv247, tvvn, cddn, ogov, dcdn] = await Promise.all([
         getTaxonomyGrouped(),
         getTvvnTaxonomyGrouped(),
         getCddnTaxonomyGrouped(),
         getOnlineGovTaxonomyGrouped(),
+        getDcdnTaxonomyGrouped(),
       ]);
       return NextResponse.json({
         regions: tv247.regions,
@@ -42,10 +47,14 @@ export async function GET(request: NextRequest) {
           TRANGVANGVIETNAM: tvvn,
           CONGDONGDOANHNGHIEP: cddn,
           ONLINEGOV: ogov,
+          DIACHIDOANHNGHIEP: dcdn,
         },
       });
     }
 
+    if (source === 'DIACHIDOANHNGHIEP') {
+      return NextResponse.json(await getDcdnTaxonomyGrouped());
+    }
     if (source === 'ONLINEGOV') {
       return NextResponse.json(await getOnlineGovTaxonomyGrouped());
     }
@@ -86,15 +95,20 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ...tv247, syncRes });
     }
 
+    if (source === 'DIACHIDOANHNGHIEP') {
+      const dcdn = await syncDcdnTaxonomy();
+      return NextResponse.json(dcdn);
+    }
     if (source === 'ONLINEGOV') {
       const ogov = await syncOnlineGovTaxonomy();
       return NextResponse.json(ogov);
     }
-    const [syncRes, tvvn, cddn, ogov] = await Promise.all([
+    const [syncRes, tvvn, cddn, ogov, dcdn] = await Promise.all([
       syncTaxonomyFromTrangVang247().catch(() => null),
       syncTrangVangVietNamTaxonomy(),
       syncCddnTaxonomy(),
       syncOnlineGovTaxonomy(),
+      syncDcdnTaxonomy(),
     ]);
     const tv247 = await getTaxonomyGrouped();
     return NextResponse.json({
@@ -106,6 +120,7 @@ export async function POST(request: NextRequest) {
         TRANGVANGVIETNAM: tvvn,
         CONGDONGDOANHNGHIEP: cddn,
         ONLINEGOV: ogov,
+        DIACHIDOANHNGHIEP: dcdn,
       },
     });
   } catch (err) {

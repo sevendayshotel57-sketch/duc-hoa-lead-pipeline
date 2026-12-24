@@ -2,7 +2,8 @@ export type DirectorySourceId =
   | 'TRANGVANG247'
   | 'TRANGVANGVIETNAM'
   | 'CONGDONGDOANHNGHIEP'
-  | 'ONLINEGOV';
+  | 'ONLINEGOV'
+  | 'DIACHIDOANHNGHIEP';
 
 export type EmailProviderType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
 
@@ -22,6 +23,7 @@ export type GmailFoundOriginFilter =
   | 'TVVN_DIRECT'
   | 'CDDN_AUTH_DIRECT'
   | 'ONLINEGOV_DIRECT'
+  | 'DCDN_DIRECT'
   | 'MULTI_MACHINE_IMPORT';
 
 export type EmailOriginFilter = GmailFoundOriginFilter;

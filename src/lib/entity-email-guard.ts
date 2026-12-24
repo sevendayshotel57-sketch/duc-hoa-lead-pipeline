@@ -90,11 +90,13 @@ const DIRECTORY_DOMAINS = [
   'cms.congdongdoanhnghiep.vn',
   'solutions.congdongdoanhnghiep.vn',
   'wiki.congdongdoanhnghiep.vn',
+  'diachidoanhnghiep.com',
 ];
 
 const BLOCKED_DIRECTORY_EXACT_EMAILS = new Set([
   'contact@trangvangvietnam.com',
   'cddoanhnghiepvietnam@gmail.com',
+  'truyenthongcongnghe@gmail.com',
 ]);
 
 const BLOCKED_DIRECTORY_EMAIL_DOMAINS = [
@@ -105,6 +107,7 @@ const BLOCKED_DIRECTORY_EMAIL_DOMAINS = [
   'niengiamtrangvang.com',
   'nhungtrangvang.com',
   'congdongdoanhnghiep.vn',
+  'diachidoanhnghiep.com',
   'online.gov.vn',
   'dichvucong.online.gov.vn',
   'moit.gov.vn',
@@ -939,7 +942,7 @@ export interface EntityCoherenceResult {
 
 export function isGovernmentAgencyCompanyName(companyName?: string | null): boolean {
   if (!companyName) return false;
-  return /\b(?:sở\s+công\s+thương|bộ\s+công\s+thương|ubnd|ủy\s+ban\s+nhân\s+dân|chi\s+cục|cục\s+thương\s+mại|ban\s+quản\s+lý|cơ\s+quan\s+nhà\s+nước)\b/i.test(
+  return /\b(?:sở\s+công\s+thương|bộ\s+công\s+thương|ubnd|ủy\s+ban\s+nhân\s+dân|hội\s+đồng\s+nhân\s+dân|công\s+an|chi\s+cục\s+thuế|cục\s+thuế|kho\s+bạc\s+nhà\s+nước|viện\s+kiểm\s+sát|tòa\s+án\s+nhân\s+dân|sở\s+nông\s+nghiệp|sở\s+thương\s+mại|sở\s+tài\s+nguyên|sở\s+kế\s+hoạch|sở\s+giáo\s+dục|sở\s+y\s+tế|sở\s+văn\s+hóa|trung\s+tâm\s+cntt\s+và\s+truyền\s+thông|chi\s+cục|cục\s+thương\s+mại|ban\s+quản\s+lý|cơ\s+quan\s+nhà\s+nước)\b/i.test(
     companyName
   );
 }
@@ -997,6 +1000,17 @@ export function evaluateEntityEmailCoherence(params: {
       auditBucket: 'CONFIRMED_JUNK',
       ruleCode: 'GOV_REGULATOR_EMAIL',
       reason: 'Email cơ quan quản lý nhà nước (.gov.vn) không thuộc doanh nghiệp tư nhân',
+    };
+  }
+
+  // Priority 0c: Block government/administrative agencies themselves from B2B lead pool
+  if (isGovernmentAgencyCompanyName(params.companyName)) {
+    return {
+      valid: false,
+      severity: 'HARD_MISMATCH',
+      auditBucket: 'CONFIRMED_JUNK',
+      ruleCode: 'GOV_AGENCY_ENTITY',
+      reason: 'Cơ quan hành chính / nhà nước không thuộc đối tượng doanh nghiệp B2B',
     };
   }
 
@@ -1167,7 +1181,8 @@ export function evaluateEntityEmailCoherence(params: {
     params.foundOrigin !== 'COMPANY_WEBSITE' &&
     params.foundOrigin !== 'TV247_DIRECT' &&
     params.foundOrigin !== 'TVVN_DIRECT' &&
-    params.foundOrigin !== 'CDDN_AUTH_DIRECT'
+    params.foundOrigin !== 'CDDN_AUTH_DIRECT' &&
+    params.foundOrigin !== 'DCDN_DIRECT'
   ) {
     return {
       valid: true,
@@ -1184,6 +1199,7 @@ export function evaluateEntityEmailCoherence(params: {
     params.foundOrigin === 'TV247_DIRECT' ||
     params.foundOrigin === 'TVVN_DIRECT' ||
     params.foundOrigin === 'CDDN_AUTH_DIRECT' ||
+    params.foundOrigin === 'DCDN_DIRECT' ||
     (officialDomain && params.foundOrigin === 'COMPANY_WEBSITE')
   ) {
     return {

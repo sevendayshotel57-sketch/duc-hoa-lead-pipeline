@@ -35,6 +35,7 @@ export async function POST(request: NextRequest) {
       incrementalFastSkip?: boolean;
       autoGeminiAudit?: boolean;
       deepFetchTvvnDetail?: boolean;
+      deepFetchDcdnDetail?: boolean;
       allowTvvnCfBridge?: boolean;
       tvvnFindexAutoSweep?: boolean;
       tvvnSelectedProvinces?: string[];
@@ -89,6 +90,7 @@ export async function POST(request: NextRequest) {
       incrementalFastSkip: body.incrementalFastSkip !== false,
       autoGeminiAudit: Boolean(body.autoGeminiAudit),
       deepFetchTvvnDetail: body.deepFetchTvvnDetail,
+      deepFetchDcdnDetail: Boolean(body.deepFetchDcdnDetail),
       allowTvvnCfBridge,
       tvvnFindexAutoSweep: Boolean(body.tvvnFindexAutoSweep),
       tvvnSelectedProvinces: Array.isArray(body.tvvnSelectedProvinces)

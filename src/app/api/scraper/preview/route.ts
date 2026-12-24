@@ -3,8 +3,10 @@ import { previewTrangVang247 } from '@/services/trangvang247.service';
 import { previewTrangVangVietNam } from '@/services/trangvangvietnam.service';
 import { previewCddn } from '@/services/congdongdoanhnghiep.service';
 import { previewOnlineGov } from '@/services/onlinegov.service';
+import { previewDcdn } from '@/services/diachidoanhnghiep.service';
 import {
   cddnAuthOriginGate,
+  dcdnOriginGate,
   onlineGovOriginGate,
   tv247OriginGate,
   tvvnOriginGate,
@@ -25,6 +27,7 @@ function detectSource(explicit?: DirectorySourceId, directUrl?: string): Directo
       return 'TRANGVANGVIETNAM';
     }
     if (lower.includes('congdongdoanhnghiep.vn')) return 'CONGDONGDOANHNGHIEP';
+    if (lower.includes('diachidoanhnghiep.com')) return 'DIACHIDOANHNGHIEP';
     if (lower.includes('trangvang247.com')) return 'TRANGVANG247';
   }
   return explicit ?? null;
@@ -48,6 +51,7 @@ export async function POST(request: NextRequest) {
       tvvnOriginGate.setMode(body.tv247PaceMode);
       cddnAuthOriginGate.setMode(body.tv247PaceMode);
       onlineGovOriginGate.setMode(body.tv247PaceMode);
+      dcdnOriginGate.setMode(body.tv247PaceMode);
     }
 
     const activeSource = detectSource(body.source, body.directUrl?.trim());
@@ -61,6 +65,15 @@ export async function POST(request: NextRequest) {
     const allowTvvnCfBridge = body.allowTvvnCfBridge !== false;
     if (body.useChrome9222 !== true && !(activeSource === 'TRANGVANGVIETNAM' && allowTvvnCfBridge)) {
       await closeTempChrome9222IfRunning().catch(() => {});
+    }
+
+    if (activeSource === 'DIACHIDOANHNGHIEP') {
+      const result = await previewDcdn({
+        provinceSlug: body.provinceSlug?.trim() || undefined,
+        categorySlug: body.categorySlug?.trim() || undefined,
+        directUrl: body.directUrl?.trim() || undefined,
+      });
+      return NextResponse.json(result);
     }
 
     if (activeSource === 'ONLINEGOV') {

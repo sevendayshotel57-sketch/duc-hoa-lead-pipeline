@@ -32,6 +32,7 @@ import {
 } from '../src/lib/chrome-temp-9222';
 import {
   createEmptyKnownEntityMemoryIndex,
+  extractDcdnListingId,
   shouldSkipTvvnDetailFetch,
 } from '../src/lib/known-entity-index';
 import { TURBO_SPEED_PROFILES, UI_VISIBILITY_FLAGS } from '../src/config/ui-config';
@@ -93,9 +94,21 @@ import {
 } from '../src/services/export-rollback.service';
 import {
   evaluateEntityEmailCoherence,
+  isGovernmentAgencyCompanyName,
   isHijackedOrParkedWebsite,
   sanitizeOfficialCompanyWebsite,
 } from '../src/lib/entity-email-guard';
+import {
+  DCDN_CAT_PREFIX,
+  DCDN_REGION_PREFIX,
+  buildDcdnOptimizedCombos,
+  checkDcdnHealth,
+  cleanDcdnPhone,
+  normalizeDcdnListingUrl,
+  parseDcdnDetailHtml,
+  parseDcdnListHtml,
+  previewDcdn,
+} from '../src/services/diachidoanhnghiep.service';
 import {
   commitMultiMachineImport,
   previewMultiMachineImport,
@@ -2384,7 +2397,229 @@ async function main() {
     `17. PASS: V3.0.0 (Region clean OK, HTML <a guard OK, TV247 regions=${tv247TaxV3.regions.length} no-OGOV, PMS ${pms7000.exportedRows} rows=${Math.round(pms7000.buffer.length / 1024)}KB < 750KB, DB intact ${group17SitesCount}/${group17EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 17 NHOM NGHIEM THU DA DAT 100% ===');
+  // 18. DIACHIDOANHNGHIEP (5th parallel B2B directory source)
+  assert.equal(
+    normalizeDcdnListingUrl('/m/?x=21214/du-lich-resort/cong-ty-viet-du&nbsp;'),
+    'https://diachidoanhnghiep.com/?x=21214/du-lich-resort/cong-ty-viet-du'
+  );
+  assert.equal(cleanDcdnPhone('0915.050.067'), null);
+  assert.equal(cleanDcdnPhone('0915 050 067 / 028-38448358'), '028-38448358');
+
+  const dcdnSampleHtml = `<html><body>
+    <div>Đăng ký Doanh nghiệp vào Danh bạ 0915.050.067 - Email: truyenthongcongnghe@gmail.com</div>
+    <table><tbody><tr>
+      <td><a href="?x=30001/dich-vu/cong-ty-tnhh-ad-company">Logo</a></td>
+      <td><table><tbody>
+        <tr><td><a class="dento" href="?x=30001/dich-vu/cong-ty-tnhh-ad-company&nbsp;">Công ty TNHH AD Company</a></td></tr>
+        <tr><td class="textbody">Địa chỉ: 123 Nguyễn Huệ, TP.HCM</td></tr>
+        <tr><td class="textbody">Email: tdnguyenminh@ gmail.com Đại diện: Nguyễn Minh</td></tr>
+        <tr><td class="textbody">Điện thoại: 0915.050.067 / 0909123456</td></tr>
+        <tr><td class="textbody">Website: adcompany.com.vn</td></tr>
+      </tbody></table></td>
+    </tr></tbody></table>
+    <table><tbody><tr>
+      <td><table><tbody>
+        <tr><td><a class="dento" href="?x=30002/co-quan/cong-an-tinh-long-an">Công an Tỉnh Long An</a></td></tr>
+        <tr><td class="textbody">Email: congan@longan.gov.vn</td></tr>
+      </tbody></table></td>
+    </tr></tbody></table>
+    <table><tbody><tr>
+      <td><table><tbody>
+        <tr><td><a class="dento" href="?x=30003/co-quan/chi-cuc-thue-huyen-duc-hoa">Chi cục Thuế Huyện Đức Hòa</a></td></tr>
+        <tr><td class="textbody">Email: thue@example.vn</td></tr>
+      </tbody></table></td>
+    </tr></tbody></table>
+    <table><tbody><tr>
+      <td><table><tbody>
+        <tr><td><a class="dento" href="?x=30004/co-quan/so-nong-nghiep-tinh">Sở Nông nghiệp và PTNT</a></td></tr>
+        <tr><td class="textbody">Email: snn@example.vn</td></tr>
+      </tbody></table></td>
+    </tr></tbody></table>
+    <table><tbody><tr>
+      <td><table><tbody>
+        <tr><td><a class="dento" href="?x=30005/xay-dung/cong-ty-san-admin">Công ty Sàn Admin</a></td></tr>
+        <tr><td class="textbody">Email: truyenthongcongnghe@gmail.com</td></tr>
+        <tr><td class="textbody">Website: diachidoanhnghiep.com</td></tr>
+      </tbody></table></td>
+    </tr></tbody></table>
+    <a href="?diadanh=90/ho-chi-minh&page=2">2</a>
+    <a href="?diadanh=90/ho-chi-minh&page=5">5</a>
+  </body></html>`;
+
+  const parsedDcdnList = parseDcdnListHtml(
+    dcdnSampleHtml,
+    'https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh&page=1',
+    'TP. Hồ Chí Minh',
+    'Tổng hợp'
+  );
+  assert.equal(parsedDcdnList.maxPage, 5);
+  assert.equal(parsedDcdnList.hasNextPage, true);
+  assert.equal(parsedDcdnList.companies.length, 2, 'Phai loai bo 3 co quan hanh chinh/nha nuoc');
+  const adCo = parsedDcdnList.companies[0];
+  assert.equal(adCo.listingUrl, 'https://diachidoanhnghiep.com/?x=30001/dich-vu/cong-ty-tnhh-ad-company');
+  assert.equal(adCo.cleanDomain, 'adcompany.com.vn');
+  assert.equal(adCo.websiteUrl, 'https://adcompany.com.vn/');
+  assert.equal(adCo.phone, '0909123456');
+  assert.equal(adCo.directEmails[0]?.email, 'tdnguyenminh@gmail.com');
+  const adminCo = parsedDcdnList.companies[1];
+  assert.equal(adminCo.directEmails.length, 0, 'Phai chan truyenthongcongnghe@gmail.com');
+  assert.equal(adminCo.cleanDomain, null, 'Phai chan website diachidoanhnghiep.com');
+
+  const dcdnDetailHtml = `<html><body>
+    <div>0915.050.067 - Email: truyenthongcongnghe@gmail.com</div>
+    <table><tbody>
+      <tr><td class="tieude">Công ty TNHH Du lịch Việt Du</td></tr>
+      <tr><td class="textbody">ĐC: 52/2 Út Tịch, TP.HCM</td></tr>
+      <tr><td class="textbody">Email: sales@dulichvietdu.com</td></tr>
+      <tr><td class="textbody">Điện thoại: 0915.050.067 / 0903123456</td></tr>
+      <tr><td class="textbody">Website: http://dulichvietdu.com.vn</td></tr>
+    </tbody></table>
+  </body></html>`;
+  const parsedDcdnDet = parseDcdnDetailHtml(
+    dcdnDetailHtml,
+    'https://diachidoanhnghiep.com/?x=21214/du-lich/viet-du'
+  );
+  assert.equal(parsedDcdnDet.companyName, 'Công ty TNHH Du lịch Việt Du');
+  assert.equal(parsedDcdnDet.phone, '0903123456');
+  assert.equal(parsedDcdnDet.cleanDomain, 'dulichvietdu.com.vn');
+  assert.equal(parsedDcdnDet.directEmails[0]?.email, 'sales@dulichvietdu.com');
+
+  // Guard checks
+  assert.equal(isGovernmentAgencyCompanyName('Công an Tỉnh Long An'), true);
+  assert.equal(isGovernmentAgencyCompanyName('Chi cục Thuế Huyện Đức Hòa'), true);
+  assert.equal(isGovernmentAgencyCompanyName('Sở Nông nghiệp'), true);
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'info@congtyabc.vn',
+      emailType: 'CORPORATE',
+      emailDomain: 'congtyabc.vn',
+      companyName: 'Công an Tỉnh Long An',
+      foundOrigin: 'DCDN_DIRECT',
+    }).ruleCode,
+    'GOV_AGENCY_ENTITY'
+  );
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'truyenthongcongnghe@gmail.com',
+      emailType: 'GMAIL',
+      emailDomain: 'gmail.com',
+      companyName: 'Công ty ABC',
+      foundOrigin: 'DCDN_DIRECT',
+    }).auditBucket,
+    'CONFIRMED_JUNK'
+  );
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'admin@diachidoanhnghiep.com',
+      emailType: 'CORPORATE',
+      emailDomain: 'diachidoanhnghiep.com',
+      companyName: 'Công ty ABC',
+      foundOrigin: 'DCDN_DIRECT',
+    }).auditBucket,
+    'CONFIRMED_JUNK'
+  );
+  assert.equal(
+    evaluateEntityEmailCoherence({
+      email: 'contact.minh@gmail.com',
+      emailType: 'GMAIL',
+      emailDomain: 'gmail.com',
+      companyName: 'Công ty TNHH Minh Phát',
+      foundOrigin: 'DCDN_DIRECT',
+    }).auditBucket,
+    'LOCAL_MATCH_OK'
+  );
+
+  // RAM index DCDN listing ID 0ms skip
+  assert.equal(
+    extractDcdnListingId('https://diachidoanhnghiep.com/m/?x=21214/du-lich/viet-du'),
+    '21214'
+  );
+  const dcdnMemIdx = createEmptyKnownEntityMemoryIndex();
+  dcdnMemIdx.registerSite({
+    id: 'dcdn-1',
+    dedupeKey: 'dulichvietdu.com.vn',
+    cleanDomain: 'dulichvietdu.com.vn',
+    listingUrl: 'https://diachidoanhnghiep.com/?x=21214/du-lich/viet-du',
+  });
+  assert.equal(
+    dcdnMemIdx.hasDcdnListingId('https://diachidoanhnghiep.com/m/?x=21214/other'),
+    true
+  );
+
+  // Anti-explosion combos: 8 provinces x 8 categories + vnr500 => 8 province + 1 vnr500 = 9 combos
+  const dcdnCombos = buildDcdnOptimizedCombos({
+    regionCodes: Array.from({ length: 8 }, (_, i) => `${DCDN_REGION_PREFIX}tinh-${i}`),
+    categoryCodes: [
+      `${DCDN_CAT_PREFIX}vnr500`,
+      ...Array.from({ length: 8 }, (_, i) => `${DCDN_CAT_PREFIX}cat-${i}`),
+    ],
+  });
+  assert.equal(dcdnCombos.length, 9, `DCDN anti-explosion phai con 9 combo (thuc te ${dcdnCombos.length})`);
+
+  assert.equal(
+    detectDirectUrlSource('https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh'),
+    'DIACHIDOANHNGHIEP'
+  );
+  const dcdnIsolated = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['DIACHIDOANHNGHIEP'],
+    regionCodes: [`${DCDN_REGION_PREFIX}ho-chi-minh`],
+    categoryCodes: [`${DCDN_CAT_PREFIX}vnr500`],
+  });
+  assert.ok(dcdnIsolated.combos.every((c) => c.source === 'DIACHIDOANHNGHIEP'));
+
+  assert.ok(
+    tv247TaxV3.regions.every((r) => !r.code.startsWith('DCDN_')),
+    'TV247 getTaxonomyGrouped() phai loai tru DCDN_'
+  );
+
+  const pmsExcludeDcdnAdmin = buildPmsMarketingWorkbookFromRows(
+    [
+      { email: 'truyenthongcongnghe@gmail.com', companyName: 'DCDN Admin', phone: '0915050067' },
+      { email: 'sales@dulichvietdu.com', companyName: 'Du lịch Việt Du', phone: '0903123456' },
+    ],
+    { pmsMode: 'ALL_RAW_NO_CHECK' }
+  );
+  assert.equal(pmsExcludeDcdnAdmin.totalEligible, 1, 'PMS export phai loai truyenthongcongnghe@gmail.com');
+
+  // Live read-only checks (strict assertion when online; graceful warning if remote IIS temporarily times out)
+  const dcdnHealth = await checkDcdnHealth();
+  assert.equal(dcdnHealth.source, 'DIACHIDOANHNGHIEP');
+  assert.ok(
+    ['ONLINE', 'SLOW', 'UPSTREAM_502', 'CLOUDFLARE_BLOCKED', 'OFFLINE'].includes(dcdnHealth.status)
+  );
+  let dcdnLiveSummary = `live=${dcdnHealth.status}/${dcdnHealth.statusCode} (upstream timeout)`;
+  if (dcdnHealth.status === 'ONLINE' || dcdnHealth.status === 'SLOW') {
+    const dcdnPreview = await previewDcdn({ provinceSlug: `${DCDN_REGION_PREFIX}ho-chi-minh` });
+    assert.ok(
+      dcdnPreview.items.length >= 5,
+      `DCDN preview HCM phai co >= 5 DN (thuc te ${dcdnPreview.items.length})`
+    );
+    for (const it of dcdnPreview.items) {
+      assert.ok(
+        !it.directoryGmails.some((g) => g.email.toLowerCase() === 'truyenthongcongnghe@gmail.com'),
+        'Khong duoc ro ri truyenthongcongnghe@gmail.com'
+      );
+      assert.ok(
+        !(it.phone || '').replace(/\D/g, '').includes('0915050067'),
+        'Khong duoc ro ri hotline 0915050067'
+      );
+    }
+    dcdnLiveSummary = `live HCM=${dcdnPreview.items.length} DN`;
+  }
+
+  const [group18SitesCount, group18EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group18SitesCount, sitesBefore);
+  assert.equal(group18EmailsCount, emailsBefore);
+
+  console.log(
+    `18. PASS: DIACHIDOANHNGHIEP (health=${dcdnHealth.status}/${dcdnHealth.statusCode}, ${dcdnLiveSummary}, 0 admin/gov leak, anti-explosion=9 combos, RAM ID skip OK, PMS exclude OK, DB intact ${group18SitesCount}/${group18EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 18 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

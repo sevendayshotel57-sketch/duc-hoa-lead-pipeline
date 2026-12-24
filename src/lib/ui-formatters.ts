@@ -16,7 +16,7 @@ function normalizeRegionDedupeKey(cleanName: string, rawCode?: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[đĐ]/g, 'd')
     .toLowerCase()
-    .replace(/^(?:tvvn|cddn|ogov)_region_/i, '')
+    .replace(/^(?:tvvn|cddn|ogov|dcdn)_region_/i, '')
     .replace(/^tp\.?\s*/i, '')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
@@ -80,7 +80,7 @@ export function formatCleanRegionDisplay(
 
   if (!work && rawCode) {
     work = rawCode
-      .replace(/^(?:TVVN|CDDN|OGOV)_REGION_/i, '')
+      .replace(/^(?:TVVN|CDDN|OGOV|DCDN)_REGION_/i, '')
       .replace(/-/g, ' ')
       .trim();
   }

@@ -32,6 +32,7 @@ const AGENCY_OR_JUNK_PREFIXES = [
 
 const IGNORED_WORK_EMAIL_DOMAINS = [
   'trangvang247.com',
+  'diachidoanhnghiep.com',
   'example.com',
   'domain.com',
   'yourdomain.com',

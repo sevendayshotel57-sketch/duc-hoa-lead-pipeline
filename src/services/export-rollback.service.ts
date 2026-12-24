@@ -419,6 +419,7 @@ const PMS_EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
 const PMS_EXCLUDED_DIRECTORY_EMAILS = new Set([
   'contact@trangvangvietnam.com',
   'cddoanhnghiepvietnam@gmail.com',
+  'truyenthongcongnghe@gmail.com',
 ]);
 const PMS_MOBILE_REGEX = /^0(?:3|5|7|8|9)\d{8}$/;
 const PMS_HOTLINE_REGEX = /^1[89]00\d{4,6}$/;

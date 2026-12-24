@@ -74,6 +74,8 @@ export function DirectoryHarvestTab({
 
   // Source-specific options
   const [deepFetchTvvnDetail, setDeepFetchTvvnDetail] = useState(true);
+  const [deepFetchDcdnDetail, setDeepFetchDcdnDetail] = useState(false);
+  const [dcdnSyncingNative, setDcdnSyncingNative] = useState(false);
   const [cddnScanSitemap, setCddnScanSitemap] = useState(false);
   const [cddnGmailOnlyUnlock, setCddnGmailOnlyUnlock] = useState(false);
 
@@ -407,6 +409,18 @@ export function DirectoryHarvestTab({
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
     } finally {
       setCddnSyncingNative(false);
+    }
+  };
+
+  const handleSyncDcdnNative = async () => {
+    setDcdnSyncingNative(true);
+    try {
+      await onSyncTaxonomy('DIACHIDOANHNGHIEP');
+      onNotify('success', 'Đã đồng bộ danh sách tỉnh và ngành thương mại từ diachidoanhnghiep.com.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setDcdnSyncingNative(false);
     }
   };
 
@@ -761,7 +775,8 @@ export function DirectoryHarvestTab({
         (ogovMode === 'INDEX_TIMKIEM_ALL' || ogovMode === 'INDEX_TIMKIEM_SEARCH')) ||
       (selectedSources.includes('TRANGVANGVIETNAM') &&
         (tvvnFindexAutoSweep || tvvnIncludePsearchEmail)) ||
-      selectedSources.includes('CONGDONGDOANHNGHIEP');
+      selectedSources.includes('CONGDONGDOANHNGHIEP') ||
+      selectedSources.includes('DIACHIDOANHNGHIEP');
 
     if (
       directUrls.length === 0 &&
@@ -818,6 +833,7 @@ export function DirectoryHarvestTab({
           incrementalFastSkip,
           autoGeminiAudit,
           deepFetchTvvnDetail,
+          deepFetchDcdnDetail,
           allowTvvnCfBridge: true,
           tvvnFindexAutoSweep,
           tvvnSelectedProvinces:
@@ -1107,7 +1123,7 @@ export function DirectoryHarvestTab({
                 </div>
 
                 {turboStatus.lane1BySource && turboStatus.lane1BySource.length > 0 && (
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
                     {turboStatus.lane1BySource.map((sp) => (
                       <div
                         key={sp.source}
@@ -1184,9 +1200,9 @@ export function DirectoryHarvestTab({
         )}
       </section>
 
-      {/* BLOCK 1: 4 Equal Source Bento Cards + Thin Session Strip */}
+      {/* BLOCK 1: 5 Equal Source Bento Cards + Thin Session Strip */}
       <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {UI_CONFIG.harvest.sources.items.map((src) => {
             const srcId = src.id as DirectorySourceId;
             const isChecked = selectedSources.includes(srcId);
@@ -1860,9 +1876,35 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
+        {/* DCDN Native Summary Strip */}
+        {activeViewSource === 'DIACHIDOANHNGHIEP' && (
+          <div className="mb-3 flex flex-col gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-[#64748B]">
+              <strong className="text-[#0F172A]">
+                {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.title}
+              </strong>{' '}
+              — {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.antiExplosionNote}
+            </span>
+            <button
+              type="button"
+              disabled={dcdnSyncingNative || running}
+              onClick={() => void handleSyncDcdnNative()}
+              className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-3.5 w-3.5 ${dcdnSyncingNative ? 'animate-spin' : ''}`} />
+              <span>
+                {dcdnSyncingNative
+                  ? UI_CONFIG.harvest.sources.nativeCatalog.dcdn.syncingBtn
+                  : UI_CONFIG.harvest.sources.nativeCatalog.dcdn.syncBtn}
+              </span>
+            </button>
+          </div>
+        )}
+
         {/* Clean Dual Selector: Regions (Deduplicated + Clean Name) & Categories */}
         {(activeViewSource === 'TRANGVANG247' ||
           activeViewSource === 'CONGDONGDOANHNGHIEP' ||
+          activeViewSource === 'DIACHIDOANHNGHIEP' ||
           (activeViewSource === 'ONLINEGOV' && ogovMode === 'PROVINCE_PORTAL') ||
           (activeViewSource === 'TRANGVANGVIETNAM' && tvvnProvinceScopeMode === 'BY_PROVINCE')) && (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -2173,6 +2215,16 @@ export function DirectoryHarvestTab({
                   className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
                 />
                 <span>{UI_CONFIG.harvest.sources.tvvnDeepDetailLabel}</span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={deepFetchDcdnDetail}
+                  disabled={running}
+                  onChange={(e) => setDeepFetchDcdnDetail(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
+                />
+                <span>{UI_CONFIG.harvest.sources.dcdnDeepDetailLabel}</span>
               </label>
               <label className="flex cursor-pointer items-start gap-2">
                 <input

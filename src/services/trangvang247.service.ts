@@ -339,6 +339,7 @@ export async function getTaxonomyGrouped() {
         { code: { startsWith: 'TVVN_' } },
         { code: { startsWith: 'CDDN_' } },
         { code: { startsWith: 'OGOV_' } },
+        { code: { startsWith: 'DCDN_' } },
       ],
     },
   });
@@ -350,6 +351,7 @@ export async function getTaxonomyGrouped() {
           { code: { startsWith: 'TVVN_' } },
           { code: { startsWith: 'CDDN_' } },
           { code: { startsWith: 'OGOV_' } },
+          { code: { startsWith: 'DCDN_' } },
         ],
       },
     });

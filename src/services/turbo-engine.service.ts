@@ -3,6 +3,7 @@ import {
   DynamicWorkerQueue,
   cddnAuthOriginGate,
   clearDnsAliveCache,
+  dcdnOriginGate,
   formatTimeLog,
   onlineGovOriginGate,
   requestGlobalStop,
@@ -49,6 +50,13 @@ import {
   streamHarvestCddnForTurbo,
 } from '@/services/congdongdoanhnghiep.service';
 import {
+  DCDN_CAT_PREFIX,
+  DCDN_DEFAULT_REGIONS,
+  DCDN_REGION_PREFIX,
+  buildDcdnOptimizedCombos,
+  streamHarvestDcdnForTurbo,
+} from '@/services/diachidoanhnghiep.service';
+import {
   closeTempChrome9222IfRunning,
   isTvvnBridgeOpen,
   shouldCloseChrome9222OnStart,
@@ -81,6 +89,7 @@ export interface TurboStartInput {
   incrementalFastSkip?: boolean;
   autoGeminiAudit?: boolean;
   deepFetchTvvnDetail?: boolean;
+  deepFetchDcdnDetail?: boolean;
   allowTvvnCfBridge?: boolean;
   tvvnFindexAutoSweep?: boolean;
   tvvnSelectedProvinces?: string[];
@@ -123,6 +132,7 @@ export function detectDirectUrlSource(rawUrl: string): DirectorySourceId {
     return 'TRANGVANGVIETNAM';
   }
   if (lower.includes('congdongdoanhnghiep.vn')) return 'CONGDONGDOANHNGHIEP';
+  if (lower.includes('diachidoanhnghiep.com')) return 'DIACHIDOANHNGHIEP';
   return 'TRANGVANG247';
 }
 
@@ -131,6 +141,7 @@ const TVVN_GLOBAL_CATEGORIES = new Set<string>([`${TVVN_CAT_PREFIX}psearch-email
 const CROSS_SOURCE_PROVINCE_ALIASES: Record<string, string> = {
   'tp-ho-chi-minh': 'ho-chi-minh',
   tphcm: 'ho-chi-minh',
+  'br-vung-tau': 'ba-ria-vung-tau',
   'bac-kan-thai-nguyen': 'thai-nguyen',
   'ha-giang-tuyen-quang': 'tuyen-quang',
   'thua-thien-hue': 'hue',
@@ -142,7 +153,8 @@ function normalizeCrossSourceProvinceKey(rawCode: string): string {
     .toLowerCase()
     .replace(/^tvvn_region_/i, '')
     .replace(/^cddn_region_/i, '')
-    .replace(/^ogov_region_/i, '');
+    .replace(/^ogov_region_/i, '')
+    .replace(/^dcdn_region_/i, '');
   return CROSS_SOURCE_PROVINCE_ALIASES[bare] || bare;
 }
 
@@ -229,10 +241,36 @@ export function mapSelectedProvincesAcrossSources(
     return Array.from(out);
   }
 
+  if (targetSource === 'DIACHIDOANHNGHIEP') {
+    if (cleaned.length >= 30) {
+      return DCDN_DEFAULT_REGIONS.map((r) => `${DCDN_REGION_PREFIX}${r.code}`);
+    }
+    const out = new Set<string>();
+    for (const raw of cleaned) {
+      if (raw.startsWith(DCDN_REGION_PREFIX)) {
+        out.add(raw);
+        continue;
+      }
+      const norm = normalizeCrossSourceProvinceKey(raw);
+      const matched = DCDN_DEFAULT_REGIONS.find(
+        (r) => r.code === norm || normalizeCrossSourceProvinceKey(r.code) === norm
+      );
+      if (matched) {
+        out.add(`${DCDN_REGION_PREFIX}${matched.code}`);
+      }
+    }
+    return Array.from(out);
+  }
+
   // TRANGVANG247
   const tv247Out = new Set<string>();
   for (const raw of cleaned) {
-    if (!raw.startsWith(TVVN_REGION_PREFIX) && !raw.startsWith(CDDN_REGION_PREFIX)) {
+    if (
+      !raw.startsWith(TVVN_REGION_PREFIX) &&
+      !raw.startsWith(CDDN_REGION_PREFIX) &&
+      !raw.startsWith(OGOV_REGION_PREFIX) &&
+      !raw.startsWith(DCDN_REGION_PREFIX)
+    ) {
       tv247Out.add(raw);
       continue;
     }
@@ -296,6 +334,7 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
   const tvvnCombos: TurboComboTask[] = [];
   const tv247Combos: TurboComboTask[] = [];
   const ogovCombos: TurboComboTask[] = [];
+  const dcdnCombos: TurboComboTask[] = [];
   const cddnCombos: TurboComboTask[] = [];
 
   for (const src of explicitSources) {
@@ -367,7 +406,8 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
         (r) =>
           !r.startsWith(TVVN_REGION_PREFIX) &&
           !r.startsWith(CDDN_REGION_PREFIX) &&
-          !r.startsWith(OGOV_REGION_PREFIX)
+          !r.startsWith(OGOV_REGION_PREFIX) &&
+          !r.startsWith(DCDN_REGION_PREFIX)
       );
       if (srcRegions.length === 0 && regions.length > 0) {
         srcRegions = mapSelectedProvincesAcrossSources(regions, 'TRANGVANG247');
@@ -376,7 +416,8 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
         (c) =>
           !c.startsWith(TVVN_CAT_PREFIX) &&
           !c.startsWith(CDDN_CAT_PREFIX) &&
-          !c.startsWith(OGOV_CAT_PREFIX)
+          !c.startsWith(OGOV_CAT_PREFIX) &&
+          !c.startsWith(DCDN_CAT_PREFIX)
       );
       const sortedRegions = sortTv247PriorityRegions(srcRegions);
       const regList = sortedRegions.length > 0 ? sortedRegions : [undefined];
@@ -523,6 +564,27 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       continue;
     }
 
+    if (src === 'DIACHIDOANHNGHIEP') {
+      let srcRegions = regions.filter((r) => r.startsWith(DCDN_REGION_PREFIX));
+      if (srcRegions.length === 0 && regions.length > 0) {
+        srcRegions = mapSelectedProvincesAcrossSources(regions, 'DIACHIDOANHNGHIEP');
+      }
+      const srcCats = categories.filter((c) => c.startsWith(DCDN_CAT_PREFIX));
+      const optDcdn = buildDcdnOptimizedCombos({
+        regionCodes: srcRegions,
+        categoryCodes: srcCats,
+      });
+      for (const item of optDcdn) {
+        dcdnCombos.push({
+          source: 'DIACHIDOANHNGHIEP',
+          provinceSlug: item.provinceSlug,
+          categorySlug: item.categorySlug,
+          label: item.label,
+        });
+      }
+      continue;
+    }
+
     if (src === 'CONGDONGDOANHNGHIEP') {
       const hasExplicitCddnRegions = regions.some((r) => r.startsWith(CDDN_REGION_PREFIX));
       const effectiveCddnRegions =
@@ -547,8 +609,13 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
   }
 
-  // Interleave high-yield sources (ONLINEGOV + TVVN + TV247) and VBC 3:1 Round-Robin
-  const highYieldCombos: TurboComboTask[] = [...ogovCombos, ...tvvnCombos, ...tv247Combos];
+  // Interleave high-yield sources (ONLINEGOV + DCDN + TVVN + TV247) and VBC 3:1 Round-Robin
+  const highYieldCombos: TurboComboTask[] = [
+    ...ogovCombos,
+    ...dcdnCombos,
+    ...tvvnCombos,
+    ...tv247Combos,
+  ];
   const combos: TurboComboTask[] = [];
   let hyIdx = 0;
   let cddnIdx = 0;
@@ -997,6 +1064,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   tv247OriginGate.setMode(tv247PaceMode);
   tvvnOriginGate.setMode(tv247PaceMode);
   cddnAuthOriginGate.setMode(tv247PaceMode);
+  dcdnOriginGate.setMode(tv247PaceMode);
   const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
   const earlyExitOnEmail = input.earlyExitOnEmail !== false;
   const contactFirstCrawl = input.contactFirstCrawl !== false;
@@ -1628,6 +1696,39 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                     `[LÀN 1 XONG] ${combo.label}: ${resTvvn.pagesScanned} trang, +${resTvvn.companiesSaved} DN mới, bỏ qua cũ ${resTvvn.skippedOldCount}, +${resTvvn.websitesQueued} Web sang Làn 2, +${resTvvn.directGmailsSaved} Email trực tiếp.`
                   )
                 );
+              } else if (combo.source === 'DIACHIDOANHNGHIEP') {
+                const resDcdn = await streamHarvestDcdnForTurbo({
+                  batchId,
+                  provinceSlug: combo.provinceSlug,
+                  categorySlug: combo.categorySlug,
+                  directUrl: combo.directUrl,
+                  maxPages,
+                  deepFetchDetail: Boolean(input.deepFetchDcdnDetail),
+                  incrementalFastSkip,
+                  knownIndex,
+                  tv247PaceMode,
+                  signal: comboController.signal,
+                  isPaused: isPausedFn,
+                  onLog: (line) => {
+                    touchActivity();
+                    appendTurboLog(rt, line);
+                  },
+                  onPageDone: ({ page, totalPages, pageCompaniesSaved, pageSkippedOld }) => {
+                    handlePageDone(
+                      `${combo.label} (Trang ${page}/${totalPages})`,
+                      pageCompaniesSaved,
+                      pageSkippedOld
+                    );
+                  },
+                  onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
+                  onDirectEmailsSaved: pushDirectEmailsToLane3,
+                });
+                appendTurboLog(
+                  rt,
+                  formatTimeLog(
+                    `[LÀN 1 XONG] ${combo.label}: ${resDcdn.pagesScanned} trang, +${resDcdn.companiesSaved} DN mới, bỏ qua cũ ${resDcdn.skippedOldCount}, +${resDcdn.websitesQueued} Web sang Làn 2, +${resDcdn.directEmailsSaved} Email trực tiếp.`
+                  )
+                );
               } else if (combo.source === 'CONGDONGDOANHNGHIEP') {
                 const resCddn = await streamHarvestCddnForTurbo({
                   batchId,
@@ -1732,6 +1833,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
               TRANGVANGVIETNAM: 1,
               CONGDONGDOANHNGHIEP: 1,
               ONLINEGOV: 1,
+              DIACHIDOANHNGHIEP: 1,
             },
             signal: controller.signal,
           }

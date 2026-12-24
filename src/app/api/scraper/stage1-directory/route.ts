@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import {
+  dcdnOriginGate,
   onlineGovOriginGate,
   resetGlobalStop,
   tv247OriginGate,
@@ -39,6 +40,7 @@ export async function POST(request: NextRequest) {
     if (body.tv247PaceMode === 'MULTI_MACHINE_SAFE' || body.tv247PaceMode === 'SINGLE_MACHINE') {
       tv247OriginGate.setMode(body.tv247PaceMode);
       onlineGovOriginGate.setMode(body.tv247PaceMode);
+      dcdnOriginGate.setMode(body.tv247PaceMode);
     }
 
     if (body.useChrome9222 !== true) {

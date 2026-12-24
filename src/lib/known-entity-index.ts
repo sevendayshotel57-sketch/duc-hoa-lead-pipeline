@@ -1,10 +1,17 @@
 import { prisma } from '@/lib/prisma';
 
 const TVVN_LISTING_ID_RE = /\/(?:listings|lgs)\/(\d+)\//i;
+const DCDN_LISTING_ID_RE = /diachidoanhnghiep\.com\/(?:m\/)?\?(?:[^#]*&)?x=(\d+)/i;
 
 export function extractTvvnListingId(url: string | null | undefined): string | null {
   if (!url) return null;
   const match = url.match(TVVN_LISTING_ID_RE);
+  return match?.[1] || null;
+}
+
+export function extractDcdnListingId(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(DCDN_LISTING_ID_RE);
   return match?.[1] || null;
 }
 
@@ -20,6 +27,7 @@ function normalizeDomainKey(domain: string | null | undefined): string {
  */
 export class KnownEntityMemoryIndex {
   public readonly knownListingIds = new Set<string>();
+  public readonly knownDcdnIds = new Set<string>();
   public readonly knownDomains = new Set<string>();
   public readonly siteIdByDedupeKey = new Map<string, string>();
   public readonly knownCanonicalGmails = new Set<string>();
@@ -27,6 +35,11 @@ export class KnownEntityMemoryIndex {
   hasTvvnListingId(url: string | null | undefined): boolean {
     const id = extractTvvnListingId(url);
     return Boolean(id && this.knownListingIds.has(id));
+  }
+
+  hasDcdnListingId(url: string | null | undefined): boolean {
+    const id = extractDcdnListingId(url);
+    return Boolean(id && this.knownDcdnIds.has(id));
   }
 
   hasDomain(cleanDomain: string | null | undefined): boolean {
@@ -57,6 +70,10 @@ export class KnownEntityMemoryIndex {
     if (listingId) {
       this.knownListingIds.add(listingId);
     }
+    const dcdnId = extractDcdnListingId(site.listingUrl);
+    if (dcdnId) {
+      this.knownDcdnIds.add(dcdnId);
+    }
   }
 
   registerEmail(canonicalKey: string): void {
@@ -68,12 +85,14 @@ export class KnownEntityMemoryIndex {
   get stats(): {
     sitesCount: number;
     listingIdsCount: number;
+    dcdnIdsCount: number;
     domainsCount: number;
     emailsCount: number;
   } {
     return {
       sitesCount: this.siteIdByDedupeKey.size,
       listingIdsCount: this.knownListingIds.size,
+      dcdnIdsCount: this.knownDcdnIds.size,
       domainsCount: this.knownDomains.size,
       emailsCount: this.knownCanonicalGmails.size,
     };

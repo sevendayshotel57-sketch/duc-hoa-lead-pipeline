@@ -36,9 +36,9 @@ export interface Tv247PaceModeConfig {
 export const TV247_PACE_MODES: Record<Tv247PaceModeId, Tv247PaceModeConfig> = {
   SINGLE_MACHINE: {
     id: 'SINGLE_MACHINE',
-    label: 'Nhịp chuẩn 1 máy (4 luồng TV247 + 4 nguồn song song + 20/48/80 luồng Website)',
+    label: 'Nhịp chuẩn 1 máy (4 luồng TV247 + 5 nguồn song song + 20/48/80 luồng Website)',
     description:
-      'Chạy 2 danh mục TV247 song song (tối đa 4 kết nối, giãn nhịp 120-280ms) cùng lúc với các nguồn khác, cào 20/48/80 website song song.',
+      'Chạy 2 danh mục TV247 song song (tối đa 4 kết nối, giãn nhịp 120-280ms) cùng lúc với 4 nguồn còn lại, cào 20/48/80 website song song.',
   },
   MULTI_MACHINE_SAFE: {
     id: 'MULTI_MACHINE_SAFE',
@@ -53,7 +53,7 @@ export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfile
     id: 'STANDARD',
     label: 'Mức 1: Êm nhẹ - Máy yếu (20 luồng Website)',
     shortLabel: 'Êm nhẹ (20 luồng Web)',
-    description: 'Nhẹ CPU và băng thông (20 luồng Website độc lập, hạ SSL 3.5s, 4 nguồn Làn 1 song song).',
+    description: 'Nhẹ CPU và băng thông (20 luồng Website độc lập, hạ SSL 3.5s, 5 nguồn Làn 1 song song).',
     websiteConcurrency: 20,
     pageConcurrency: 2,
     detailConcurrency: 2,
@@ -65,7 +65,7 @@ export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfile
     label: 'Mức 2: Turbo Mặc định (48 luồng Website)',
     shortLabel: 'Turbo (48 luồng Web)',
     description:
-      'Gối đầu 3 làn bất đối xứng: 4 nguồn Làn 1 chạy song song độc lập, Làn 2 chạy 48 luồng Website + hạ SSL 3.5s.',
+      'Gối đầu 3 làn bất đối xứng: 5 nguồn Làn 1 chạy song song độc lập, Làn 2 chạy 48 luồng Website + hạ SSL 3.5s.',
     websiteConcurrency: 48,
     pageConcurrency: 2,
     detailConcurrency: 2,
@@ -77,7 +77,7 @@ export const TURBO_SPEED_PROFILES: Record<TurboSpeedProfileId, TurboSpeedProfile
     label: 'Mức 3: Turbo Tối đa - Máy mạnh (80 luồng Website)',
     shortLabel: 'Tối đa (80 luồng Web)',
     description:
-      'Tốc độ cào 80 luồng Website song song cho máy khỏe, Làn 1 chạy song song 4 nguồn độc lập.',
+      'Tốc độ cào 80 luồng Website song song cho máy khỏe, Làn 1 chạy song song 5 nguồn độc lập.',
     websiteConcurrency: 80,
     pageConcurrency: 2,
     detailConcurrency: 2,
@@ -118,10 +118,10 @@ export const UI_CONFIG = {
   app: {
     title: 'Hệ Thống Thu Thập & Quản Lý Email B2B',
     subtitle:
-      '4 nguồn danh bạ (TrangVang247, Trang Vàng VN, VBC, Bộ Công Thương) -> Cào Website -> Xuất chuẩn PMS 7Days',
+      '5 nguồn danh bạ (TrangVang247, Trang Vàng VN, VBC, Bộ Công Thương, Địa Chỉ DN) -> Cào Website -> Xuất chuẩn PMS 7Days',
     metaTitle: 'Hệ Thống Thu Thập & Quản Lý Email B2B | PMS 7Days',
     metaDescription:
-      'Thu thập website doanh nghiệp từ 4 nguồn danh bạ Việt Nam, hợp nhất Email tên miền công ty và @gmail.com, xác thực MX/ESMTP và xuất Excel chuẩn PMS 7Days.',
+      'Thu thập website doanh nghiệp từ 5 nguồn danh bạ Việt Nam, hợp nhất Email tên miền công ty và @gmail.com, xác thực MX/ESMTP và xuất Excel chuẩn PMS 7Days.',
   },
   funnel: {
     title: 'Tổng quan phễu dữ liệu',
@@ -201,11 +201,20 @@ export const UI_CONFIG = {
           badge: 'Web thật 100%',
           description: 'Thu thập Website TMĐT đã đăng ký/thông báo hợp pháp 34 tỉnh thành đẩy sang Làn 2.',
         },
+        {
+          id: 'DIACHIDOANHNGHIEP',
+          name: 'Địa Chỉ Doanh Nghiệp (diachidoanhnghiep.com)',
+          shortName: 'Địa Chỉ DN',
+          badge: 'Email + Web kép',
+          description: 'Khai thác Tỉnh, Ngành, VNR500 & Chứng khoán: bắt Email trực tiếp và đẩy Website sang Làn 2.',
+        },
       ],
       tvvnCfBridgeBtn: 'Mở Cầu Nối Vượt Cloudflare 403 Ngay',
       tvvnCfBridgeOpeningBtn: 'Đang mở Chrome 9222...',
       tvvnDeepDetailLabel:
         'Trang Vàng VN: Quét sâu trang chi tiết /listings/ khi thẻ danh sách thiếu Email hoặc Website',
+      dcdnDeepDetailLabel:
+        'Địa Chỉ DN: Mở sâu trang hồ sơ (?x=...) khi thẻ danh sách thiếu cả Email lẫn Website (chậm hơn)',
       cddnAuth: {
         panelTitle: 'Quản Lý Phiên Đăng Nhập Cộng Đồng Doanh Nghiệp (Mở Khóa Email ****@gmail.com)',
         statusUnlocked: 'ĐÃ ĐĂNG NHẬP - MỞ KHÓA EMAIL THÀNH CÔNG',
@@ -267,6 +276,15 @@ export const UI_CONFIG = {
             'Mặc định quét cuốn chiếu Tất cả (~174+ DN) + mở rộng /tuyen-dung, /ket-noi-b2b. Chỉ khi chọn 1-2 ngành hoặc 1-2 tỉnh lẻ mới gọi bộ lọc ?nganh=&tinh= trực tiếp.',
           totalProfilesPrefix: 'Tổng hồ sơ thực tế trên /doanh-nghiep:',
         },
+        dcdn: {
+          title: 'Mục Lục Gốc Địa Chỉ Doanh Nghiệp (diachidoanhnghiep.com)',
+          subtitle:
+            'Thu thập kép Email trực tiếp (DCDN_DIRECT) và Website doanh nghiệp sang Làn 2 từ 63 tỉnh, 35 ngành thương mại, Top 500 VNR500 & Sàn Chứng Khoán. Đã chặn sẵn hotline/email sàn và cơ quan nhà nước.',
+          syncBtn: 'Đồng Bộ Tỉnh & Ngành Từ Trang Chủ',
+          syncingBtn: 'Đang đồng bộ Địa Chỉ DN...',
+          antiExplosionNote:
+            'Chống bùng nổ tự động: chọn >= 6 tỉnh hoặc >= 6 ngành sẽ quét thẳng danh sách tỉnh (/?diadanh=...). VNR500 và Chứng khoán luôn chạy 1 luồng độc lập.',
+        },
         onlineGov: {
           title: 'Bảng Điều Khiển Kho 54.795 Website Đã Thông Báo / Đăng Ký (IndexTimKiem)',
           subtitle:
@@ -327,9 +345,9 @@ export const UI_CONFIG = {
     keywordLabel: 'Lọc từ khóa Quận/Huyện/KCN hoặc tên công ty (tùy chọn - param q)',
     keywordPlaceholder: 'Ví dụ: Đức Hòa, Bình Chánh, Quận 1, KCN Tân Đức...',
     directUrlLabel:
-      'Hoặc dán trực tiếp URL từ trangvang247.com, trangvangvietnam.com, congdongdoanhnghiep.vn hoặc dichvucong.online.gov.vn (mỗi dòng 1 URL)',
+      'Hoặc dán trực tiếp URL từ trangvang247.com, trangvangvietnam.com, congdongdoanhnghiep.vn, dichvucong.online.gov.vn hoặc diachidoanhnghiep.com (mỗi dòng 1 URL)',
     directUrlPlaceholder:
-      'Ví dụ:\nhttps://dichvucong.online.gov.vn/website-banhang-79\nhttps://trangvang247.com/ho-chi-minh/xay-dung\nhttps://trangvangvietnam.com/psearch/email.html?page=1\nhttps://congdongdoanhnghiep.vn/doanh-nghiep-tai/ho-chi-minh',
+      'Ví dụ:\nhttps://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh&page=1\nhttps://dichvucong.online.gov.vn/website-banhang-79\nhttps://trangvang247.com/ho-chi-minh/xay-dung\nhttps://trangvangvietnam.com/psearch/email.html?page=1\nhttps://congdongdoanhnghiep.vn/doanh-nghiep-tai/ho-chi-minh',
     maxPagesLabel: 'Số trang tối đa mỗi tổ hợp:',
     chromeSectionLabel:
       'Mở cửa sổ Chrome cổng 9222 để quan sát trực tiếp nguồn đang chọn (Mặc định TẮT - Chạy ngầm HTTP tốc độ cao)',
@@ -379,7 +397,7 @@ export const UI_CONFIG = {
       elapsedLabel: 'Thời gian chạy',
       etaLabel: 'Ước tính còn lại (ETA)',
       etaComputingText: 'Đang tính...',
-      lane1ParallelTitle: '4 luồng nguồn Làn 1 chạy song song độc lập',
+      lane1ParallelTitle: '5 luồng nguồn Làn 1 chạy song song độc lập',
       skippedOldLabel: 'Bỏ qua cũ (0ms)',
       lane1Label: 'Làn 1 (Nguồn danh bạ)',
       lane1DynamicPrefix: 'Làn 1 (Nguồn:',
@@ -400,8 +418,8 @@ export const UI_CONFIG = {
       } as Record<string, string>,
     },
     tv247Health: {
-      checkBtn: 'Kiểm tra kết nối 4 nguồn danh bạ',
-      checkingBtn: 'Đang kiểm tra 4 nguồn...',
+      checkBtn: 'Kiểm tra kết nối 5 nguồn danh bạ',
+      checkingBtn: 'Đang kiểm tra 5 nguồn...',
       statusLabels: {
         ONLINE: 'Ổn định',
         SLOW: 'Phản hồi chậm',
@@ -442,6 +460,7 @@ export const UI_CONFIG = {
       ],
       metricSourceLabels: {
         ONLINEGOV: 'Online.gov.vn',
+        DIACHIDOANHNGHIEP: 'Địa Chỉ DN',
         TRANGVANGVIETNAM: 'Trang Vàng VN',
         TRANGVANG247: 'TrangVang247',
         CONGDONGDOANHNGHIEP: 'VBC',
@@ -461,12 +480,14 @@ export const UI_CONFIG = {
     sourceOptions: [
       { code: 'ALL', label: 'Tất cả nguồn danh bạ' },
       { code: 'ONLINEGOV', label: 'Bộ Công Thương (Online.gov.vn)' },
+      { code: 'DIACHIDOANHNGHIEP', label: 'Địa Chỉ Doanh Nghiệp' },
       { code: 'TRANGVANG247', label: 'TrangVang247' },
       { code: 'TRANGVANGVIETNAM', label: 'Trang Vàng VN' },
       { code: 'CONGDONGDOANHNGHIEP', label: 'Cộng Đồng DN (VBC)' },
     ],
     sourceDirectoryLabels: {
       ONLINEGOV: 'Online.gov.vn',
+      DIACHIDOANHNGHIEP: 'Địa Chỉ DN',
       TRANGVANG247: 'TrangVang247',
       TRANGVANGVIETNAM: 'Trang Vàng VN',
       CONGDONGDOANHNGHIEP: 'Cộng Đồng DN (VBC)',
@@ -529,6 +550,7 @@ export const UI_CONFIG = {
       { code: 'ALL', label: 'Tất cả nguồn' },
       { code: 'COMPANY_WEBSITE', label: 'Từ Website doanh nghiệp' },
       { code: 'ONLINEGOV_DIRECT', label: 'Bộ Công Thương (Trực tiếp)' },
+      { code: 'DCDN_DIRECT', label: 'Địa Chỉ DN (Trực tiếp)' },
       { code: 'TV247_DIRECT', label: 'TrangVang247 (Trực tiếp)' },
       { code: 'TVVN_DIRECT', label: 'Trang Vàng VN (Trực tiếp)' },
       { code: 'CDDN_AUTH_DIRECT', label: 'Cộng Đồng DN VBC (Mở khóa)' },
@@ -597,6 +619,7 @@ export const UI_CONFIG = {
     foundOrigin: {
       COMPANY_WEBSITE: 'Website công ty',
       ONLINEGOV_DIRECT: 'Bộ Công Thương (Online.gov.vn)',
+      DCDN_DIRECT: 'Địa Chỉ Doanh Nghiệp',
       TV247_DIRECT: 'TrangVang247 trực tiếp',
       TVVN_DIRECT: 'Trang Vàng VN',
       CDDN_AUTH_DIRECT: 'Cộng Đồng DN (VBC)',

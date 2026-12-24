@@ -701,6 +701,7 @@ const DIRECTORY_HOST_SUFFIXES = [
   'congdongdoanhnghiep.vn',
   'dichvucong.online.gov.vn',
   'online.gov.vn',
+  'diachidoanhnghiep.com',
 ] as const;
 
 export function isProtectedDirectoryHost(hostname: string): boolean {
@@ -1662,6 +1663,7 @@ const globalForTv247Gate = globalThis as unknown as {
   __tvvnOriginGate?: Tv247OriginGate;
   __cddnAuthOriginGate?: Tv247OriginGate;
   __onlineGovOriginGate?: Tv247OriginGate;
+  __dcdnOriginGate?: Tv247OriginGate;
 };
 
 export const tv247OriginGate: Tv247OriginGate =
@@ -1686,6 +1688,13 @@ export const onlineGovOriginGate: Tv247OriginGate =
   globalForTv247Gate.__onlineGovOriginGate ??
   (globalForTv247Gate.__onlineGovOriginGate = new Tv247OriginGate({
     SINGLE_MACHINE: { concurrency: 1, minDelayMs: 200, maxDelayMs: 400 },
+    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 900, maxDelayMs: 1500 },
+  }));
+
+export const dcdnOriginGate: Tv247OriginGate =
+  globalForTv247Gate.__dcdnOriginGate ??
+  (globalForTv247Gate.__dcdnOriginGate = new Tv247OriginGate({
+    SINGLE_MACHINE: { concurrency: 3, minDelayMs: 180, maxDelayMs: 380 },
     MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 900, maxDelayMs: 1500 },
   }));
 
@@ -2370,7 +2379,9 @@ export async function fetchDirectoryHtmlResilient(
             ? 'CONGDONGDOANHNGHIEP'
             : sourceTag === 'TV247'
               ? 'TRANGVANG247'
-              : sourceTag;
+              : sourceTag === 'DCDN'
+                ? 'DIACHIDOANHNGHIEP'
+                : sourceTag;
       if (lastResult.elapsedMs > 8000) {
         diagnosticLogger.log({
           level: 'WARN',
@@ -2410,7 +2421,9 @@ export async function fetchDirectoryHtmlResilient(
           ? 'CONGDONGDOANHNGHIEP'
           : sourceTag === 'TV247'
             ? 'TRANGVANG247'
-            : sourceTag;
+            : sourceTag === 'DCDN'
+              ? 'DIACHIDOANHNGHIEP'
+              : sourceTag;
 
     if (lastResult.status === 403) {
       diagnosticLogger.log({
@@ -2551,6 +2564,17 @@ export async function fetchCddnResilient(
     ...options,
     gate: cddnAuthOriginGate,
     sourceTag: 'VBC',
+  });
+}
+
+export async function fetchDcdnResilient(
+  url: string,
+  options: FetchTv247ResilientOptions = {}
+): Promise<Tv247ResilientResult> {
+  return fetchDirectoryHtmlResilient(url, {
+    ...options,
+    gate: dcdnOriginGate,
+    sourceTag: 'DCDN',
   });
 }
 

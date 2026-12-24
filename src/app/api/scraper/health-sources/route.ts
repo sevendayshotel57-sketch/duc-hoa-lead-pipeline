@@ -4,6 +4,7 @@ import { checkTv247Health } from '@/services/trangvang247.service';
 import { checkTvvnHealth } from '@/services/trangvangvietnam.service';
 import { checkCddnHealth, getCddnAuthStatus } from '@/services/congdongdoanhnghiep.service';
 import { checkOnlineGovHealth } from '@/services/onlinegov.service';
+import { checkDcdnHealth } from '@/services/diachidoanhnghiep.service';
 import { isTvvnChromeBridgeReady } from '@/lib/chrome-temp-9222';
 import { UI_CONFIG } from '@/config/ui-config';
 import type { MultiSourceHealthStatus } from '@/types/tv247';
@@ -13,12 +14,13 @@ export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
-    const [tv247, tvvn, cddn, onlineGov, pendingWebsitesCount, cddnAuth, tvvnBridge] =
+    const [tv247, tvvn, cddn, onlineGov, dcdn, pendingWebsitesCount, cddnAuth, tvvnBridge] =
       await Promise.all([
         checkTv247Health(),
         checkTvvnHealth(),
         checkCddnHealth(),
         checkOnlineGovHealth(),
+        checkDcdnHealth(),
         prisma.businessSite.count({
           where: { webCrawlStatus: 'PENDING', websiteUrl: { not: null } },
         }),
@@ -38,6 +40,7 @@ export async function GET() {
         TRANGVANGVIETNAM: tvvn,
         CONGDONGDOANHNGHIEP: cddn,
         ONLINEGOV: onlineGov,
+        DIACHIDOANHNGHIEP: dcdn,
       },
       pendingWebsitesCount,
       cddnAuth,
