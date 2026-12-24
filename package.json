@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
-    "test:pipeline": "tsx scripts/verify-tv247-pipeline.ts"
+    "test:pipeline": "tsx scripts/verify-tv247-pipeline.ts",
+    "dump:context": "node dump-context.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.6.0",
