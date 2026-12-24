@@ -1694,8 +1694,8 @@ export const onlineGovOriginGate: Tv247OriginGate =
 export const dcdnOriginGate: Tv247OriginGate =
   globalForTv247Gate.__dcdnOriginGate ??
   (globalForTv247Gate.__dcdnOriginGate = new Tv247OriginGate({
-    SINGLE_MACHINE: { concurrency: 1, minDelayMs: 450, maxDelayMs: 850 },
-    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 1100, maxDelayMs: 1700 },
+    SINGLE_MACHINE: { concurrency: 3, minDelayMs: 150, maxDelayMs: 320 },
+    MULTI_MACHINE_SAFE: { concurrency: 1, minDelayMs: 700, maxDelayMs: 1200 },
   }));
 
 async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1732,6 +1732,9 @@ export interface FetchTv247ResilientOptions {
   bodyTimeoutMs?: number;
   totalTimeoutMs?: number;
   dnsTimeoutMs?: number;
+  idleBodyCutMs?: number;
+  earlyCompleteMarkerRe?: RegExp;
+  silentDiagnostic?: boolean;
   maxBytes?: number;
   maxHops?: number;
   maxRetries?: number;
@@ -1808,6 +1811,8 @@ function singleDirectoryHttpAttempt(
     forceCloseConnection: boolean;
     cookieHeader: string;
     userAgent: string;
+    idleBodyCutMs?: number;
+    earlyCompleteMarkerRe?: RegExp;
     signal?: AbortSignal;
     extraHeaders?: Record<string, string>;
   }
@@ -1868,11 +1873,16 @@ function singleDirectoryHttpAttempt(
     let activeDecodedBytes = 0;
     let headerTimer: NodeJS.Timeout | undefined;
     let totalTimer: NodeJS.Timeout | undefined;
+    let idleBodyTimer: NodeJS.Timeout | undefined;
     let activeCookie = opts.cookieHeader;
     const collectedSetCookies: string[] = [];
     let hops = 0;
 
     const cleanup = () => {
+      if (idleBodyTimer) {
+        clearTimeout(idleBodyTimer);
+        idleBodyTimer = undefined;
+      }
       if (headerTimer) {
         clearTimeout(headerTimer);
         headerTimer = undefined;
@@ -2162,6 +2172,10 @@ function singleDirectoryHttpAttempt(
         const finalizeBody = (streamErr?: unknown) => {
           if (streamEnded || settled) return;
           streamEnded = true;
+          if (idleBodyTimer) {
+            clearTimeout(idleBodyTimer);
+            idleBodyTimer = undefined;
+          }
 
           const bodyBuf = Buffer.concat(decodedChunks);
           const charsetIso = /charset=iso-8859-1|latin1/i.test(contentType);
@@ -2232,6 +2246,30 @@ function singleDirectoryHttpAttempt(
               // ignore
             }
             finalizeBody(undefined);
+            return;
+          }
+          if (
+            opts.idleBodyCutMs &&
+            opts.idleBodyCutMs > 0 &&
+            status >= 200 &&
+            status < 400 &&
+            decodedBytes >= 3500
+          ) {
+            if (idleBodyTimer) clearTimeout(idleBodyTimer);
+            const markerRe = opts.earlyCompleteMarkerRe ?? /(?:\?x=\d+|<\/table>|<\/div>)/i;
+            idleBodyTimer = setTimeout(() => {
+              if (settled || streamEnded) return;
+              const curHtml = Buffer.concat(decodedChunks).toString('utf8');
+              if (markerRe.test(curHtml)) {
+                hitCap = true;
+                try {
+                  res.destroy();
+                } catch {
+                  // ignore
+                }
+                finalizeBody(undefined);
+              }
+            }, opts.idleBodyCutMs);
           }
         });
 
@@ -2337,6 +2375,8 @@ export async function fetchDirectoryHtmlResilient(
         forceCloseConnection: true,
         cookieHeader: options.cookieHeader || '',
         userAgent: ua,
+        idleBodyCutMs: options.idleBodyCutMs,
+        earlyCompleteMarkerRe: options.earlyCompleteMarkerRe,
         signal: options.signal,
         extraHeaders: options.headers,
       });
@@ -2388,7 +2428,7 @@ export async function fetchDirectoryHtmlResilient(
                 : sourceTag;
       const slowWarnThresholdMs =
         sourceTag === 'DCDN' || metricSource === 'DIACHIDOANHNGHIEP' ? 18000 : 8000;
-      if (lastResult.elapsedMs > slowWarnThresholdMs) {
+      if (!options.silentDiagnostic && lastResult.elapsedMs > slowWarnThresholdMs) {
         diagnosticLogger.log({
           level: 'WARN',
           lane: 'LANE1_DIR',
@@ -2432,20 +2472,22 @@ export async function fetchDirectoryHtmlResilient(
               : sourceTag;
 
     if (lastResult.status === 403) {
-      diagnosticLogger.log({
-        level: 'WARN',
-        lane: 'LANE1_DIR',
-        source: metricSourceErr,
-        code: 'CF_403_BLOCKED',
-        message: `Máy chủ trả HTTP 403 (${url.slice(0, 90)}).`,
-        url,
-        httpStatus: 403,
-        latencyMs: lastResult.elapsedMs,
-        autoAction:
-          metricSourceErr === 'TRANGVANGVIETNAM'
-            ? 'Sẽ tự động chuyển sang Cầu nối Chrome 9222 để vượt Cloudflare 403.'
-            : 'Kiểm tra lại IP hoặc tạm nghỉ vài phút.',
-      });
+      if (!options.silentDiagnostic) {
+        diagnosticLogger.log({
+          level: 'WARN',
+          lane: 'LANE1_DIR',
+          source: metricSourceErr,
+          code: 'CF_403_BLOCKED',
+          message: `Máy chủ trả HTTP 403 (${url.slice(0, 90)}).`,
+          url,
+          httpStatus: 403,
+          latencyMs: lastResult.elapsedMs,
+          autoAction:
+            metricSourceErr === 'TRANGVANGVIETNAM'
+              ? 'Sẽ tự động chuyển sang Cầu nối Chrome 9222 để vượt Cloudflare 403.'
+              : 'Kiểm tra lại IP hoặc tạm nghỉ vài phút.',
+        });
+      }
       diagnosticLogger.recordRequestMetric(metricSourceErr, {
         ok: false,
         httpStatus: 403,
@@ -2453,33 +2495,37 @@ export async function fetchDirectoryHtmlResilient(
         errorKind: '403',
       });
     } else if (lastResult.errorCode?.includes('TIMEOUT')) {
-      diagnosticLogger.log({
-        level: 'ERROR',
-        lane: 'LANE1_DIR',
-        source: metricSourceErr,
-        code: 'HARD_TIMEOUT_CUT',
-        message: `Watchdog cắt request treo sau ${Math.round(lastResult.elapsedMs / 100) / 10}s.`,
-        url,
-        httpStatus: lastResult.status,
-        latencyMs: lastResult.elapsedMs,
-      });
+      if (!options.silentDiagnostic) {
+        diagnosticLogger.log({
+          level: 'ERROR',
+          lane: 'LANE1_DIR',
+          source: metricSourceErr,
+          code: 'HARD_TIMEOUT_CUT',
+          message: `Watchdog cắt request treo sau ${Math.round(lastResult.elapsedMs / 100) / 10}s.`,
+          url,
+          httpStatus: lastResult.status,
+          latencyMs: lastResult.elapsedMs,
+        });
+      }
       diagnosticLogger.recordRequestMetric(metricSourceErr, {
         ok: false,
         latencyMs: lastResult.elapsedMs,
         errorKind: 'TIMEOUT',
       });
     } else if (lastResult.status === 429 || lastResult.status >= 500) {
-      diagnosticLogger.log({
-        level: 'WARN',
-        lane: 'LANE1_DIR',
-        source: metricSourceErr,
-        code: 'HTTP_UPSTREAM_ERROR',
-        message: `Lỗi máy chủ HTTP ${lastResult.status} (lần thử ${attempt + 1}/${maxRetries + 1}).`,
-        url,
-        httpStatus: lastResult.status,
-        latencyMs: lastResult.elapsedMs,
-        autoAction: 'Tự động chờ Exponential Backoff và thử lại với socket mới.',
-      });
+      if (!options.silentDiagnostic) {
+        diagnosticLogger.log({
+          level: 'WARN',
+          lane: 'LANE1_DIR',
+          source: metricSourceErr,
+          code: 'HTTP_UPSTREAM_ERROR',
+          message: `Lỗi máy chủ HTTP ${lastResult.status} (lần thử ${attempt + 1}/${maxRetries + 1}).`,
+          url,
+          httpStatus: lastResult.status,
+          latencyMs: lastResult.elapsedMs,
+          autoAction: 'Tự động chờ Exponential Backoff và thử lại với socket mới.',
+        });
+      }
       diagnosticLogger.recordRequestMetric(metricSourceErr, {
         ok: false,
         httpStatus: lastResult.status,
@@ -2579,10 +2625,11 @@ export async function fetchDcdnResilient(
 ): Promise<Tv247ResilientResult> {
   return fetchDirectoryHtmlResilient(url, {
     ...options,
-    headerTimeoutMs: options.headerTimeoutMs ?? 24000,
-    totalTimeoutMs: options.totalTimeoutMs ?? 30000,
+    headerTimeoutMs: options.headerTimeoutMs ?? 15000,
+    totalTimeoutMs: options.totalTimeoutMs ?? 20000,
     maxRetries: options.maxRetries ?? 1,
-    retryDelaysMs: options.retryDelaysMs ?? [3500],
+    retryDelaysMs: options.retryDelaysMs ?? [2000],
+    idleBodyCutMs: options.idleBodyCutMs ?? 1800,
     gate: dcdnOriginGate,
     sourceTag: 'DCDN',
   });

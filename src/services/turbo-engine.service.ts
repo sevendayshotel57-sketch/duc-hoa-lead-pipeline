@@ -53,12 +53,15 @@ import {
   DCDN_CAT_PREFIX,
   DCDN_DEFAULT_REGIONS,
   DCDN_REGION_PREFIX,
+  DCDN_SUB_PREFIX,
   buildDcdnOptimizedCombos,
   streamHarvestDcdnForTurbo,
 } from '@/services/diachidoanhnghiep.service';
 import {
   closeTempChrome9222IfRunning,
+  isChromeObserverKeepOpen,
   isTvvnBridgeOpen,
+  mirrorObserverUrlNonBlocking,
   shouldCloseChrome9222OnStart,
 } from '@/lib/chrome-temp-9222';
 import { loadKnownEntityMemoryIndex } from '@/lib/known-entity-index';
@@ -417,7 +420,8 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
           !c.startsWith(TVVN_CAT_PREFIX) &&
           !c.startsWith(CDDN_CAT_PREFIX) &&
           !c.startsWith(OGOV_CAT_PREFIX) &&
-          !c.startsWith(DCDN_CAT_PREFIX)
+          !c.startsWith(DCDN_CAT_PREFIX) &&
+          !c.startsWith(DCDN_SUB_PREFIX)
       );
       const sortedRegions = sortTv247PriorityRegions(srcRegions);
       const regList = sortedRegions.length > 0 ? sortedRegions : [undefined];
@@ -569,7 +573,9 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       if (srcRegions.length === 0 && regions.length > 0) {
         srcRegions = mapSelectedProvincesAcrossSources(regions, 'DIACHIDOANHNGHIEP');
       }
-      const srcCats = categories.filter((c) => c.startsWith(DCDN_CAT_PREFIX));
+      const srcCats = categories.filter(
+        (c) => c.startsWith(DCDN_CAT_PREFIX) || c.startsWith(DCDN_SUB_PREFIX)
+      );
       const optDcdn = buildDcdnOptimizedCombos({
         regionCodes: srcRegions,
         categoryCodes: srcCats,
@@ -1046,6 +1052,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   if (
     shouldCloseChrome9222OnStart({
       useChrome9222: input.useChrome9222 === true,
+      observerKeepOpen: isChromeObserverKeepOpen(),
       sources: input.sources,
       allowTvvnCfBridge: input.allowTvvnCfBridge !== false,
       tvvnBridgeAlreadyOpen,
@@ -1199,10 +1206,11 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
     async (site) => {
       if (controller.signal.aborted) return;
 
+      // Keep all 48 Lane-2 workers strictly on fast HTTP (decoupled from Chrome navLock)
       const result = await crawlSiteWithEarlyExit(site.websiteUrl, {
         earlyExitOnEmail,
         contactFirstCrawl,
-        useChrome9222,
+        useChrome9222: false,
         signal: controller.signal,
       });
       rt.lastActivityAtMs = Date.now();
@@ -1260,6 +1268,16 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       } else {
         finalStatus = 'DONE_NO_EMAIL';
         rt.lane2Counters.noEmailCount += 1;
+      }
+
+      if (useChrome9222 && validAllEmails.length > 0) {
+        const snap = getTurboEngineStatus();
+        mirrorObserverUrlNonBlocking({
+          url: site.websiteUrl,
+          hudTitle: `Làn 2 Web: ${site.companyName.slice(0, 42)}`,
+          statsLine: `Web/phút: ${snap.websitesPerMin} | Email/phút: ${snap.emailsPerMin} | Email mới: ${snap.lane1.directEmailsSaved + snap.lane2.newEmailsSaved}`,
+          recentEmails: validAllEmails.map((e) => e.email).slice(0, 4),
+        });
       }
 
       crawlWriter.enqueueResult(
@@ -1709,6 +1727,11 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                   directUrl: combo.directUrl,
                   maxPages,
                   deepFetchDetail: Boolean(input.deepFetchDcdnDetail),
+                  useChrome9222,
+                  getHudStatsLine: () => {
+                    const snap = getTurboEngineStatus();
+                    return `Web/phút: ${snap.websitesPerMin} | Email/phút: ${snap.emailsPerMin} | DN mới: ${snap.lane1.companiesSaved} | Email mới: ${snap.lane1.directEmailsSaved + snap.lane2.newEmailsSaved}`;
+                  },
                   incrementalFastSkip,
                   knownIndex,
                   tv247PaceMode,

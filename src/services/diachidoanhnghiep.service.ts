@@ -9,6 +9,7 @@ import {
   sleep,
   type Tv247PaceMode,
 } from '@/lib/async-queue';
+import { mirrorObserverUrlNonBlocking } from '@/lib/chrome-temp-9222';
 import {
   classifyAndNormalizeAnyEmail,
   normalizeBusinessWebsiteUrl,
@@ -27,13 +28,21 @@ import type {
   TurboDiscoveredDirectEmail,
   TurboDiscoveredWebsiteItem,
 } from '@/services/trangvang247.service';
-import type { DirectorySourceHealthItem, PreviewBusinessItem } from '@/types/tv247';
+import type {
+  DirectorySourceHealthItem,
+  PreviewBusinessItem,
+  TaxonomyItemData,
+} from '@/types/tv247';
 
 export const DCDN_ORIGIN = 'https://diachidoanhnghiep.com';
 export const DCDN_REGION_PREFIX = 'DCDN_REGION_';
 export const DCDN_CAT_PREFIX = 'DCDN_CAT_';
+export const DCDN_SUB_PREFIX = 'DCDN_SUB_';
 
 export const DCDN_EXCLUDED_CAT_IDS = new Set(['80', '82', '92', '218']);
+export const DCDN_NON_B2B_PARENT_IDS = new Set(['80', '82', '92', '218', '73']);
+const DCDN_NON_B2B_SUB_RE =
+  /(?:tòa\s*án|toa\s*an|tang\s*lễ|ma\s*chay|tỉnh\s*-\s*thành|quận\s*-\s*huyện|phường\s*-\s*xã|bộ\s*-\s*sở|ban\s*ngành|di\s*tích|bảo\s*tàng|công\s*viên|đền\s*chùa|nhà\s*thờ|báo\s*chí)/i;
 
 const DCDN_ADMIN_EMAIL = 'truyenthongcongnghe@gmail.com';
 const DCDN_ADMIN_PHONE_DIGITS = '0915050067';
@@ -184,23 +193,133 @@ export const DCDN_DEFAULT_CATEGORIES: DcdnCategoryDef[] = [
   { id: '74', code: 'van-hoa-pham-qua-tang', name: 'Văn hóa phẩm - Quà tặng' },
   { id: '78', code: 'the-duc-the-thao', name: 'Thể dục - Thể thao' },
   { id: '73', code: 'bao-chithong-tinvan-hoa', name: 'Báo chí - Thông tin - Văn hóa' },
+  { id: '82', code: 'don-vi-hanh-chinh', name: 'Đơn vị hành chính' },
+  { id: '80', code: 'bo-so-ban-nganh', name: 'Bộ - Sở - Ban ngành' },
+  { id: '92', code: 'di-tichbao-tangcong-vien', name: 'Di tích - Bảo tàng - Công viên' },
+  { id: '218', code: 'den-chua-nha-tho', name: 'Đền Chùa - Nhà thờ' },
   { id: '81', code: 'trung-tamto-chuchiep-hoi', name: 'Trung tâm - Tổ chức - Hiệp hội' },
   { id: '94', code: 'dong-vat-thu-chim-ca-canh', name: 'Động vật - Thú chim cá cảnh' },
   { id: '88', code: 'nganh-nghe-khac', name: 'Ngành nghề khác' },
 ];
 
+export interface DcdnSubcategoryDef {
+  subId: string;
+  parentSlug: string;
+  parentId: string;
+  subSlug: string;
+  name: string;
+  url: string;
+  isAdmin: boolean;
+}
+
+export const DCDN_DEFAULT_SUBCATEGORIES: DcdnSubcategoryDef[] = [
+  {
+    subId: '109',
+    parentId: '12',
+    parentSlug: 'dich-vu-thuong-mai-xnk',
+    subSlug: 'thuong-mai',
+    name: 'Thương mại',
+    url: `${DCDN_ORIGIN}/?s=109/dich-vu-thuong-mai-xnk/thuong-mai`,
+    isAdmin: false,
+  },
+];
+
 const SPECIAL_NATIONAL_CAT_CODES = new Set(['vnr500', 'chung-khoan']);
 
 function isNonCommercialDcdnCategory(id: string, name: string): boolean {
-  if (DCDN_EXCLUDED_CAT_IDS.has(id)) return true;
+  if (DCDN_NON_B2B_PARENT_IDS.has(id)) return true;
   const lower = name.toLowerCase();
   return (
     lower.includes('bộ - sở - ban ngành') ||
     lower.includes('đơn vị hành chính') ||
     lower.includes('đền chùa') ||
     lower.includes('di tích') ||
-    lower.includes('bảo tàng')
+    lower.includes('bảo tàng') ||
+    lower.includes('báo chí')
   );
+}
+
+function isNonCommercialDcdnSubcategory(parentId: string, name: string): boolean {
+  if (DCDN_NON_B2B_PARENT_IDS.has(parentId)) return true;
+  return DCDN_NON_B2B_SUB_RE.test(name);
+}
+
+export function toDcdnMobileListUrl(desktopUrl: string): string {
+  const clean = String(desktopUrl || '').trim();
+  if (!clean) return clean;
+  if (/diachidoanhnghiep\.com\/m\//i.test(clean)) return clean;
+  return clean
+    .replace(/^http:\/\//i, 'https://')
+    .replace(/^(https:\/\/)(?:www\.)?diachidoanhnghiep\.com\/?\?/i, '$1diachidoanhnghiep.com/m/?');
+}
+
+export function toDcdnDesktopListUrl(url: string): string {
+  const clean = String(url || '').trim();
+  if (!clean) return clean;
+  return clean
+    .replace(/^http:\/\//i, 'https://')
+    .replace(/^(https:\/\/)(?:www\.)?diachidoanhnghiep\.com\/m\/\?/i, '$1diachidoanhnghiep.com/?');
+}
+
+export function parseDcdnTwoLevelMenuHtml(html: string): {
+  parents: DcdnCategoryDef[];
+  subcategories: DcdnSubcategoryDef[];
+} {
+  const parentMap = new Map<string, DcdnCategoryDef>();
+  const parentIdBySlug = new Map<string, string>();
+
+  for (const def of DCDN_DEFAULT_CATEGORIES) {
+    if (!def.isSpecial) {
+      parentMap.set(def.code, def);
+      parentIdBySlug.set(def.code, def.id);
+    }
+  }
+
+  const subMap = new Map<string, DcdnSubcategoryDef>();
+  if (html) {
+    const $ = cheerio.load(html);
+    $('a[href]').each((_i, el) => {
+      const href = ($(el).attr('href') || '').trim();
+      const text = stripDecorativeEmoji($(el).text().replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim());
+      if (!text || text.length < 2) return;
+
+      const nMatch = href.match(/[?&]n=(\d+)\/([a-z0-9-]+)/i);
+      if (nMatch?.[1] && nMatch[2]) {
+        const id = nMatch[1];
+        const slug = nMatch[2].toLowerCase();
+        if (!parentMap.has(slug)) {
+          parentMap.set(slug, { id, code: slug, name: text });
+        }
+        parentIdBySlug.set(slug, id);
+        return;
+      }
+
+      const sMatch = href.match(/[?&]s=(\d+)\/([a-z0-9-]+)\/([a-z0-9-]+)/i);
+      if (sMatch?.[1] && sMatch[2] && sMatch[3]) {
+        const subId = sMatch[1];
+        const parentSlug = sMatch[2].toLowerCase();
+        const subSlug = sMatch[3].toLowerCase();
+        const parentId = parentIdBySlug.get(parentSlug) || '';
+        const isAdmin = isNonCommercialDcdnSubcategory(parentId, text);
+        if (!subMap.has(subId)) {
+          subMap.set(subId, {
+            subId,
+            parentId,
+            parentSlug,
+            subSlug,
+            name: text,
+            url: `${DCDN_ORIGIN}/?s=${subId}/${parentSlug}/${subSlug}`,
+            isAdmin,
+          });
+        }
+      }
+    });
+  }
+
+  return {
+    parents: Array.from(parentMap.values()),
+    subcategories: Array.from(subMap.values()),
+  };
 }
 
 function getRegionDefByCodeOrId(raw?: string): DcdnRegionDef | undefined {
@@ -691,8 +810,9 @@ export function parseDcdnDetailHtml(
 }
 
 export async function syncDcdnTaxonomy(): Promise<{
-  regions: Array<{ id: string; type: 'REGION'; code: string; name: string; url: string }>;
-  categories: Array<{ id: string; type: 'CATEGORY'; code: string; name: string; url: string }>;
+  regions: TaxonomyItemData[];
+  categories: TaxonomyItemData[];
+  subcategoriesCount: number;
 }> {
   const regionMap = new Map<string, DcdnRegionDef>();
   for (const r of DCDN_DEFAULT_REGIONS) {
@@ -704,7 +824,15 @@ export async function syncDcdnTaxonomy(): Promise<{
     catMap.set(c.code, c);
   }
 
-  const res = await fetchDcdnResilient(`${DCDN_ORIGIN}/`);
+  const subMap = new Map<string, DcdnSubcategoryDef>();
+  for (const s of DCDN_DEFAULT_SUBCATEGORIES) {
+    subMap.set(s.subId, s);
+  }
+
+  let res = await fetchDcdnResilient(`${DCDN_ORIGIN}/`);
+  if (!res.ok || !res.body) {
+    res = await fetchDcdnResilient(`${DCDN_ORIGIN}/?s=109/dich-vu-thuong-mai-xnk/thuong-mai&page=1`);
+  }
 
   if (res.ok && res.body) {
     const $ = cheerio.load(res.body);
@@ -720,18 +848,18 @@ export async function syncDcdnTaxonomy(): Promise<{
         if (id !== '799' && slug !== 'toan-quoc' && !regionMap.has(slug)) {
           regionMap.set(slug, { id, code: slug, name: text });
         }
-        return;
-      }
-
-      const nMatch = href.match(/[?&]n=(\d+)\/([a-z0-9-]+)/i);
-      if (nMatch?.[1] && nMatch[2]) {
-        const id = nMatch[1];
-        const slug = nMatch[2].toLowerCase();
-        if (!isNonCommercialDcdnCategory(id, text) && !catMap.has(slug)) {
-          catMap.set(slug, { id, code: slug, name: text });
-        }
       }
     });
+
+    const parsedMenu = parseDcdnTwoLevelMenuHtml(res.body);
+    for (const p of parsedMenu.parents) {
+      if (!catMap.has(p.code)) {
+        catMap.set(p.code, p);
+      }
+    }
+    for (const sub of parsedMenu.subcategories) {
+      subMap.set(sub.subId, sub);
+    }
   }
 
   for (const r of regionMap.values()) {
@@ -739,8 +867,8 @@ export async function syncDcdnTaxonomy(): Promise<{
     const url = `${DCDN_ORIGIN}/?diadanh=${r.id}/${r.code}`;
     await prisma.taxonomyItem.upsert({
       where: { type_code: { type: 'REGION', code } },
-      update: { name: r.name, url },
-      create: { type: 'REGION', code, name: r.name, url },
+      update: { name: r.name, url, parentCode: null },
+      create: { type: 'REGION', code, name: r.name, url, parentCode: null },
     });
   }
 
@@ -749,17 +877,38 @@ export async function syncDcdnTaxonomy(): Promise<{
     const url = c.url || `${DCDN_ORIGIN}/?n=${c.id}/${c.code}`;
     await prisma.taxonomyItem.upsert({
       where: { type_code: { type: 'CATEGORY', code } },
-      update: { name: c.name, url },
-      create: { type: 'CATEGORY', code, name: c.name, url },
+      update: { name: c.name, url, parentCode: null },
+      create: { type: 'CATEGORY', code, name: c.name, url, parentCode: null },
     });
   }
 
-  return getDcdnTaxonomyGrouped();
+  for (const s of subMap.values()) {
+    const code = `${DCDN_SUB_PREFIX}${s.subId}`;
+    const parentCode = `${DCDN_CAT_PREFIX}${s.parentSlug}`;
+    await prisma.taxonomyItem.upsert({
+      where: { type_code: { type: 'CATEGORY', code } },
+      update: { name: s.name, url: s.url, parentCode },
+      create: { type: 'CATEGORY', code, name: s.name, url: s.url, parentCode },
+    });
+  }
+
+  const grouped = await getDcdnTaxonomyGrouped();
+  return { ...grouped, subcategoriesCount: subMap.size };
+}
+
+function classifyDcdnTaxLetter(code: string, name: string, url?: string | null): 'SPECIAL' | 'ADMIN' | 'B2B' {
+  const bare = code.replace(/^(?:DCDN_CAT_|DCDN_SUB_)/i, '').toLowerCase();
+  if (SPECIAL_NATIONAL_CAT_CODES.has(bare)) return 'SPECIAL';
+  const idMatch = (url || '').match(/[?&]n=(\d+)\//i);
+  const id = idMatch?.[1] || '';
+  if (id && isNonCommercialDcdnCategory(id, name)) return 'ADMIN';
+  if (DCDN_NON_B2B_SUB_RE.test(name)) return 'ADMIN';
+  return 'B2B';
 }
 
 export async function getDcdnTaxonomyGrouped(): Promise<{
-  regions: Array<{ id: string; type: 'REGION'; code: string; name: string; url: string }>;
-  categories: Array<{ id: string; type: 'CATEGORY'; code: string; name: string; url: string }>;
+  regions: TaxonomyItemData[];
+  categories: TaxonomyItemData[];
 }> {
   const existing = await prisma.taxonomyItem.findMany({
     where: { code: { startsWith: 'DCDN_' } },
@@ -775,6 +924,51 @@ export async function getDcdnTaxonomyGrouped(): Promise<{
     const catRank = new Map(
       DCDN_DEFAULT_CATEGORIES.map((c, idx) => [`${DCDN_CAT_PREFIX}${c.code}`, idx])
     );
+    const catList: TaxonomyItemData[] = existingCats
+      .sort((a, b) => {
+        const aIsSub = a.code.startsWith(DCDN_SUB_PREFIX);
+        const bIsSub = b.code.startsWith(DCDN_SUB_PREFIX);
+        if (aIsSub !== bIsSub) return aIsSub ? 1 : -1;
+        if (!aIsSub) {
+          const ra = catRank.get(a.code) ?? 999;
+          const rb = catRank.get(b.code) ?? 999;
+          if (ra !== rb) return ra - rb;
+        }
+        return a.name.localeCompare(b.name, 'vi');
+      })
+      .map((c) => {
+        const isSub = c.code.startsWith(DCDN_SUB_PREFIX);
+        return {
+          id: c.id,
+          type: 'CATEGORY' as const,
+          code: c.code,
+          name: c.name,
+          url: c.url || `${DCDN_ORIGIN}/`,
+          parentCode: c.parentCode || null,
+          isParentBold: !isSub,
+          letter: classifyDcdnTaxLetter(c.code, c.name, c.url),
+        };
+      });
+
+    // Ensure all 39 default parents are visible even if DB has older subset
+    const presentCodes = new Set(catList.map((x) => x.code));
+    for (const def of DCDN_DEFAULT_CATEGORIES) {
+      const code = `${DCDN_CAT_PREFIX}${def.code}`;
+      if (!presentCodes.has(code)) {
+        const url = def.url || `${DCDN_ORIGIN}/?n=${def.id}/${def.code}`;
+        catList.push({
+          id: code,
+          type: 'CATEGORY',
+          code,
+          name: def.name,
+          url,
+          parentCode: null,
+          isParentBold: true,
+          letter: classifyDcdnTaxLetter(code, def.name, url),
+        });
+      }
+    }
+
     return {
       regions: existingRegions
         .sort((a, b) => {
@@ -789,21 +983,9 @@ export async function getDcdnTaxonomyGrouped(): Promise<{
           code: r.code,
           name: r.name,
           url: r.url || `${DCDN_ORIGIN}/`,
+          parentCode: null,
         })),
-      categories: existingCats
-        .sort((a, b) => {
-          const ra = catRank.get(a.code) ?? 999;
-          const rb = catRank.get(b.code) ?? 999;
-          if (ra !== rb) return ra - rb;
-          return a.name.localeCompare(b.name, 'vi');
-        })
-        .map((c) => ({
-          id: c.id,
-          type: 'CATEGORY' as const,
-          code: c.code,
-          name: c.name,
-          url: c.url || `${DCDN_ORIGIN}/`,
-        })),
+      categories: catList,
     };
   }
 
@@ -814,14 +996,34 @@ export async function getDcdnTaxonomyGrouped(): Promise<{
       code: `${DCDN_REGION_PREFIX}${r.code}`,
       name: r.name,
       url: `${DCDN_ORIGIN}/?diadanh=${r.id}/${r.code}`,
+      parentCode: null,
     })),
-    categories: DCDN_DEFAULT_CATEGORIES.map((c) => ({
-      id: `${DCDN_CAT_PREFIX}${c.code}`,
-      type: 'CATEGORY' as const,
-      code: `${DCDN_CAT_PREFIX}${c.code}`,
-      name: c.name,
-      url: c.url || `${DCDN_ORIGIN}/?n=${c.id}/${c.code}`,
-    })),
+    categories: [
+      ...DCDN_DEFAULT_CATEGORIES.map((c) => {
+        const code = `${DCDN_CAT_PREFIX}${c.code}`;
+        const url = c.url || `${DCDN_ORIGIN}/?n=${c.id}/${c.code}`;
+        return {
+          id: code,
+          type: 'CATEGORY' as const,
+          code,
+          name: c.name,
+          url,
+          parentCode: null,
+          isParentBold: true,
+          letter: classifyDcdnTaxLetter(code, c.name, url),
+        };
+      }),
+      ...DCDN_DEFAULT_SUBCATEGORIES.map((s) => ({
+        id: `${DCDN_SUB_PREFIX}${s.subId}`,
+        type: 'CATEGORY' as const,
+        code: `${DCDN_SUB_PREFIX}${s.subId}`,
+        name: s.name,
+        url: s.url,
+        parentCode: `${DCDN_CAT_PREFIX}${s.parentSlug}`,
+        isParentBold: false,
+        letter: s.isAdmin ? 'ADMIN' : 'B2B',
+      })),
+    ],
   };
 }
 
@@ -832,16 +1034,17 @@ export interface DcdnComboPlanItem {
 }
 
 /**
- * Prevents Cartesian explosion on diachidoanhnghiep.com:
- * - Special nationwide lists (vnr500, chung-khoan) always run first & independently.
- * - Drops 799/toan-quoc when specific provinces are selected.
- * - Sorts provinces strictly by priority hubs (HCM, Binh Duong, Dong Nai, Tay Ninh, Long An, BR-VT, HN, Bac Ninh, Hai Phong, Da Nang, Can Tho).
- * - >= 4 provinces OR 0 or >= 4 regular categories -> direct stateless province listing (/?diadanh=...).
- * - 1-3 provinces x 1-3 regular categories -> short-lived local session-locked province + category combos.
+ * Smart DCDN combo planner:
+ * - Never auto-injects vnr500 / chung-khoan unless explicitly checked.
+ * - Drops redundant parent DCDN_CAT_* whenever any child DCDN_SUB_* is selected.
+ * - Case 1: Only provinces selected -> direct province listing (/?diadanh=...).
+ * - Case 2: Categories/subcategories selected AND (0 or >= 4 provinces) -> ONLY those category/sub combos (no 65-combo bloat).
+ * - Case 3: 1-3 provinces x 1-3 regular categories/subcategories -> short-lived local session cross-filter.
  */
 export function buildDcdnOptimizedCombos(params: {
   regionCodes?: string[];
   categoryCodes?: string[];
+  subParentMap?: Record<string, string>;
 }): DcdnComboPlanItem[] {
   const rawRegCodes = Array.from(
     new Set((params.regionCodes || []).filter((c) => c.startsWith(DCDN_REGION_PREFIX)))
@@ -858,20 +1061,55 @@ export function buildDcdnOptimizedCombos(params: {
     if (ra !== rb) return ra - rb;
     return bareA.localeCompare(bareB, 'vi');
   });
-  const catCodes = Array.from(
-    new Set((params.categoryCodes || []).filter((c) => c.startsWith(DCDN_CAT_PREFIX)))
+
+  const allCatCodes = Array.from(
+    new Set(
+      (params.categoryCodes || []).filter(
+        (c) => c.startsWith(DCDN_CAT_PREFIX) || c.startsWith(DCDN_SUB_PREFIX)
+      )
+    )
   );
 
+  // Deduplicate redundant parent when child DCDN_SUB_* is selected
+  const parentCodesWithSelectedSub = new Set<string>();
+  for (const code of allCatCodes) {
+    if (!code.startsWith(DCDN_SUB_PREFIX)) continue;
+    const mappedParent = params.subParentMap?.[code];
+    if (mappedParent) {
+      parentCodesWithSelectedSub.add(mappedParent);
+      continue;
+    }
+    const defSub = DCDN_DEFAULT_SUBCATEGORIES.find(
+      (s) => `${DCDN_SUB_PREFIX}${s.subId}` === code
+    );
+    if (defSub) {
+      parentCodesWithSelectedSub.add(`${DCDN_CAT_PREFIX}${defSub.parentSlug}`);
+    }
+  }
+
+  const dedupedCatCodes = allCatCodes.filter((c) => {
+    if (c.startsWith(DCDN_CAT_PREFIX) && parentCodesWithSelectedSub.has(c)) {
+      return false;
+    }
+    return true;
+  });
+
   const combos: DcdnComboPlanItem[] = [];
-  const specialCats = catCodes
-    .filter((c) => SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase()))
+  const specialCats = dedupedCatCodes
+    .filter(
+      (c) =>
+        c.startsWith(DCDN_CAT_PREFIX) &&
+        SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase())
+    )
     .sort((a, b) => {
       const aVnr = a.toLowerCase().includes('vnr500') ? 0 : 1;
       const bVnr = b.toLowerCase().includes('vnr500') ? 0 : 1;
       return aVnr - bVnr;
     });
-  const regularCats = catCodes.filter(
-    (c) => !SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase())
+  const regularCats = dedupedCatCodes.filter(
+    (c) =>
+      c.startsWith(DCDN_SUB_PREFIX) ||
+      !SPECIAL_NATIONAL_CAT_CODES.has(c.replace(DCDN_CAT_PREFIX, '').toLowerCase())
   );
 
   for (const sc of specialCats) {
@@ -882,26 +1120,42 @@ export function buildDcdnOptimizedCombos(params: {
     });
   }
 
-  if (regCodes.length === 0 && regularCats.length > 0) {
+  // Case 2: Categories/subcategories chosen + nationwide or >=4 provinces -> ONLY those categories/subs
+  if (regularCats.length > 0 && (regCodes.length === 0 || regCodes.length >= 4)) {
     for (const rc of regularCats) {
       const def = getCategoryDefByCodeOrId(rc);
+      const subDef = DCDN_DEFAULT_SUBCATEGORIES.find(
+        (s) => `${DCDN_SUB_PREFIX}${s.subId}` === rc
+      );
+      const displayLabel = def?.name || subDef?.name || rc.replace(/^(?:DCDN_CAT_|DCDN_SUB_)/, '');
       combos.push({
         categorySlug: rc,
-        label: `[DCDN] Toàn quốc x ${def?.name || rc.replace(DCDN_CAT_PREFIX, '')}`,
+        label: `[DCDN] ${displayLabel}`,
       });
     }
     return combos;
   }
 
-  if (regCodes.length > 0) {
-    const collapseToProvinceOnly =
-      regCodes.length >= 4 || regularCats.length === 0 || regularCats.length >= 4;
-    if (collapseToProvinceOnly) {
-      for (const r of regCodes) {
-        const rDef = getRegionDefByCodeOrId(r);
+  // Case 1: Only provinces chosen (0 categories/subs)
+  if (regCodes.length > 0 && regularCats.length === 0) {
+    for (const r of regCodes) {
+      const rDef = getRegionDefByCodeOrId(r);
+      combos.push({
+        provinceSlug: r,
+        label: `[DCDN] ${rDef?.name || r.replace(DCDN_REGION_PREFIX, '')} (Tất cả ngành)`,
+      });
+    }
+    return combos;
+  }
+
+  // Case 3: 1-3 provinces x 1-3 regular categories/subcategories
+  if (regCodes.length > 0 && regularCats.length > 0) {
+    if (regularCats.length >= 4) {
+      for (const rc of regularCats) {
+        const def = getCategoryDefByCodeOrId(rc);
         combos.push({
-          provinceSlug: r,
-          label: `[DCDN] ${rDef?.name || r.replace(DCDN_REGION_PREFIX, '')} (Tất cả ngành)`,
+          categorySlug: rc,
+          label: `[DCDN] ${def?.name || rc.replace(/^(?:DCDN_CAT_|DCDN_SUB_)/, '')}`,
         });
       }
     } else {
@@ -909,20 +1163,22 @@ export function buildDcdnOptimizedCombos(params: {
         const rDef = getRegionDefByCodeOrId(r);
         for (const c of regularCats) {
           const cDef = getCategoryDefByCodeOrId(c);
+          const subDef = DCDN_DEFAULT_SUBCATEGORIES.find(
+            (s) => `${DCDN_SUB_PREFIX}${s.subId}` === c
+          );
           combos.push({
             provinceSlug: r,
             categorySlug: c,
-            label: `[DCDN] ${rDef?.name || r.replace(DCDN_REGION_PREFIX, '')} x ${cDef?.name || c.replace(DCDN_CAT_PREFIX, '')}`,
+            label: `[DCDN] ${rDef?.name || r.replace(DCDN_REGION_PREFIX, '')} x ${cDef?.name || subDef?.name || c.replace(/^(?:DCDN_CAT_|DCDN_SUB_)/, '')}`,
           });
         }
       }
     }
-  } else if (combos.length === 0) {
-    // Default fallback: VNR500 + TP. Hồ Chí Minh
-    combos.push({
-      categorySlug: `${DCDN_CAT_PREFIX}vnr500`,
-      label: '[DCDN] Top 500 Doanh nghiệp lớn nhất Việt Nam (?vnr=1)',
-    });
+    return combos;
+  }
+
+  // Empty fallback: ONLY TP. Hồ Chí Minh (never auto-inject vnr500)
+  if (combos.length === 0) {
     combos.push({
       provinceSlug: `${DCDN_REGION_PREFIX}ho-chi-minh`,
       label: '[DCDN] TP. Hồ Chí Minh (Tất cả ngành)',
@@ -932,10 +1188,64 @@ export function buildDcdnOptimizedCombos(params: {
   return combos;
 }
 
+async function fetchDcdnListPageSmart(
+  desktopUrl: string,
+  options: {
+    cookieHeader?: string;
+    signal?: AbortSignal;
+    onRetryLog?: (msg: string) => void;
+    regionLabel?: string;
+    categoryLabel?: string;
+  } = {}
+): Promise<{
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  body: string;
+  errorCode?: string;
+  setCookies?: string[];
+  usedMobile: boolean;
+}> {
+  const mobileUrl = toDcdnMobileListUrl(desktopUrl);
+  if (mobileUrl && mobileUrl !== desktopUrl) {
+    const mobRes = await fetchDcdnResilient(mobileUrl, {
+      ...(options.cookieHeader ? { cookieHeader: options.cookieHeader } : {}),
+      signal: options.signal,
+      onRetryLog: options.onRetryLog,
+      maxRetries: 0,
+      idleBodyCutMs: 1800,
+    });
+    if (mobRes.ok && mobRes.body) {
+      const probe = parseDcdnListHtml(
+        mobRes.body,
+        mobileUrl,
+        options.regionLabel || 'Toàn quốc',
+        options.categoryLabel || 'Địa Chỉ DN'
+      );
+      const validWithContact = probe.companies.filter(
+        (c) => c.directEmails.length > 0 || Boolean(c.websiteUrl)
+      ).length;
+      if (probe.companies.length >= 2 && validWithContact >= 2) {
+        return { ...mobRes, usedMobile: true };
+      }
+    }
+  }
+
+  const deskRes = await fetchDcdnResilient(desktopUrl, {
+    ...(options.cookieHeader ? { cookieHeader: options.cookieHeader } : {}),
+    signal: options.signal,
+    onRetryLog: options.onRetryLog,
+    idleBodyCutMs: 1800,
+  });
+  return { ...deskRes, usedMobile: false };
+}
+
 function buildDcdnPageUrl(params: {
   provinceSlug?: string;
   categorySlug?: string;
   directUrl?: string;
+  subUrlOverride?: string | null;
+  subNameOverride?: string | null;
   page: number;
 }): {
   url: string;
@@ -946,7 +1256,7 @@ function buildDcdnPageUrl(params: {
   const page = Math.max(1, Math.floor(params.page));
 
   if (params.directUrl?.trim()) {
-    const clean = params.directUrl.trim();
+    const clean = toDcdnDesktopListUrl(params.directUrl.trim());
     const hasQuery = clean.includes('?');
     const withoutPage = clean.replace(/([?&])page=\d+/gi, '$1').replace(/[?&]+$/, '');
     const sep = withoutPage.includes('?') ? '&' : hasQuery ? '?' : '?';
@@ -959,6 +1269,21 @@ function buildDcdnPageUrl(params: {
   }
 
   const rDef = getRegionDefByCodeOrId(params.provinceSlug);
+
+  if (params.categorySlug?.startsWith(DCDN_SUB_PREFIX)) {
+    const defSub = DCDN_DEFAULT_SUBCATEGORIES.find(
+      (s) => `${DCDN_SUB_PREFIX}${s.subId}` === params.categorySlug
+    );
+    const baseSubUrl = params.subUrlOverride || defSub?.url || `${DCDN_ORIGIN}/?s=109/dich-vu-thuong-mai-xnk/thuong-mai`;
+    const subLabel = params.subNameOverride || defSub?.name || params.categorySlug;
+    return {
+      url: `${baseSubUrl}${baseSubUrl.includes('?') ? '&' : '?'}page=${page}`,
+      sessionProvinceUrl: rDef ? `${DCDN_ORIGIN}/?diadanh=${rDef.id}/${rDef.code}` : null,
+      regionLabel: rDef?.name || 'Toàn quốc',
+      categoryLabel: subLabel,
+    };
+  }
+
   const cDef = getCategoryDefByCodeOrId(params.categorySlug);
 
   if (cDef?.code === 'vnr500') {
@@ -1019,6 +1344,7 @@ export async function checkDcdnHealth(): Promise<DirectorySourceHealthItem> {
   const res = await fetchDcdnResilient(`${DCDN_ORIGIN}/?diadanh=90/ho-chi-minh&page=1`, {
     maxBytes: 160 * 1024,
     maxRetries: 0,
+    silentDiagnostic: true,
   });
   const latencyMs = res.elapsedMs || Date.now() - startedAt;
 
@@ -1138,6 +1464,8 @@ export async function streamHarvestDcdnForTurbo(params: {
   directUrl?: string;
   maxPages?: number;
   deepFetchDetail?: boolean;
+  useChrome9222?: boolean;
+  getHudStatsLine?: () => string;
   incrementalFastSkip?: boolean;
   knownIndex?: KnownEntityMemoryIndex;
   tv247PaceMode?: Tv247PaceMode;
@@ -1168,10 +1496,25 @@ export async function streamHarvestDcdnForTurbo(params: {
   const incrementalFastSkip = params.incrementalFastSkip !== false;
   const activeKnownIndex = params.knownIndex ?? (await loadKnownEntityMemoryIndex());
 
+  let subUrlOverride: string | null = null;
+  let subNameOverride: string | null = null;
+  if (params.categorySlug?.startsWith(DCDN_SUB_PREFIX)) {
+    const dbSub = await prisma.taxonomyItem.findUnique({
+      where: { type_code: { type: 'CATEGORY', code: params.categorySlug } },
+      select: { url: true, name: true },
+    });
+    if (dbSub) {
+      subUrlOverride = dbSub.url;
+      subNameOverride = dbSub.name;
+    }
+  }
+
   const firstTarget = buildDcdnPageUrl({
     provinceSlug: params.provinceSlug,
     categorySlug: params.categorySlug,
     directUrl: params.directUrl,
+    subUrlOverride,
+    subNameOverride,
     page: 1,
   });
 
@@ -1222,13 +1565,17 @@ export async function streamHarvestDcdnForTurbo(params: {
       provinceSlug: params.provinceSlug,
       categorySlug: params.categorySlug,
       directUrl: params.directUrl,
+      subUrlOverride,
+      subNameOverride,
       page,
     });
 
-    let res = await fetchDcdnResilient(target.url, {
+    let res = await fetchDcdnListPageSmart(target.url, {
       ...(useProvinceSession && localJar ? { cookieHeader: localJar.toHeader() } : {}),
       signal: params.signal,
       onRetryLog: params.onLog,
+      regionLabel: target.regionLabel,
+      categoryLabel: target.categoryLabel,
     });
 
     if (useProvinceSession && localJar && res.ok && res.setCookies) {
@@ -1243,11 +1590,12 @@ export async function streamHarvestDcdnForTurbo(params: {
       );
       const refreshed = await initLocalSession();
       if (refreshed) {
-        res = await fetchDcdnResilient(target.url, {
+        res = await fetchDcdnListPageSmart(target.url, {
           cookieHeader: localJar.toHeader(),
-          maxRetries: 0,
           signal: params.signal,
           onRetryLog: params.onLog,
+          regionLabel: target.regionLabel,
+          categoryLabel: target.categoryLabel,
         });
       }
     }
@@ -1481,6 +1829,17 @@ export async function streamHarvestDcdnForTurbo(params: {
     }
     if (newDirectEmails.length > 0) {
       params.onDirectEmailsSaved?.(newDirectEmails);
+    }
+
+    if (params.useChrome9222) {
+      mirrorObserverUrlNonBlocking({
+        url: target.url,
+        hudTitle: `DCDN Trang ${page}: ${target.categoryLabel}`,
+        statsLine:
+          params.getHudStatsLine?.() ||
+          `DN mới: ${companiesSaved} | Web đẩy Làn 2: ${websitesQueued} | Email DCDN: ${directEmailsSaved}`,
+        recentEmails: newDirectEmails.map((e) => e.email).slice(0, 4),
+      });
     }
 
     pagesScanned += 1;

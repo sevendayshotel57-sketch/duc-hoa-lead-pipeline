@@ -153,6 +153,10 @@ export const UI_CONFIG = {
     stopNowBtn: 'Dừng Quét',
     previewShortBtn: 'Xem thử 1 trang',
     crawlPendingShortBtn: 'Cào tiếp Web chờ',
+    openChromeObserverBtn: 'Mở Chrome 9222 Quan Sát',
+    openingChromeObserverBtn: 'Đang mở 9222...',
+    chromeObserverActiveBtn: '9222 Đang Quan Sát',
+    closeChromeObserverShortBtn: 'Đóng 9222',
     consoleCollapsedLabel: 'Xem nhật ký chẩn đoán phiên trước',
     advancedSettingsTitle: 'Cài đặt nâng cao',
     southeastClusterChip: 'Cụm Tây Ninh - HCM - Bình Dương - Đồng Nai',
@@ -279,11 +283,18 @@ export const UI_CONFIG = {
         dcdn: {
           title: 'Mục Lục Gốc Địa Chỉ Doanh Nghiệp (diachidoanhnghiep.com)',
           subtitle:
-            'Thu thập kép Email trực tiếp (DCDN_DIRECT) và Website doanh nghiệp sang Làn 2 từ 63 tỉnh, 35 ngành thương mại, Top 500 VNR500 & Sàn Chứng Khoán. Đã chặn sẵn hotline/email sàn và cơ quan nhà nước.',
-          syncBtn: 'Đồng Bộ Tỉnh & Ngành Từ Trang Chủ',
+            'Thu thập kép Email trực tiếp (DCDN_DIRECT) và Website doanh nghiệp sang Làn 2 từ 63 tỉnh, 39 nhóm ngành 2 cấp (?n= -> ?s=), Top 500 VNR500 & Sàn Chứng Khoán. Đã chặn sẵn hotline/email sàn và cơ quan nhà nước.',
+          syncBtn: 'Đồng Bộ Tỉnh & Ngành 2 Cấp',
           syncingBtn: 'Đang đồng bộ Địa Chỉ DN...',
           antiExplosionNote:
-            'Chống bùng nổ tự động: chọn >= 6 tỉnh hoặc >= 6 ngành sẽ quét thẳng danh sách tỉnh (/?diadanh=...). VNR500 và Chứng khoán luôn chạy 1 luồng độc lập.',
+            'Chọn trực tiếp các mục con (?s=) để quét đúng tệp B2B nhanh nhất. Không tự chèn VNR500/Chứng khoán khi chưa tích chọn.',
+          dcdnTreeTitle: 'Cây Ngành Nghề 2 Cấp (34 Nhóm B2B & Mục Con ?s=)',
+          dcdnSelectAllB2bBtn: 'Chọn tất cả B2B',
+          dcdnShowAdminToggleLabel: 'Hiện thêm 5 mục Hành chính / Tôn giáo / Báo chí',
+          dcdnSubcategoriesSuffix: 'mục con',
+          dcdnExpandAllBtn: 'Bung mục con',
+          dcdnCollapseAllBtn: 'Thu gọn',
+          dcdnSpecialTitle: 'Danh sách đặc biệt (tùy chọn riêng, không tự chèn ngầm):',
         },
         onlineGov: {
           title: 'Bảng Điều Khiển Kho 54.795 Website Đã Thông Báo / Đăng Ký (IndexTimKiem)',

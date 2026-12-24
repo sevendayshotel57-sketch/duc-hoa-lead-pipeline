@@ -59,6 +59,7 @@ export interface TaxonomyItemData {
   code: string;
   name: string;
   url: string | null;
+  parentCode?: string | null;
   companyCount?: number | null;
   letter?: string | null;
   isParentBold?: boolean;

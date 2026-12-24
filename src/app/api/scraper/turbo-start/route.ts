@@ -6,6 +6,7 @@ import {
 } from '@/services/turbo-engine.service';
 import {
   closeTempChrome9222IfRunning,
+  isChromeObserverKeepOpen,
   isTvvnBridgeOpen,
   shouldCloseChrome9222OnStart,
 } from '@/lib/chrome-temp-9222';
@@ -70,6 +71,7 @@ export async function POST(request: NextRequest) {
     if (
       shouldCloseChrome9222OnStart({
         useChrome9222: body.useChrome9222 === true,
+        observerKeepOpen: isChromeObserverKeepOpen(),
         sources: body.sources,
         allowTvvnCfBridge,
         tvvnBridgeAlreadyOpen,

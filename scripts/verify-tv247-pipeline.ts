@@ -106,13 +106,16 @@ import {
   DCDN_DEFAULT_CATEGORIES,
   DCDN_DEFAULT_REGIONS,
   DCDN_REGION_PREFIX,
+  DCDN_SUB_PREFIX,
   buildDcdnOptimizedCombos,
   checkDcdnHealth,
   cleanDcdnPhone,
   normalizeDcdnListingUrl,
   parseDcdnDetailHtml,
   parseDcdnListHtml,
+  parseDcdnTwoLevelMenuHtml,
   previewDcdn,
+  syncDcdnTaxonomy,
 } from '../src/services/diachidoanhnghiep.service';
 import {
   commitMultiMachineImport,
@@ -2551,9 +2554,9 @@ async function main() {
     true
   );
 
-  // Anti-explosion & priority ordering checks
+  // Gate concurrency & Idle-Body Early Cut mock server test
   dcdnOriginGate.setMode('SINGLE_MACHINE');
-  assert.equal(dcdnOriginGate.getEffectiveConcurrency(), 1, 'DCDN SINGLE_MACHINE phai concurrency=1');
+  assert.equal(dcdnOriginGate.getEffectiveConcurrency(), 3, 'DCDN SINGLE_MACHINE /m/ phai concurrency=3');
   dcdnOriginGate.setMode('MULTI_MACHINE_SAFE');
   assert.equal(dcdnOriginGate.getEffectiveConcurrency(), 1, 'DCDN MULTI_MACHINE_SAFE phai concurrency=1');
   dcdnOriginGate.setMode('SINGLE_MACHINE');
@@ -2565,48 +2568,104 @@ async function main() {
   );
   assert.equal(computeDirectoryGateHardTimeoutMs(undefined), 25000);
 
-  // Full 63 provinces + toan-quoc + ALL categories => exactly 65 combos (vnr500, chung-khoan, ho-chi-minh...)
-  const dcdnAllCombos = buildDcdnOptimizedCombos({
+  // Idle-body early cut test: server sends 6KB HTML with ?x=9999 and hangs socket open 10s
+  const idleServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    const chunk = `<html><body><a href="?x=9999/test">Test</a>${'<div>ok</div>'.repeat(500)}`;
+    res.write(chunk);
+    // Intentionally keep socket open to simulate hanging PHP footer query
+    setTimeout(() => {
+      try { res.end('</body></html>'); } catch { /* destroyed by early cut */ }
+    }, 10_000);
+  });
+  await new Promise<void>((resolve) => idleServer.listen(0, '127.0.0.1', () => resolve()));
+  const idleAddr = idleServer.address();
+  const idlePort = typeof idleAddr === 'object' && idleAddr ? idleAddr.port : 0;
+  try {
+    const tCut0 = Date.now();
+    const cutRes = await fetchDirectoryHtmlResilient(`http://127.0.0.1:${idlePort}/slow-footer`, {
+      headerTimeoutMs: 5000,
+      totalTimeoutMs: 10_000,
+      idleBodyCutMs: 400,
+      maxRetries: 0,
+      silentDiagnostic: true,
+    });
+    const cutMs = Date.now() - tCut0;
+    assert.equal(cutRes.ok, true, 'Idle-body early cut phai tra ok=true');
+    assert.equal(cutRes.status, 200, 'Idle-body early cut phai tra status=200');
+    assert.ok(cutMs < 1500, `Idle-body early cut phai cat trong < 1500ms (thuc te ${cutMs}ms)`);
+  } finally {
+    await new Promise<void>((resolve) => idleServer.close(() => resolve()));
+  }
+
+  // Observer keep-open preservation check
+  assert.equal(
+    shouldCloseChrome9222OnStart({
+      useChrome9222: false,
+      observerKeepOpen: true,
+      sources: ['DIACHIDOANHNGHIEP'],
+    }),
+    false,
+    'Khong duoc dong Chrome 9222 khi observerKeepOpen=true'
+  );
+
+  // 2-level menu parser test (?n= parents -> ?s= subcategories)
+  const sampleMenuHtml = `<html><body>
+    <a href="?n=12/dich-vu-thuong-mai-xnk">Dịch vụ - Thương mại - XNK</a>
+    <a href="?s=109/dich-vu-thuong-mai-xnk/thuong-mai">Thương mại</a>
+    <a href="?s=110/dich-vu-thuong-mai-xnk/tang-le-ma-chay">Tang lễ, ma chay</a>
+    <a href="?n=80/bo-so-ban-nganh">Bộ - Sở - Ban ngành</a>
+    <a href="?s=201/bo-so-ban-nganh/so-nong-nghiep">Sở Nông nghiệp</a>
+  </body></html>`;
+  const parsedMenu = parseDcdnTwoLevelMenuHtml(sampleMenuHtml);
+  assert.ok(parsedMenu.parents.length >= 39, `Phai co >= 39 muc cha ?n= (thuc te ${parsedMenu.parents.length})`);
+  const sub109 = parsedMenu.subcategories.find((s) => s.subId === '109');
+  assert.ok(sub109 && sub109.parentSlug === 'dich-vu-thuong-mai-xnk' && !sub109.isAdmin);
+  const sub110 = parsedMenu.subcategories.find((s) => s.subId === '110');
+  assert.ok(sub110 && sub110.isAdmin === true, 'Tang le, ma chay phai duoc danh dau non-B2B');
+  const sub201 = parsedMenu.subcategories.find((s) => s.subId === '201');
+  assert.ok(sub201 && sub201.isAdmin === true, 'Muc con cua Bo - So - Ban nganh phai la non-B2B');
+
+  // Combo planner: NEVER auto-inject vnr500; dedupe parent when child selected; collapse wide regions
+  const dcdnEmptyFallback = buildDcdnOptimizedCombos({});
+  assert.equal(dcdnEmptyFallback.length, 1);
+  assert.equal(dcdnEmptyFallback[0]?.provinceSlug, `${DCDN_REGION_PREFIX}ho-chi-minh`, 'Khong duoc tu chen vnr500 khi khong chon');
+
+  const dcdnDedupeParentSub = buildDcdnOptimizedCombos({
+    regionCodes: [`${DCDN_REGION_PREFIX}ho-chi-minh`],
+    categoryCodes: [
+      `${DCDN_CAT_PREFIX}dich-vu-thuong-mai-xnk`,
+      `${DCDN_SUB_PREFIX}109`,
+    ],
+  });
+  assert.equal(dcdnDedupeParentSub.length, 1, 'Phai loai muc cha trung lap khi da chon muc con');
+  assert.equal(dcdnDedupeParentSub[0]?.categorySlug, `${DCDN_SUB_PREFIX}109`);
+
+  const dcdnWideWithSubs = buildDcdnOptimizedCombos({
     regionCodes: [
       `${DCDN_REGION_PREFIX}toan-quoc`,
       ...DCDN_DEFAULT_REGIONS.map((r) => `${DCDN_REGION_PREFIX}${r.code}`),
     ],
-    categoryCodes: DCDN_DEFAULT_CATEGORIES.map((c) => `${DCDN_CAT_PREFIX}${c.code}`),
+    categoryCodes: [`${DCDN_SUB_PREFIX}109`, `${DCDN_CAT_PREFIX}xay-dung-xay-lap`],
   });
-  assert.equal(
-    dcdnAllCombos.length,
-    DCDN_DEFAULT_REGIONS.length + 2,
-    `Chon toan bo tinh + nganh phai gop dung 65 combo (thuc te ${dcdnAllCombos.length})`
-  );
-  assert.equal(dcdnAllCombos[0]?.categorySlug, `${DCDN_CAT_PREFIX}vnr500`);
-  assert.equal(dcdnAllCombos[1]?.categorySlug, `${DCDN_CAT_PREFIX}chung-khoan`);
-  assert.equal(dcdnAllCombos[2]?.provinceSlug, `${DCDN_REGION_PREFIX}ho-chi-minh`);
-  assert.ok(
-    dcdnAllCombos.every((c) => c.provinceSlug !== `${DCDN_REGION_PREFIX}toan-quoc`),
-    'Khong duoc trung toan-quoc khi da co danh sach tinh cu the'
-  );
+  assert.equal(dcdnWideWithSubs.length, 2, 'Chon dien rong + 2 nganh/muc con chi chay dung 2 combo do');
 
-  // Threshold >= 4 collapses; 2 x 2 keeps session cross-filter
-  const dcdn4x2 = buildDcdnOptimizedCombos({
-    regionCodes: ['ho-chi-minh', 'binh-duong', 'dong-nai', 'tay-ninh'].map((c) => `${DCDN_REGION_PREFIX}${c}`),
-    categoryCodes: ['dich-vu-thuong-mai-xnk', 'xay-dung-xay-lap'].map((c) => `${DCDN_CAT_PREFIX}${c}`),
+  const dcdnOnlyProvs = buildDcdnOptimizedCombos({
+    regionCodes: [
+      `${DCDN_REGION_PREFIX}toan-quoc`,
+      ...DCDN_DEFAULT_REGIONS.map((r) => `${DCDN_REGION_PREFIX}${r.code}`),
+    ],
+    categoryCodes: [],
   });
-  assert.equal(dcdn4x2.length, 4, '4 tinh x 2 nganh phai tu gop ve 4 tinh');
+  assert.equal(dcdnOnlyProvs.length, DCDN_DEFAULT_REGIONS.length, 'Chi chon 63 tinh + toan-quoc => 63 tinh (bo toan-quoc)');
+  assert.equal(dcdnOnlyProvs[0]?.provinceSlug, `${DCDN_REGION_PREFIX}ho-chi-minh`);
+
+  // 2 provinces x 2 categories keeps session cross-filter
   const dcdn2x2 = buildDcdnOptimizedCombos({
     regionCodes: ['ho-chi-minh', 'tay-ninh'].map((c) => `${DCDN_REGION_PREFIX}${c}`),
     categoryCodes: ['dich-vu-thuong-mai-xnk', 'xay-dung-xay-lap'].map((c) => `${DCDN_CAT_PREFIX}${c}`),
   });
   assert.equal(dcdn2x2.length, 4, '2 tinh x 2 nganh giu nguyen 4 to hop session');
-
-  // 8 provinces x 8 categories + vnr500 => 8 province + 1 vnr500 = 9 combos
-  const dcdnCombos = buildDcdnOptimizedCombos({
-    regionCodes: Array.from({ length: 8 }, (_, i) => `${DCDN_REGION_PREFIX}tinh-${i}`),
-    categoryCodes: [
-      `${DCDN_CAT_PREFIX}vnr500`,
-      ...Array.from({ length: 8 }, (_, i) => `${DCDN_CAT_PREFIX}cat-${i}`),
-    ],
-  });
-  assert.equal(dcdnCombos.length, 9, `DCDN anti-explosion phai con 9 combo (thuc te ${dcdnCombos.length})`);
 
   assert.equal(
     detectDirectUrlSource('https://diachidoanhnghiep.com/?diadanh=90/ho-chi-minh'),
@@ -2687,7 +2746,7 @@ async function main() {
   assert.equal(group18EmailsCount, emailsBefore);
 
   console.log(
-    `18. PASS: DIACHIDOANHNGHIEP (health=${dcdnHealth.status}/${dcdnHealth.statusCode}, ${dcdnLiveSummary}, 0 admin/gov leak, anti-explosion=9 combos, RAM ID skip OK, PMS exclude OK, DB intact ${group18SitesCount}/${group18EmailsCount}).`
+    `18. PASS: DIACHIDOANHNGHIEP (health=${dcdnHealth.status}/${dcdnHealth.statusCode}, ${dcdnLiveSummary}, idle-cut OK, 2-level ?s= tree OK, observer keep-open OK, 0 admin/gov leak, RAM ID skip OK, PMS exclude OK, DB intact ${group18SitesCount}/${group18EmailsCount}).`
   );
 
   console.log('\n=== TAT CA 18 NHOM NGHIEM THU DA DAT 100% ===');

@@ -1676,6 +1676,7 @@ export async function checkTvvnHealth(): Promise<DirectorySourceHealthItem> {
       maxRetries: 0,
       minGateDelayOverrideMs: 0,
       maxGateDelayOverrideMs: 0,
+      silentDiagnostic: true,
     });
     const latencyMs = Date.now() - startedAt;
 

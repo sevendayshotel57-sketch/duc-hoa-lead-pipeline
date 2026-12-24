@@ -38,6 +38,9 @@ interface TempChromeState {
   childPid: number | null;
   launchLock: Promise<{ browser: Browser; page: Page }> | null;
   navLock: Promise<void>;
+  observerKeepOpen: boolean;
+  lastMirrorAtMs: number;
+  mirrorBusy: boolean;
   status: TempChromeStatus;
 }
 
@@ -53,6 +56,9 @@ function getChromeState(): TempChromeState {
       childPid: null,
       launchLock: null,
       navLock: Promise.resolve(),
+      observerKeepOpen: false,
+      lastMirrorAtMs: 0,
+      mirrorBusy: false,
       status: {
         isOpen: false,
         port: 9222,
@@ -63,6 +69,14 @@ function getChromeState(): TempChromeState {
     };
   }
   return globalChrome.__tv247TempChrome;
+}
+
+export function isChromeObserverKeepOpen(): boolean {
+  return Boolean(getChromeState().observerKeepOpen);
+}
+
+export function setChromeObserverKeepOpen(val: boolean): void {
+  getChromeState().observerKeepOpen = Boolean(val);
 }
 
 function detectWindowsChromePath(): string | null {
@@ -268,6 +282,8 @@ export async function closeAndCleanTempChrome(): Promise<TempChromeStatus> {
   st.browser = null;
   st.page = null;
   st.childPid = null;
+  st.observerKeepOpen = false;
+  st.mirrorBusy = false;
 
   // Preserve TVVN_PERSISTENT_PROFILE_DIR in os.tmpdir() so cf_clearance survives restarts
   st.status.isOpen = false;
@@ -308,7 +324,7 @@ export async function fetchHtmlViaTempChrome(
 
   try {
     const { page } = await launchOrConnectTempChrome(options.preferredHostSuffix);
-    const navTimeout = Math.min(options.timeoutMs ?? 8000, 8000);
+    const navTimeout = Math.min(Math.max(3000, options.timeoutMs ?? 15000), 25000);
 
     st.status.currentUrl = url;
     st.status.lastAction = options.actionLabel || `Đang mở ${url.slice(0, 70)}`;
@@ -362,11 +378,26 @@ export async function fetchHtmlViaTempChrome(
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Lỗi tải trang Chrome';
       const curUrl = page.url();
-      const isDeadNavError =
+      const isHardError =
         curUrl.startsWith('chrome-error://') ||
-        /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_|ERR_ADDRESS_UNREACHABLE|HARD_TIMEOUT/i.test(errMsg);
+        /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_|ERR_ADDRESS_UNREACHABLE/i.test(errMsg);
 
-      if (isDeadNavError) {
+      if (!isHardError) {
+        await page.evaluate(() => window.stop()).catch(() => {});
+        const rescuedHtml = await withHardTimeout(
+          page.content().catch(() => ''),
+          1500,
+          undefined,
+          ''
+        ).catch(() => '');
+        if (rescuedHtml.length > 1500) {
+          await updateTempChromeHud(options.actionLabel || curUrl || url.slice(0, 70));
+          st.status.currentUrl = curUrl || url;
+          return { ok: true, status: 200, finalUrl: curUrl || url, body: rescuedHtml };
+        }
+      }
+
+      if (isHardError || /HARD_TIMEOUT/i.test(errMsg)) {
         await resetErrorTab();
         return {
           ok: false,
@@ -580,15 +611,116 @@ export async function isTvvnBridgeOpen(): Promise<boolean> {
 
 export function shouldCloseChrome9222OnStart(params: {
   useChrome9222?: boolean;
+  observerKeepOpen?: boolean;
   sources?: string[];
   allowTvvnCfBridge?: boolean;
   tvvnBridgeAlreadyOpen?: boolean;
 }): boolean {
   if (params.useChrome9222 === true) return false;
+  if (params.observerKeepOpen === true) return false;
   const includesTvvn = Array.isArray(params.sources) && params.sources.includes('TRANGVANGVIETNAM');
   if (includesTvvn && params.allowTvvnCfBridge !== false) return false;
   if (includesTvvn && params.tvvnBridgeAlreadyOpen === true) return false;
   return true;
+}
+
+export async function openObserverChrome(
+  url = 'https://diachidoanhnghiep.com/',
+  hudText = 'Chrome 9222 đã mở sẵn sàng quan sát trực tiếp'
+): Promise<TempChromeStatus> {
+  const st = getChromeState();
+  st.observerKeepOpen = true;
+  const status = await openUrlInTempChrome(url, hudText);
+  await updateTempChromeHud(hudText);
+  return { ...status, isOpen: true };
+}
+
+export function mirrorObserverUrlNonBlocking(params: {
+  url?: string;
+  hudTitle: string;
+  statsLine: string;
+  recentEmails?: string[];
+}): void {
+  const st = getChromeState();
+  if (st.mirrorBusy) return;
+  st.mirrorBusy = true;
+
+  void (async () => {
+    try {
+      const open = await isPort9222Open();
+      if (!open) return;
+
+      const { page } = await launchOrConnectTempChrome();
+      if (!page || page.isClosed()) return;
+
+      const curUrl = page.url() || '';
+      const isHoldingTvvnBridge = /(?:trangvangvietnam\.com|yellowpages\.vn)/i.test(curUrl);
+      const now = Date.now();
+      const canNavigate =
+        Boolean(params.url) &&
+        !isHoldingTvvnBridge &&
+        now - st.lastMirrorAtMs >= 2500 &&
+        params.url !== curUrl;
+
+      if (canNavigate && params.url) {
+        st.lastMirrorAtMs = now;
+        st.status.currentUrl = params.url;
+        st.status.lastAction = params.hudTitle;
+        await page
+          .goto(params.url, { waitUntil: 'domcontentloaded', timeout: 10000 })
+          .catch(() => {});
+      }
+
+      const emails = (params.recentEmails || []).filter(Boolean).slice(0, 4);
+      const hudLines = [
+        params.hudTitle,
+        params.statsLine,
+        ...(emails.length > 0 ? [`Email mới: ${emails.join(' | ')}`] : []),
+      ];
+      await page
+        .evaluate((lines: string[]) => {
+          if (!document.body) return;
+          let box = document.getElementById('tv247-observer-hud');
+          if (!box) {
+            box = document.createElement('div');
+            box.id = 'tv247-observer-hud';
+            box.style.position = 'fixed';
+            box.style.top = '12px';
+            box.style.right = '12px';
+            box.style.zIndex = '2147483647';
+            box.style.maxWidth = '380px';
+            box.style.padding = '10px 14px';
+            box.style.borderRadius = '10px';
+            box.style.background = 'rgba(255, 255, 255, 0.96)';
+            box.style.color = '#0F172A';
+            box.style.border = '1.5px solid #1D4ED8';
+            box.style.boxShadow = '0 6px 18px rgba(15, 23, 42, 0.16)';
+            box.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+            box.style.fontSize = '12px';
+            box.style.lineHeight = '1.45';
+            document.body.appendChild(box);
+          }
+          box.textContent = '';
+          lines.forEach((line, idx) => {
+            const row = document.createElement('div');
+            row.style.fontWeight = idx === 0 ? '700' : '500';
+            row.style.color = idx === 0 ? '#1D4ED8' : idx === 1 ? '#0F172A' : '#15803D';
+            row.style.wordBreak = 'break-word';
+            row.textContent = line;
+            box.appendChild(row);
+          });
+        }, hudLines)
+        .catch(() => {});
+
+      if (emails.length > 0 && !isHoldingTvvnBridge) {
+        await highlightGmailsOnTempChrome(emails);
+      }
+    } catch {
+      // Never block or throw from observer mirroring
+    } finally {
+      st.mirrorBusy = false;
+    }
+  })();
 }
 
 export async function openTvvnCloudflareBridge(

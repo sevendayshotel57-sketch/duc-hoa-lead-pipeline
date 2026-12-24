@@ -76,6 +76,9 @@ export function DirectoryHarvestTab({
   const [deepFetchTvvnDetail, setDeepFetchTvvnDetail] = useState(true);
   const [deepFetchDcdnDetail, setDeepFetchDcdnDetail] = useState(false);
   const [dcdnSyncingNative, setDcdnSyncingNative] = useState(false);
+  const [dcdnShowAdminGroups, setDcdnShowAdminGroups] = useState(false);
+  const [dcdnExpandedParents, setDcdnExpandedParents] = useState<Record<string, boolean>>({});
+  const [openingChromeObserver, setOpeningChromeObserver] = useState(false);
   const [cddnScanSitemap, setCddnScanSitemap] = useState(false);
   const [cddnGmailOnlyUnlock, setCddnGmailOnlyUnlock] = useState(false);
 
@@ -627,20 +630,57 @@ export function DirectoryHarvestTab({
     }
   };
 
-  const handleCloseTempChrome = async () => {
+  const handleOpenChromeObserver = async () => {
+    setOpeningChromeObserver(true);
     try {
-      const res = await fetch('/api/scraper/stop', {
+      const targetUrl =
+        activeViewSource === 'DIACHIDOANHNGHIEP'
+          ? 'https://diachidoanhnghiep.com/'
+          : activeViewSource === 'TRANGVANGVIETNAM'
+            ? 'https://www.trangvangvietnam.com/'
+            : activeViewSource === 'ONLINEGOV'
+              ? 'https://dichvucong.online.gov.vn/searchProfile/IndexTimKiem?KeySearch='
+              : activeViewSource === 'CONGDONGDOANHNGHIEP'
+                ? 'https://congdongdoanhnghiep.vn/doanh-nghiep'
+                : 'https://trangvang247.com/';
+      const res = await fetch('/api/scraper/chrome-observer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'CLOSE_CHROME' }),
+        body: JSON.stringify({ action: 'OPEN', url: targetUrl }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || UI_CONFIG.errors.genericError);
+      }
+      setUseChrome9222(true);
+      onNotify('success', 'Đã mở cửa sổ Chrome 9222 sẵn sàng quan sát trực tiếp.');
+      await onRefreshDashboard();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setOpeningChromeObserver(false);
+    }
+  };
+
+  const handleCloseChromeObserver = async () => {
+    try {
+      const res = await fetch('/api/scraper/chrome-observer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'CLOSE' }),
       });
       if (res.ok) {
+        setUseChrome9222(false);
         onNotify('success', UI_CONFIG.messages.chromeClosed);
         await onRefreshDashboard();
       }
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
     }
+  };
+
+  const handleCloseTempChrome = async () => {
+    await handleCloseChromeObserver();
   };
 
   const handleRetryDeadDns = async () => {
@@ -1017,6 +1057,48 @@ export function DirectoryHarvestTab({
                   {pendingWebsitesCount.toLocaleString('vi-VN')})
                 </span>
               </button>
+            )}
+
+            {!(chromeStatus?.isOpen || useChrome9222) ? (
+              <button
+                type="button"
+                disabled={openingChromeObserver}
+                onClick={() => void handleOpenChromeObserver()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                <EyeIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {openingChromeObserver
+                    ? UI_CONFIG.harvest.openingChromeObserverBtn
+                    : UI_CONFIG.harvest.openChromeObserverBtn}
+                </span>
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setUseChrome9222((v) => !v)}
+                  className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                    useChrome9222
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-[#E2E8F0] bg-[#FFFFFF] text-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      useChrome9222 ? 'bg-emerald-500' : 'bg-slate-400'
+                    }`}
+                  />
+                  <span>{UI_CONFIG.harvest.chromeObserverActiveBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCloseChromeObserver()}
+                  className="inline-flex min-h-[38px] items-center rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100"
+                >
+                  {UI_CONFIG.harvest.closeChromeObserverShortBtn}
+                </button>
+              </div>
             )}
 
             {!running ? (
@@ -1995,7 +2077,7 @@ export function DirectoryHarvestTab({
               </div>
             </div>
 
-            {activeViewSource !== 'TRANGVANGVIETNAM' && (
+            {activeViewSource !== 'TRANGVANGVIETNAM' && activeViewSource !== 'DIACHIDOANHNGHIEP' && (
               <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[#0F172A]">
@@ -2062,10 +2144,248 @@ export function DirectoryHarvestTab({
                 </div>
               </div>
             )}
+            {activeViewSource === 'DIACHIDOANHNGHIEP' && (() => {
+              const allDcdnCats = activeCategories;
+              const specialItems = allDcdnCats.filter((c) => c.letter === 'SPECIAL');
+              const subItems = allDcdnCats.filter((c) => c.code.startsWith('DCDN_SUB_'));
+              const parentItems = allDcdnCats.filter(
+                (c) => c.code.startsWith('DCDN_CAT_') && c.letter !== 'SPECIAL'
+              );
+              const childrenByParent = new Map<string, TaxonomyItemData[]>();
+              for (const sub of subItems) {
+                const pk = sub.parentCode || '';
+                if (!childrenByParent.has(pk)) childrenByParent.set(pk, []);
+                childrenByParent.get(pk)!.push(sub);
+              }
+              const qLower = categoryQuery.trim().toLowerCase();
+              const visibleParents = parentItems.filter((p) => {
+                if (!dcdnShowAdminGroups && p.letter === 'ADMIN') return false;
+                if (!qLower) return true;
+                if (p.name.toLowerCase().includes(qLower)) return true;
+                const kids = childrenByParent.get(p.code) || [];
+                return kids.some(
+                  (k) =>
+                    (dcdnShowAdminGroups || k.letter !== 'ADMIN') &&
+                    k.name.toLowerCase().includes(qLower)
+                );
+              });
+
+              const toggleDcdnParentWithKids = (parent: TaxonomyItemData) => {
+                const kids = (childrenByParent.get(parent.code) || []).filter(
+                  (k) => dcdnShowAdminGroups || k.letter !== 'ADMIN'
+                );
+                const groupCodes = [parent.code, ...kids.map((k) => k.code)];
+                const allSelected =
+                  kids.length > 0
+                    ? kids.every((k) => selectedCategories.includes(k.code))
+                    : selectedCategories.includes(parent.code);
+                if (allSelected) {
+                  const drop = new Set(groupCodes);
+                  setSelectedCategories((prev) => prev.filter((x) => !drop.has(x)));
+                } else {
+                  setSelectedCategories((prev) => Array.from(new Set([...prev, ...groupCodes])));
+                }
+              };
+
+              const handleSelectAllDcdnB2b = () => {
+                const toAdd: string[] = [];
+                for (const p of parentItems) {
+                  if (p.letter === 'ADMIN') continue;
+                  toAdd.push(p.code);
+                  const kids = (childrenByParent.get(p.code) || []).filter(
+                    (k) => k.letter !== 'ADMIN'
+                  );
+                  for (const k of kids) toAdd.push(k.code);
+                }
+                setSelectedCategories((prev) => Array.from(new Set([...prev, ...toAdd])));
+              };
+
+              return (
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#0F172A]">
+                      {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnTreeTitle} ({activeSelectedCategoryCount})
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        disabled={running}
+                        onClick={handleSelectAllDcdnB2b}
+                        className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnSelectAllB2bBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allOpen: Record<string, boolean> = {};
+                          for (const p of parentItems) allOpen[p.code] = true;
+                          setDcdnExpandedParents(allOpen);
+                        }}
+                        className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnExpandAllBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDcdnExpandedParents({})}
+                        className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnCollapseAllBtn}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={running}
+                        onClick={() => {
+                          const activeSet = new Set(allDcdnCats.map((c) => c.code));
+                          setSelectedCategories((prev) =>
+                            prev.filter((code) => !activeSet.has(code))
+                          );
+                        }}
+                        className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#64748B] hover:bg-slate-50"
+                      >
+                        {UI_CONFIG.harvest.clearSelectBtn}
+                      </button>
+                    </div>
+                  </div>
+
+                  {specialItems.length > 0 && (
+                    <div className="mt-2 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-2">
+                      <div className="text-[11px] font-medium text-[#64748B]">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnSpecialTitle}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-2">
+                        {specialItems.map((sp) => (
+                          <label
+                            key={sp.code}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-1 text-xs text-[#0F172A]"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedCategories.includes(sp.code)}
+                              disabled={running}
+                              onChange={() => toggleCategory(sp.code)}
+                              className="h-4 w-4 rounded border-slate-300"
+                            />
+                            <span>{sp.name}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <input
+                      type="text"
+                      value={categoryQuery}
+                      onChange={(e) => setCategoryQuery(e.target.value)}
+                      placeholder={UI_CONFIG.harvest.categorySearchPlaceholder}
+                      className="min-h-[38px] flex-1 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+                    />
+                    <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] text-[#64748B]">
+                      <input
+                        type="checkbox"
+                        checked={dcdnShowAdminGroups}
+                        onChange={(e) => setDcdnShowAdminGroups(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300"
+                      />
+                      <span>{UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnShowAdminToggleLabel}</span>
+                    </label>
+                  </div>
+
+                  <div className="mt-2 max-h-60 space-y-1.5 overflow-y-auto pr-1">
+                    {visibleParents.map((parent) => {
+                      const rawKids = (childrenByParent.get(parent.code) || []).filter(
+                        (k) => dcdnShowAdminGroups || k.letter !== 'ADMIN'
+                      );
+                      const kids = qLower
+                        ? rawKids.filter(
+                            (k) =>
+                              k.name.toLowerCase().includes(qLower) ||
+                              parent.name.toLowerCase().includes(qLower)
+                          )
+                        : rawKids;
+                      const selectedKidCount = rawKids.filter((k) =>
+                        selectedCategories.includes(k.code)
+                      ).length;
+                      const parentChecked =
+                        rawKids.length > 0
+                          ? selectedKidCount === rawKids.length
+                          : selectedCategories.includes(parent.code);
+                      const expanded = Boolean(dcdnExpandedParents[parent.code]) || Boolean(qLower && kids.length > 0);
+
+                      return (
+                        <div
+                          key={parent.code}
+                          className="rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs font-semibold text-[#0F172A]">
+                              <input
+                                type="checkbox"
+                                checked={parentChecked}
+                                disabled={running}
+                                onChange={() => toggleDcdnParentWithKids(parent)}
+                                className="h-4 w-4 shrink-0 rounded border-slate-300"
+                              />
+                              <span className="truncate">{parent.name}</span>
+                              {parent.letter === 'ADMIN' && (
+                                <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-normal text-[#64748B]">
+                                  Hành chính
+                                </span>
+                              )}
+                            </label>
+                            {rawKids.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDcdnExpandedParents((prev) => ({
+                                    ...prev,
+                                    [parent.code]: !prev[parent.code],
+                                  }))
+                                }
+                                className="shrink-0 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[10px] font-medium text-[#64748B] hover:text-[#0F172A]"
+                              >
+                                {selectedKidCount}/{rawKids.length}{' '}
+                                {UI_CONFIG.harvest.sources.nativeCatalog.dcdn.dcdnSubcategoriesSuffix}
+                              </button>
+                            )}
+                          </div>
+                          {expanded && kids.length > 0 && (
+                            <div className="mt-1.5 grid grid-cols-1 gap-1 border-t border-[#E2E8F0] pl-5 pt-1.5 sm:grid-cols-2">
+                              {kids.map((kid) => {
+                                const kidChecked = selectedCategories.includes(kid.code);
+                                return (
+                                  <label
+                                    key={kid.code}
+                                    className={`flex min-h-[30px] cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] ${
+                                      kidChecked
+                                        ? 'bg-blue-50/70 font-medium text-blue-700'
+                                        : 'text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={kidChecked}
+                                      disabled={running}
+                                      onChange={() => toggleCategory(kid.code)}
+                                      className="h-3.5 w-3.5 shrink-0 rounded border-slate-300"
+                                    />
+                                    <span className="truncate">{kid.name}</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
-
-        {/* Compact 1-Line Keyword & Max Pages Bar */}
         <div className="mt-3 flex flex-col gap-2.5 border-t border-[#E2E8F0] pt-3 sm:flex-row sm:items-end">
           <div className="min-w-0 flex-1">
             <label className="block text-[11px] font-medium text-[#64748B]">
