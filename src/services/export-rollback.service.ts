@@ -10,7 +10,18 @@ import type {
   PmsExportPreviewSummary,
   PmsRecipientNameMode,
   PmsSafetyTier,
+  SesTierFilterMode,
 } from '@/types/tv247';
+import {
+  PUBLIC_FREE_EMAIL_DOMAINS,
+  SES_SAFE_LIMITS,
+} from '@/config/email-filter-rules';
+import {
+  loadExclusionLookup,
+  normalizeStrictEmail,
+  type ExclusionLookup,
+} from '@/services/ses-exclusion.service';
+import { evaluateTiers1To3 } from '@/services/ses-safe-pipeline.service';
 
 export interface GmailExportFilter {
   emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
@@ -24,6 +35,7 @@ export interface GmailExportFilter {
     | 'UNVERIFIED'
     | 'DEAD';
   origin?: GmailFoundOriginFilter;
+  sesTier?: SesTierFilterMode;
   q?: string;
 }
 
@@ -41,6 +53,9 @@ export function buildGmailWhereClause(filter: GmailExportFilter): Prisma.Busines
   }
   if (filter.origin && filter.origin !== 'ALL') {
     andConditions.push({ foundOrigin: filter.origin });
+  }
+  if (filter.sesTier && filter.sesTier !== 'ALL') {
+    andConditions.push({ sesTier: filter.sesTier });
   }
 
   const mode = filter.statusMode || 'ALL_USABLE';
@@ -574,6 +589,9 @@ export function buildPmsExportWhereClause(
   if (filter.origin && filter.origin !== 'ALL') {
     andConditions.push({ foundOrigin: filter.origin });
   }
+  if (filter.sesTier && filter.sesTier !== 'ALL') {
+    andConditions.push({ sesTier: filter.sesTier });
+  }
 
   // Always protect sending reputation in FILTERED_SAFE mode
   andConditions.push({
@@ -581,9 +599,14 @@ export function buildPmsExportWhereClause(
   });
   andConditions.push({ auditStatus: { not: 'CONFIRMED_JUNK' } });
 
-  const tier: PmsSafetyTier = pmsOptions.pmsSafetyTier || 'LIVE_AND_VALID_MX';
-  if (tier === 'STRICT_LIVE_ONLY') {
+  const tier: PmsSafetyTier = pmsOptions.pmsSafetyTier || 'SES_SAFE_TIER_1';
+  if (tier === 'SES_SAFE_TIER_1') {
+    andConditions.push({ sesTier: 'SAFE_TIER_1' });
+    andConditions.push({ isCatchAll: false });
+    andConditions.push({ verifyStatus: { not: 'CATCH_ALL' } });
+  } else if (tier === 'STRICT_LIVE_ONLY') {
     andConditions.push({ verifyStatus: 'LIVE' });
+    andConditions.push({ isCatchAll: false });
   } else {
     andConditions.push({
       verifyStatus: { in: ['LIVE', 'SYNTAX_MX_OK', 'TEMP_DEFERRED', 'CATCH_ALL'] },
@@ -614,31 +637,63 @@ export interface PmsExportRowInput {
   companyName: string;
   suggestedCompany?: string | null;
   phone?: string | null;
+  isCatchAll?: boolean;
+  verifyStatus?: string | null;
+  auditStatus?: string | null;
+  sesTier?: string | null;
 }
 
-export function buildPmsMarketingWorkbookFromRows(
+export function filterAndFormatPmsRows(
   records: PmsExportRowInput[],
-  pmsOptions: PmsExportOptions = {}
-): {
-  buffer: Buffer;
-  totalEligible: number;
-  totalChunks: number;
-  chunkPage: number;
-  exportedRows: number;
-} {
+  pmsOptions: PmsExportOptions = {},
+  exclusionLookup?: ExclusionLookup
+): Array<[string, string, string, string]> {
   const mode: PmsRecipientNameMode = pmsOptions.recipientNameMode || 'COMPANY_FULL';
   const fallbackName = pmsOptions.fallbackName || '';
+  const isSafeMode = pmsOptions.pmsMode !== 'ALL_RAW_NO_CHECK';
+  const safetyTier: PmsSafetyTier = pmsOptions.pmsSafetyTier || 'SES_SAFE_TIER_1';
+  const applyStrictSanitizer = isSafeMode && (safetyTier === 'SES_SAFE_TIER_1' || safetyTier === 'STRICT_LIVE_ONLY');
 
   const seenEmails = new Set<string>();
   const dedupedRows: Array<[string, string, string, string]> = [];
 
   for (const r of records) {
-    const normalizedEmail = String(r.email || '').trim().toLowerCase();
+    const normalizedEmail = applyStrictSanitizer
+      ? normalizeStrictEmail(r.email || '')
+      : String(r.email || '').trim().toLowerCase();
+
     if (!normalizedEmail || !normalizedEmail.includes('@') || !PMS_EMAIL_REGEX.test(normalizedEmail)) {
       continue;
     }
     if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(normalizedEmail)) continue;
     if (seenEmails.has(normalizedEmail)) continue;
+
+    // Defense-in-depth checks for SES Safe Mode exports
+    if (applyStrictSanitizer) {
+      if (r.isCatchAll === true || r.verifyStatus === 'CATCH_ALL' || r.verifyStatus === 'DEAD') {
+        continue;
+      }
+      if (safetyTier === 'SES_SAFE_TIER_1' && r.sesTier && r.sesTier !== 'SAFE_TIER_1') {
+        continue;
+      }
+      const localCheck = evaluateTiers1To3({
+        rawEmail: normalizedEmail,
+        auditStatus: r.auditStatus,
+        exclusionLookup,
+      });
+      if (localCheck.rejected) continue;
+      if (localCheck.isDomainPenalizedBounceCluster) continue;
+      if (
+        exclusionLookup &&
+        localCheck.domain &&
+        !PUBLIC_FREE_EMAIL_DOMAINS.has(localCheck.domain) &&
+        (exclusionLookup.penalizedDomainMap.get(localCheck.domain) || 0) >=
+          SES_SAFE_LIMITS.hardBounceDomainThreshold
+      ) {
+        continue;
+      }
+    }
+
     seenEmails.add(normalizedEmail);
 
     const recipientName = formatRecipientNameForPms(
@@ -652,6 +707,32 @@ export function buildPmsMarketingWorkbookFromRows(
     // Column D MUST be exact lowercase string 'false'
     dedupedRows.push([normalizedEmail, recipientName, normalizedPhone, 'false']);
   }
+
+  return dedupedRows;
+}
+
+export function buildPmsCsvFromFormattedRows(
+  rows: Array<[string, string, string, string]>
+): Buffer {
+  const csvLines = [PMS_EMAIL_HEADERS.map(escapeCsvCell).join(',')];
+  for (const row of rows) {
+    csvLines.push(row.map((c) => escapeCsvCell(String(c))).join(','));
+  }
+  return Buffer.from('\uFEFF' + csvLines.join('\r\n'), 'utf8');
+}
+
+export function buildPmsMarketingWorkbookFromRows(
+  records: PmsExportRowInput[],
+  pmsOptions: PmsExportOptions = {},
+  exclusionLookup?: ExclusionLookup
+): {
+  buffer: Buffer;
+  totalEligible: number;
+  totalChunks: number;
+  chunkPage: number;
+  exportedRows: number;
+} {
+  const dedupedRows = filterAndFormatPmsRows(records, pmsOptions, exclusionLookup);
 
   const totalEligible = dedupedRows.length;
   const rawChunkSize = Number(pmsOptions.chunkSize || 0);
@@ -688,21 +769,27 @@ export async function previewPmsMarketingExportStats(
   filter: GmailExportFilter,
   pmsOptions: PmsExportOptions = {}
 ): Promise<PmsExportPreviewSummary> {
-  const rows = await prisma.businessGmail.findMany({
-    where: buildPmsExportWhereClause(filter, pmsOptions),
-    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: { email: true },
-  });
+  const isSafeMode = pmsOptions.pmsMode !== 'ALL_RAW_NO_CHECK';
+  const [rows, exclusionLookup] = await Promise.all([
+    prisma.businessGmail.findMany({
+      where: buildPmsExportWhereClause(filter, pmsOptions),
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        email: true,
+        companyName: true,
+        suggestedCompany: true,
+        phone: true,
+        isCatchAll: true,
+        verifyStatus: true,
+        auditStatus: true,
+        sesTier: true,
+      },
+    }),
+    isSafeMode ? loadExclusionLookup() : Promise.resolve(undefined),
+  ]);
 
-  const seenEmails = new Set<string>();
-  for (const r of rows) {
-    const email = String(r.email || '').trim().toLowerCase();
-    if (!email || !email.includes('@') || !PMS_EMAIL_REGEX.test(email)) continue;
-    if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(email)) continue;
-    seenEmails.add(email);
-  }
-
-  const totalEligible = seenEmails.size;
+  const dedupedRows = filterAndFormatPmsRows(rows, pmsOptions, exclusionLookup);
+  const totalEligible = dedupedRows.length;
   const rawChunkSize = Number(pmsOptions.chunkSize || 0);
   const chunkSize = Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 0;
   const totalChunks = chunkSize > 0 ? Math.max(1, Math.ceil(totalEligible / chunkSize)) : 1;
@@ -712,6 +799,141 @@ export async function previewPmsMarketingExportStats(
     totalChunks,
     chunkSize,
     regionSlug: pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName),
+  };
+}
+
+export async function exportPmsMarketingCsvBuffer(
+  filter: GmailExportFilter,
+  pmsOptions: PmsExportOptions = {}
+): Promise<{
+  buffer: Buffer;
+  filename: string;
+  contentType: string;
+  totalRows: number;
+  totalEligible: number;
+  totalChunks: number;
+  chunkPage: number;
+}> {
+  const isSafeMode = pmsOptions.pmsMode !== 'ALL_RAW_NO_CHECK';
+  const [records, exclusionLookup] = await Promise.all([
+    prisma.businessGmail.findMany({
+      where: buildPmsExportWhereClause(filter, pmsOptions),
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        email: true,
+        companyName: true,
+        suggestedCompany: true,
+        phone: true,
+        isCatchAll: true,
+        verifyStatus: true,
+        auditStatus: true,
+        sesTier: true,
+      },
+    }),
+    isSafeMode ? loadExclusionLookup() : Promise.resolve(undefined),
+  ]);
+
+  const dedupedRows = filterAndFormatPmsRows(records, pmsOptions, exclusionLookup);
+  const totalEligible = dedupedRows.length;
+  const rawChunkSize = Number(pmsOptions.chunkSize || 0);
+  const chunkSize = Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 0;
+  const totalChunks = chunkSize > 0 ? Math.max(1, Math.ceil(totalEligible / chunkSize)) : 1;
+  const rawPage = Number(pmsOptions.chunkPage || 1);
+  const chunkPage =
+    Number.isFinite(rawPage) && rawPage >= 1
+      ? Math.min(totalChunks, Math.floor(rawPage))
+      : 1;
+
+  const slicedRows =
+    chunkSize > 0
+      ? dedupedRows.slice((chunkPage - 1) * chunkSize, chunkPage * chunkSize)
+      : dedupedRows;
+
+  const buffer = buildPmsCsvFromFormattedRows(slicedRows);
+  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
+  const stamp = formatLocalTimestampForFilename();
+  const prefix = isSafeMode ? 'pms-7days-safe' : 'pms-7days-all-emails';
+
+  return {
+    buffer,
+    filename: `${prefix}-${regionSlug}-${slicedRows.length}rows-lo${chunkPage}-${stamp}.csv`,
+    contentType: 'text/csv; charset=utf-8',
+    totalRows: slicedRows.length,
+    totalEligible,
+    totalChunks,
+    chunkPage,
+  };
+}
+
+export async function exportPmsMarketingZipBuffer(
+  filter: GmailExportFilter,
+  pmsOptions: PmsExportOptions = {},
+  innerFormat: 'csv' | 'xlsx' = 'csv'
+): Promise<{
+  buffer: Buffer;
+  filename: string;
+  contentType: string;
+  totalRows: number;
+  totalEligible: number;
+  totalChunks: number;
+  chunkPage: number;
+}> {
+  const isSafeMode = pmsOptions.pmsMode !== 'ALL_RAW_NO_CHECK';
+  const [records, exclusionLookup] = await Promise.all([
+    prisma.businessGmail.findMany({
+      where: buildPmsExportWhereClause(filter, pmsOptions),
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        email: true,
+        companyName: true,
+        suggestedCompany: true,
+        phone: true,
+        isCatchAll: true,
+        verifyStatus: true,
+        auditStatus: true,
+        sesTier: true,
+      },
+    }),
+    isSafeMode ? loadExclusionLookup() : Promise.resolve(undefined),
+  ]);
+
+  const dedupedRows = filterAndFormatPmsRows(records, pmsOptions, exclusionLookup);
+  const totalEligible = dedupedRows.length;
+  const rawChunkSize = Number(pmsOptions.chunkSize || 0);
+  const chunkSize =
+    Number.isFinite(rawChunkSize) && rawChunkSize > 0
+      ? Math.floor(rawChunkSize)
+      : SES_SAFE_LIMITS.defaultPmsExportChunkSize;
+  const totalChunks = Math.max(1, Math.ceil(totalEligible / chunkSize));
+  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
+  const stamp = formatLocalTimestampForFilename();
+  const prefix = isSafeMode ? 'pms-7days-safe' : 'pms-7days-all-emails';
+
+  const zipEntries: Array<{ name: string; data: Buffer }> = [];
+  for (let page = 1; page <= totalChunks; page += 1) {
+    const slice = dedupedRows.slice((page - 1) * chunkSize, page * chunkSize);
+    if (slice.length === 0 && totalChunks > 1) continue;
+    const entryName = `${prefix}-${regionSlug}-lo${page}-${slice.length}rows.${innerFormat}`;
+    const data =
+      innerFormat === 'xlsx'
+        ? buildSimpleXlsxBuffer(PMS_EMAIL_HEADERS, slice, {
+            sheetName: PMS_EMAIL_SHEET_NAME,
+            colWidths: PMS_EMAIL_COL_WIDTHS,
+            headerFillRgb: 'FFFDE68A',
+            headerFontRgb: 'FF0F172A',
+          })
+        : buildPmsCsvFromFormattedRows(slice);
+    zipEntries.push({ name: entryName, data });
+  }
+
+  return {
+    buffer: buildMinimalZip(zipEntries),
+    filename: `${prefix}-${regionSlug}-${totalChunks}lo-${totalEligible}rows-${stamp}.zip`,
+    contentType: 'application/zip',
+    totalRows: totalEligible,
+    totalEligible,
+    totalChunks,
+    chunkPage: 1,
   };
 }
 
@@ -727,25 +949,33 @@ export async function exportPmsMarketingExcelBuffer(
   totalChunks: number;
   chunkPage: number;
 }> {
-  const records = await prisma.businessGmail.findMany({
-    where: buildPmsExportWhereClause(filter, pmsOptions),
-    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: {
-      email: true,
-      companyName: true,
-      suggestedCompany: true,
-      phone: true,
-    },
-  });
+  const isSafeMode = pmsOptions.pmsMode !== 'ALL_RAW_NO_CHECK';
+  const [records, exclusionLookup] = await Promise.all([
+    prisma.businessGmail.findMany({
+      where: buildPmsExportWhereClause(filter, pmsOptions),
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        email: true,
+        companyName: true,
+        suggestedCompany: true,
+        phone: true,
+        isCatchAll: true,
+        verifyStatus: true,
+        auditStatus: true,
+        sesTier: true,
+      },
+    }),
+    isSafeMode ? loadExclusionLookup() : Promise.resolve(undefined),
+  ]);
 
-  const built = buildPmsMarketingWorkbookFromRows(records, pmsOptions);
+  const built = buildPmsMarketingWorkbookFromRows(records, pmsOptions, exclusionLookup);
   const isAllRaw = pmsOptions.pmsMode === 'ALL_RAW_NO_CHECK';
   const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
   const stamp = formatLocalTimestampForFilename();
 
   const filename = isAllRaw
     ? `pms-7days-all-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`
-    : `pms-7days-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`;
+    : `pms-7days-safe-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`;
 
   return {
     buffer: built.buffer,

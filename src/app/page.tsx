@@ -8,6 +8,7 @@ import type {
   EmailProviderType,
   EmailStatusFilterMode,
   GmailFoundOriginFilter,
+  SesTierFilterMode,
   TaxonomyItemData,
 } from '@/types/tv247';
 import { FunnelHeader } from '@/components/FunnelHeader';
@@ -37,6 +38,10 @@ const EMPTY_FUNNEL = {
   fromTv247GmailsCount: 0,
   unverifiedGmailsCount: 0,
   batchesCount: 0,
+  sesSafeTier1Count: 0,
+  sesRiskyTier2Count: 0,
+  sesDeadRejectedCount: 0,
+  sesUnscannedCount: 0,
 };
 
 export default function HomePage() {
@@ -66,6 +71,7 @@ export default function HomePage() {
   const [gmailCategory, setGmailCategory] = useState('ALL');
   const [gmailStatusMode, setGmailStatusMode] = useState<EmailStatusFilterMode>('ALL_USABLE');
   const [gmailOrigin, setGmailOrigin] = useState<GmailFoundOriginFilter>('ALL');
+  const [gmailSesTier, setGmailSesTier] = useState<SesTierFilterMode>('ALL');
   const [gmailQ, setGmailQ] = useState('');
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {
@@ -140,6 +146,7 @@ export default function HomePage() {
         gmailCategory,
         gmailStatusMode,
         gmailOrigin,
+        gmailSesTier,
         gmailQ,
       });
       const res = await fetch(`/api/dashboard?${qs.toString()}`, { cache: 'no-store' });
@@ -161,6 +168,7 @@ export default function HomePage() {
     gmailCategory,
     gmailStatusMode,
     gmailOrigin,
+    gmailSesTier,
     gmailQ,
   ]);
 
@@ -179,10 +187,11 @@ export default function HomePage() {
       categoryName: gmailCategory,
       statusMode: gmailStatusMode,
       origin: gmailOrigin,
+      sesTier: gmailSesTier,
       q: gmailQ,
     });
     return qs.toString();
-  }, [gmailEmailType, gmailRegion, gmailCategory, gmailStatusMode, gmailOrigin, gmailQ]);
+  }, [gmailEmailType, gmailRegion, gmailCategory, gmailStatusMode, gmailOrigin, gmailSesTier, gmailQ]);
 
   const exportCsvHref = `/api/export?format=csv&${exportQuerySuffix}`;
   const exportXlsxHref = `/api/export?format=xlsx&${exportQuerySuffix}`;
@@ -289,6 +298,11 @@ export default function HomePage() {
             categoryFilter={gmailCategory}
             statusMode={gmailStatusMode}
             originFilter={gmailOrigin}
+            sesTierFilter={gmailSesTier}
+            sesSafeTier1Count={funnel.sesSafeTier1Count ?? 0}
+            sesRiskyTier2Count={funnel.sesRiskyTier2Count ?? 0}
+            sesDeadRejectedCount={funnel.sesDeadRejectedCount ?? 0}
+            sesUnscannedCount={funnel.sesUnscannedCount ?? 0}
             searchQuery={gmailQ}
             regionOptions={dashboard?.filterOptions.gmailRegions ?? []}
             categoryOptions={dashboard?.filterOptions.gmailCategories ?? []}
@@ -299,6 +313,7 @@ export default function HomePage() {
             onChangeCategory={setGmailCategory}
             onChangeStatusMode={setGmailStatusMode}
             onChangeOrigin={setGmailOrigin}
+            onChangeSesTier={setGmailSesTier}
             onChangeSearch={setGmailQ}
             onRefreshDashboard={loadDashboard}
             onNotify={showNotice}

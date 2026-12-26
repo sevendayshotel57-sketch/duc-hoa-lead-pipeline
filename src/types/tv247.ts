@@ -6,6 +6,78 @@ export type DirectorySourceId =
 
 export type EmailProviderType = 'GMAIL' | 'CORPORATE' | 'OTHER_PROVIDER';
 
+export type SesTierCode = 'SAFE_TIER_1' | 'RISKY_TIER_2' | 'DEAD_REJECTED' | 'UNSCANNED';
+
+export type SesTierFilterMode = 'ALL' | SesTierCode;
+
+export type ExclusionSourceType = 'SENT_HISTORY' | 'HARD_BOUNCE_SUPPRESSION';
+
+export interface Port25ProbeResult {
+  open: boolean;
+  host: string;
+  latencyMs: number;
+  banner?: string;
+  reason?: string;
+  checkedAt: string;
+  statusLabel: string;
+  mode: 'ESMTP_ACTIVE' | 'CONSERVATIVE_FALLBACK';
+}
+
+export interface ExclusionStatsSummary {
+  totalSentHistory: number;
+  totalHardBounce: number;
+  totalExcluded: number;
+  penalizedCorporateDomains: Array<{ domain: string; bounceCount: number }>;
+}
+
+export interface SesReasonStat {
+  code: string;
+  tier: SesTierCode;
+  label: string;
+  count: number;
+  percentage: number;
+}
+
+export interface SesSnapshotInfo {
+  fileName: string;
+  createdAt: string;
+  reason: string;
+  emailCount: number;
+  exclusionCount: number;
+  sizeBytes: number;
+}
+
+export interface SesSafeJobStatus {
+  state: 'IDLE' | 'RUNNING' | 'COMPLETED' | 'STOPPED' | 'ERROR';
+  mode: 'NONE' | 'DRY_RUN_LOCAL' | 'DRY_RUN_FULL' | 'APPLY_FULL';
+  phase:
+    | 'IDLE'
+    | 'SNAPSHOT'
+    | 'PORT25_PROBE'
+    | 'TIER_1_3_LOCAL'
+    | 'TIER_4_DOMAINS'
+    | 'TIER_5_ESMTP'
+    | 'SAVING_DB'
+    | 'DONE';
+  port25: Port25ProbeResult | null;
+  totalEmails: number;
+  processedEmails: number;
+  totalUniqueDomains: number;
+  processedDomains: number;
+  esmtpTotal: number;
+  esmtpProcessed: number;
+  safeTier1Count: number;
+  riskyTier2Count: number;
+  deadRejectedCount: number;
+  reasonsBreakdown: SesReasonStat[];
+  hasPendingDryRunToCommit: boolean;
+  lastSnapshotFile: string | null;
+  elapsedSec: number;
+  errorMessage: string | null;
+  logs: string[];
+  updatedAt: string;
+}
+
 export type EmailStatusFilterMode =
   | 'ALL_USABLE'
   | 'ALL_VALID'
@@ -81,6 +153,10 @@ export interface FunnelStatsData {
   fromTv247GmailsCount: number;
   unverifiedGmailsCount: number;
   batchesCount: number;
+  sesSafeTier1Count?: number;
+  sesRiskyTier2Count?: number;
+  sesDeadRejectedCount?: number;
+  sesUnscannedCount?: number;
 }
 
 export interface BusinessSiteGmailItem {
@@ -137,6 +213,13 @@ export interface BusinessGmailData {
   verifyStatus: string;
   verifyNote: string | null;
   verifiedAt: string | null;
+  sesTier?: SesTierCode;
+  sesReasonCode?: string | null;
+  sesReasonNote?: string | null;
+  sesCheckedAt?: string | null;
+  mailProvider?: string | null;
+  hasValidSpf?: boolean | null;
+  websiteAlive?: boolean | null;
   createdAt: string;
 }
 
@@ -487,7 +570,7 @@ export interface TurboEngineStatus {
 
 export type PmsRecipientNameMode = 'COMPANY_FULL' | 'COMPANY_SHORT' | 'BLANK';
 
-export type PmsSafetyTier = 'LIVE_AND_VALID_MX' | 'STRICT_LIVE_ONLY';
+export type PmsSafetyTier = 'SES_SAFE_TIER_1' | 'LIVE_AND_VALID_MX' | 'STRICT_LIVE_ONLY';
 
 export type PmsExportMode = 'FILTERED_SAFE' | 'ALL_RAW_NO_CHECK';
 
@@ -500,6 +583,8 @@ export interface PmsExportOptions {
   chunkPage?: number;
   selectedIds?: string[];
   fallbackName?: string;
+  exportFormat?: 'pms_csv' | 'pms_xlsx' | 'pms_csv_zip' | 'pms_xlsx_zip';
+  sesTier?: SesTierFilterMode;
 }
 
 export type OnlineGovCrawlMode = 'INDEX_TIMKIEM_ALL' | 'INDEX_TIMKIEM_SEARCH' | 'PROVINCE_PORTAL';

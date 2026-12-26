@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  exportPmsMarketingCsvBuffer,
   exportPmsMarketingExcelBuffer,
+  exportPmsMarketingZipBuffer,
   generateGmailsExportBuffer,
   previewPmsMarketingExportStats,
   type GmailExportFilter,
@@ -12,6 +14,7 @@ import type {
   PmsExportOptions,
   PmsRecipientNameMode,
   PmsSafetyTier,
+  SesTierFilterMode,
 } from '@/types/tv247';
 
 export const runtime = 'nodejs';
@@ -55,8 +58,21 @@ function parseNameMode(raw: unknown): PmsRecipientNameMode {
 }
 
 function parseSafetyTier(raw: unknown): PmsSafetyTier {
-  if (raw === 'STRICT_LIVE_ONLY') return raw;
-  return 'LIVE_AND_VALID_MX';
+  if (raw === 'STRICT_LIVE_ONLY') return 'STRICT_LIVE_ONLY';
+  if (raw === 'LIVE_AND_VALID_MX') return 'LIVE_AND_VALID_MX';
+  return 'SES_SAFE_TIER_1';
+}
+
+function parseSesTier(raw: unknown): SesTierFilterMode {
+  if (
+    raw === 'SAFE_TIER_1' ||
+    raw === 'RISKY_TIER_2' ||
+    raw === 'DEAD_REJECTED' ||
+    raw === 'UNSCANNED'
+  ) {
+    return raw;
+  }
+  return 'ALL';
 }
 
 function parsePmsMode(raw: unknown): PmsExportMode {
@@ -70,7 +86,12 @@ async function handleExport(params: {
   pmsOptions: PmsExportOptions;
   preview: boolean;
 }) {
-  if (params.format === 'pms_xlsx') {
+  if (
+    params.format === 'pms_xlsx' ||
+    params.format === 'pms_csv' ||
+    params.format === 'pms_csv_zip' ||
+    params.format === 'pms_xlsx_zip'
+  ) {
     if (params.preview) {
       const summary = await previewPmsMarketingExportStats(params.filter, params.pmsOptions);
       return NextResponse.json(summary, {
@@ -79,7 +100,15 @@ async function handleExport(params: {
       });
     }
 
-    const out = await exportPmsMarketingExcelBuffer(params.filter, params.pmsOptions);
+    const out =
+      params.format === 'pms_csv'
+        ? await exportPmsMarketingCsvBuffer(params.filter, params.pmsOptions)
+        : params.format === 'pms_csv_zip'
+          ? await exportPmsMarketingZipBuffer(params.filter, params.pmsOptions, 'csv')
+          : params.format === 'pms_xlsx_zip'
+            ? await exportPmsMarketingZipBuffer(params.filter, params.pmsOptions, 'xlsx')
+            : await exportPmsMarketingExcelBuffer(params.filter, params.pmsOptions);
+
     return new NextResponse(new Uint8Array(out.buffer), {
       status: 200,
       headers: {
@@ -126,6 +155,7 @@ export async function GET(request: NextRequest) {
         categoryName: sp.get('categoryName') || 'ALL',
         statusMode: parseStatusMode(sp.get('statusMode')),
         origin: parseOrigin(sp.get('origin')),
+        sesTier: parseSesTier(sp.get('sesTier')),
         q: sp.get('q') || '',
       },
       pmsOptions: {
@@ -164,6 +194,7 @@ export async function POST(request: NextRequest) {
         categoryName: typeof body.categoryName === 'string' ? body.categoryName : 'ALL',
         statusMode: parseStatusMode(body.statusMode),
         origin: parseOrigin(body.origin),
+        sesTier: parseSesTier(body.sesTier),
         q: typeof body.q === 'string' ? body.q : '',
       },
       pmsOptions: {

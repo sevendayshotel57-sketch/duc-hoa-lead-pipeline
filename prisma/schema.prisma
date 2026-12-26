@@ -94,6 +94,13 @@ model BusinessGmail {
   auditNote        String?
   suggestedCompany String?
   auditedAt        DateTime?
+  sesTier          String    @default("UNSCANNED")
+  sesReasonCode    String?
+  sesReasonNote    String?
+  sesCheckedAt     DateTime?
+  mailProvider     String?
+  hasValidSpf      Boolean?
+  websiteAlive     Boolean?
   createdAt        DateTime  @default(now())
 
   business BusinessSite @relation(fields: [businessId], references: [id], onDelete: Cascade)
@@ -106,6 +113,20 @@ model BusinessGmail {
   @@index([categoryName])
   @@index([emailType])
   @@index([emailDomain])
+  @@index([sesTier])
+  @@index([sesReasonCode])
+}
+
+model EmailExclusion {
+  id          String   @id @default(uuid())
+  email       String   @unique
+  emailDomain String
+  sourceType  String
+  sourceLabel String?
+  createdAt   DateTime @default(now())
+
+  @@index([emailDomain])
+  @@index([sourceType])
 }
 
 model AppSetting {

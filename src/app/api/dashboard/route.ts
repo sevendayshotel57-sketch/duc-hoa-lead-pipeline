@@ -3,7 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { getTempChromeStatus } from '@/lib/chrome-temp-9222';
 import { buildGmailWhereClause } from '@/services/export-rollback.service';
 import { UI_CONFIG } from '@/config/ui-config';
-import type { GmailFoundOriginFilter } from '@/types/tv247';
+import type { GmailFoundOriginFilter, SesTierFilterMode } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -33,6 +33,14 @@ export async function GET(request: NextRequest) {
       | 'UNVERIFIED'
       | 'DEAD';
     const gmailOrigin = (sp.get('gmailOrigin') || 'ALL') as GmailFoundOriginFilter;
+    const rawSesTier = sp.get('gmailSesTier') || 'ALL';
+    const gmailSesTier: SesTierFilterMode =
+      rawSesTier === 'SAFE_TIER_1' ||
+      rawSesTier === 'RISKY_TIER_2' ||
+      rawSesTier === 'DEAD_REJECTED' ||
+      rawSesTier === 'UNSCANNED'
+        ? rawSesTier
+        : 'ALL';
     const gmailQ = sp.get('gmailQ')?.trim() || '';
 
     const [
@@ -54,6 +62,10 @@ export async function GET(request: NextRequest) {
       fromTv247GmailsCount,
       unverifiedGmailsCount,
       batchesCount,
+      sesSafeTier1Count,
+      sesRiskyTier2Count,
+      sesDeadRejectedCount,
+      sesUnscannedCount,
       distinctSiteRegions,
       distinctSiteCategories,
       distinctGmailRegions,
@@ -93,6 +105,10 @@ export async function GET(request: NextRequest) {
         where: { verifyStatus: { in: ['UNVERIFIED', 'TEMP_DEFERRED'] } },
       }),
       prisma.scrapeBatch.count({ where: { status: { not: 'ROLLED_BACK' } } }),
+      prisma.businessGmail.count({ where: { sesTier: 'SAFE_TIER_1' } }),
+      prisma.businessGmail.count({ where: { sesTier: 'RISKY_TIER_2' } }),
+      prisma.businessGmail.count({ where: { sesTier: 'DEAD_REJECTED' } }),
+      prisma.businessGmail.count({ where: { sesTier: 'UNSCANNED' } }),
       prisma.businessSite.findMany({
         distinct: ['regionName'],
         select: { regionName: true },
@@ -162,6 +178,7 @@ export async function GET(request: NextRequest) {
           categoryName: gmailCategory,
           statusMode: gmailStatusMode,
           origin: gmailOrigin,
+          sesTier: gmailSesTier,
           q: gmailQ,
         }),
         orderBy: [{ verifyStatus: 'asc' }, { createdAt: 'desc' }],
@@ -192,6 +209,10 @@ export async function GET(request: NextRequest) {
         fromTv247GmailsCount,
         unverifiedGmailsCount,
         batchesCount,
+        sesSafeTier1Count,
+        sesRiskyTier2Count,
+        sesDeadRejectedCount,
+        sesUnscannedCount,
       },
       filterOptions: {
         siteRegions: distinctSiteRegions.map((r) => r.regionName),

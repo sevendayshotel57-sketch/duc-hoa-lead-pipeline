@@ -177,6 +177,33 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+const sesSafeMxResolver = new dns.promises.Resolver();
+try {
+  sesSafeMxResolver.setServers(['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4']);
+} catch {
+  // Fallback to default OS resolver
+}
+
+export function isLoopbackOrPrivateHostOrIp(hostOrIp: string): boolean {
+  const h = hostOrIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === '.' || h === 'localhost' || h === 'localhost.localdomain') return true;
+  if (h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\./.test(h)) return true;
+  if (h === '0.0.0.0' || /^0\./.test(h)) return true;
+  if (/^10\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  if (/^169\.254\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d{1,3})\./);
+  if (m172) {
+    const oct = parseInt(m172[1], 10);
+    if (oct >= 16 && oct <= 31) return true;
+  }
+  if (h === '::1' || h === '::' || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) {
+    return true;
+  }
+  return false;
+}
+
 export async function resolveDomainMxHosts(
   domain: string,
   ctx: VerifyContext,
@@ -187,12 +214,33 @@ export async function resolveDomainMxHosts(
   if (cached) return cached;
 
   try {
-    const resolver = deps?.resolveMxFn ?? ((d: string) => dns.promises.resolveMx(d));
+    const resolver = deps?.resolveMxFn ?? ((d: string) => sesSafeMxResolver.resolveMx(d));
     const records = await withTimeout(resolver(key), 5000, 'DNS MX');
+    // Detect explicit Null MX (RFC 7505: priority 0, exchange "." or empty)
+    const hasOnlyNullMx =
+      records.length > 0 &&
+      records.every((r) => {
+        const ex = (r.exchange || '').trim().replace(/\.$/, '');
+        return !ex || isLoopbackOrPrivateHostOrIp(ex);
+      });
+    if (hasOnlyNullMx) {
+      const deadEntry: MxDomainCacheEntry = {
+        mxHosts: [],
+        hasDnsHost: false,
+        errorNote: 'Tên miền cấu hình Null MX (0 .) hoặc trỏ về localhost/IP nội bộ',
+      };
+      ctx.mxCache.set(key, deadEntry);
+      return deadEntry;
+    }
+
     const sorted = [...records]
-      .filter((r) => Boolean(r.exchange))
+      .map((r) => ({
+        priority: r.priority,
+        exchange: (r.exchange || '').trim().replace(/\.$/, '').toLowerCase(),
+      }))
+      .filter((r) => Boolean(r.exchange) && !isLoopbackOrPrivateHostOrIp(r.exchange))
       .sort((a, b) => a.priority - b.priority)
-      .map((r) => r.exchange.replace(/\.$/, '').toLowerCase());
+      .map((r) => r.exchange);
 
     if (sorted.length > 0) {
       const entry: MxDomainCacheEntry = { mxHosts: sorted, hasDnsHost: true };
@@ -200,13 +248,14 @@ export async function resolveDomainMxHosts(
       return entry;
     }
   } catch {
-    // Fall through to DNS A fallback check
+    // Fall through to DNS A fallback check only when not explicitly Null MX
   }
 
   try {
-    const resolve4 = deps?.resolve4Fn ?? ((d: string) => dns.promises.resolve4(d));
+    const resolve4 = deps?.resolve4Fn ?? ((d: string) => sesSafeMxResolver.resolve4(d));
     const ips = await withTimeout(resolve4(key), 4000, 'DNS A');
-    if (ips.length > 0) {
+    const publicIps = ips.filter((ip) => !isLoopbackOrPrivateHostOrIp(ip));
+    if (publicIps.length > 0) {
       const entry: MxDomainCacheEntry = { mxHosts: [key], hasDnsHost: true };
       ctx.mxCache.set(key, entry);
       return entry;
