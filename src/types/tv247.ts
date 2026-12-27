@@ -624,11 +624,21 @@ export interface TvvnFindexItem {
   isParentBold: boolean;
 }
 
+export interface PmsExportSampleRow {
+  email: string;
+  name: string;
+  phone: string;
+  excluded: string;
+}
+
 export interface PmsExportPreviewSummary {
   totalEligible: number;
   totalChunks: number;
   chunkSize: number;
   regionSlug: string;
+  chunkPage: number;
+  currentChunkRowCount: number;
+  sampleRows: PmsExportSampleRow[];
 }
 
 export type DiagnosticLevel = 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR' | 'CRITICAL';

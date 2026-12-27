@@ -1605,7 +1605,7 @@ async function main() {
     },
   ];
 
-  const builtAll = buildPmsMarketingWorkbookFromRows(samplePmsRows, {
+  const builtAll = await buildPmsMarketingWorkbookFromRows(samplePmsRows, {
     recipientNameMode: 'COMPANY_SHORT',
   });
   assert.equal(builtAll.totalEligible, 2, 'Phai khu trung lap email cung chu thuong');
@@ -1627,11 +1627,11 @@ async function main() {
   assert.equal(wsAll['D2']?.t, 's');
   assert.equal(wsAll['D2']?.v, 'false');
 
-  const chunk1 = buildPmsMarketingWorkbookFromRows(samplePmsRows, {
+  const chunk1 = await buildPmsMarketingWorkbookFromRows(samplePmsRows, {
     chunkSize: 1,
     chunkPage: 1,
   });
-  const chunk2 = buildPmsMarketingWorkbookFromRows(samplePmsRows, {
+  const chunk2 = await buildPmsMarketingWorkbookFromRows(samplePmsRows, {
     chunkSize: 1,
     chunkPage: 2,
   });
@@ -1645,7 +1645,7 @@ async function main() {
     {},
     { pmsSafetyTier: 'LIVE_AND_VALID_MX', chunkSize: 200, chunkPage: 1 }
   );
-  assert.ok(livePmsExport.filename.startsWith('pms-7days-emails-'));
+  assert.ok(livePmsExport.filename.startsWith('pms-7days-email-'));
   assert.ok(livePmsExport.filename.endsWith('.xlsx'));
   const liveWb = XLSX.read(livePmsExport.buffer, { type: 'buffer' });
   assert.deepEqual(liveWb.SheetNames, ['Danh sách Email']);
@@ -1971,7 +1971,7 @@ async function main() {
   assert.equal(allRawWs['D2']?.v, 'false');
 
   // Verify excluded directory emails never appear in PMS export
-  const syntheticAllRaw = buildPmsMarketingWorkbookFromRows(
+  const syntheticAllRaw = await buildPmsMarketingWorkbookFromRows(
     [
       { email: 'contact@trangvangvietnam.com', companyName: 'TVVN Admin', phone: '1900545580' },
       { email: 'cddoanhnghiepvietnam@gmail.com', companyName: 'VBC Admin', phone: '0900000000' },

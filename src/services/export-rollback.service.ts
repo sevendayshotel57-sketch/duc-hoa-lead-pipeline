@@ -17,6 +17,20 @@ import {
   SES_SAFE_LIMITS,
 } from '@/config/email-filter-rules';
 import {
+  PMS_EXPORT_DEFAULTS,
+  PMS_TEMPLATE_SPEC,
+} from '@/config/pms-export-config';
+import {
+  buildPmsCsvBuffer,
+  buildPmsExcelJsWorkbookBuffer,
+  formatPmsBatchFilename,
+  formatPmsSingleFilename,
+  formatPmsZipFilename,
+  normalizeEmailForPms,
+  normalizeVietnamPhoneForPms,
+  sanitizeRecipientNameForPms,
+} from '@/lib/pms-excel-exporter';
+import {
   loadExclusionLookup,
   normalizeStrictEmail,
   type ExclusionLookup,
@@ -371,17 +385,10 @@ export async function generateGmailsExportBuffer(
   };
 }
 
-const PMS_EMAIL_SHEET_NAME = 'Danh sách Email';
-const PMS_EMAIL_HEADERS = ['Email *', 'Họ tên', 'Số điện thoại', 'Loại trừ (true/false)'];
-const PMS_EMAIL_COL_WIDTHS = [32, 26, 18, 22];
-const PMS_EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
 const PMS_EXCLUDED_DIRECTORY_EMAILS = new Set([
   'contact@trangvangvietnam.com',
   'cddoanhnghiepvietnam@gmail.com',
 ]);
-const PMS_MOBILE_REGEX = /^0(?:3|5|7|8|9)\d{8}$/;
-const PMS_HOTLINE_REGEX = /^1[89]00\d{4,6}$/;
-const PMS_LANDLINE_OR_PHONE_REGEX = /^0\d{8,10}$/;
 const PMS_JUNK_COMPANY_REGEX =
   /^(?:chưa\s*rõ|chưa\s*xác\s*định|không\s*rõ|unknown|n\/a|tuyển\s*(?:dụng|nhân\s*viên|gấp|kỹ\s*sư|kế\s*toán|công\s*nhân))/i;
 
@@ -414,50 +421,7 @@ function formatLocalTimestampForFilename(date: Date = new Date()): string {
 }
 
 export function normalizePrimaryPhoneForPms(rawPhone?: string | null): string {
-  const raw = String(rawPhone || '').trim();
-  if (!raw || raw === '-') return '';
-
-  const segments = raw.split(/\s*(?:\/|\||;|,|\s-\s|\bhoặc\b|\bhoac\b|\bor\b)\s*/i);
-  const validCandidates: string[] = [];
-
-  for (const seg of segments) {
-    const trimmed = seg.trim();
-    if (!trimmed) continue;
-
-    // Keep digits and leading + only
-    const stripped = trimmed.replace(/[^\d+]/g, '');
-    let digits = stripped;
-
-    if (stripped.startsWith('+84')) {
-      const rest = stripped.slice(3).replace(/\D/g, '');
-      if (rest.length >= 9 && rest.length <= 10) {
-        digits = `0${rest}`;
-      } else {
-        digits = rest;
-      }
-    } else {
-      const onlyDigits = stripped.replace(/\D/g, '');
-      if (
-        onlyDigits.startsWith('84') &&
-        !onlyDigits.startsWith('840') &&
-        (onlyDigits.length === 11 || onlyDigits.length === 12)
-      ) {
-        digits = `0${onlyDigits.slice(2)}`;
-      } else {
-        digits = onlyDigits;
-      }
-    }
-
-    digits = digits.replace(/\D/g, '');
-
-    if (PMS_HOTLINE_REGEX.test(digits) || PMS_LANDLINE_OR_PHONE_REGEX.test(digits)) {
-      validCandidates.push(digits);
-    }
-  }
-
-  if (validCandidates.length === 0) return '';
-  const mobile = validCandidates.find((num) => PMS_MOBILE_REGEX.test(num));
-  return mobile || validCandidates[0];
+  return normalizeVietnamPhoneForPms(rawPhone);
 }
 
 function toVietnameseTitleCase(input: string, originalWasAllCaps: boolean): string {
@@ -488,9 +452,9 @@ export function formatRecipientNameForPms(
 ): string {
   if (mode === 'BLANK') return '';
 
-  const suggested = String(suggestedCompany || '').replace(/\s+/g, ' ').trim();
-  const primary = String(companyName || '').replace(/\s+/g, ' ').trim();
-  const fallback = String(fallbackName || '').replace(/\s+/g, ' ').trim();
+  const suggested = sanitizeRecipientNameForPms(suggestedCompany, 500);
+  const primary = sanitizeRecipientNameForPms(companyName, 500);
+  const fallback = sanitizeRecipientNameForPms(fallbackName, 500);
 
   let chosen = '';
   if (suggested && !isJunkOrPlaceholderCompanyName(suggested)) {
@@ -502,7 +466,7 @@ export function formatRecipientNameForPms(
   }
 
   if (!chosen) return '';
-  if (mode === 'COMPANY_FULL') return chosen;
+  if (mode === 'COMPANY_FULL') return sanitizeRecipientNameForPms(chosen);
 
   const originalWasAllCaps = chosen === chosen.toLocaleUpperCase('vi-VN');
   let core = chosen;
@@ -522,14 +486,14 @@ export function formatRecipientNameForPms(
 
   core = core.replace(/^[\-&/,.:\s]+/, '').trim();
   if (core.length < 2) {
-    return toVietnameseTitleCase(chosen, originalWasAllCaps);
+    return sanitizeRecipientNameForPms(toVietnameseTitleCase(chosen, originalWasAllCaps));
   }
 
   const titled = toVietnameseTitleCase(core, originalWasAllCaps);
   if (matchedLegalPrefix && !/^công\s*ty\b/i.test(titled)) {
-    return `Công ty ${titled}`;
+    return sanitizeRecipientNameForPms(`Công ty ${titled}`);
   }
-  return titled;
+  return sanitizeRecipientNameForPms(titled);
 }
 
 export function buildPmsExportWhereClause(
@@ -659,12 +623,10 @@ export function filterAndFormatPmsRows(
 
   for (const r of records) {
     const normalizedEmail = applyStrictSanitizer
-      ? normalizeStrictEmail(r.email || '')
-      : String(r.email || '').trim().toLowerCase();
+      ? normalizeEmailForPms(normalizeStrictEmail(r.email || ''))
+      : normalizeEmailForPms(r.email || '');
 
-    if (!normalizedEmail || !normalizedEmail.includes('@') || !PMS_EMAIL_REGEX.test(normalizedEmail)) {
-      continue;
-    }
+    if (!normalizedEmail) continue;
     if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(normalizedEmail)) continue;
     if (seenEmails.has(normalizedEmail)) continue;
 
@@ -702,10 +664,15 @@ export function filterAndFormatPmsRows(
       mode,
       fallbackName
     );
-    const normalizedPhone = normalizePrimaryPhoneForPms(r.phone);
+    const normalizedPhone = normalizeVietnamPhoneForPms(r.phone);
 
     // Column D MUST be exact lowercase string 'false'
-    dedupedRows.push([normalizedEmail, recipientName, normalizedPhone, 'false']);
+    dedupedRows.push([
+      normalizedEmail,
+      recipientName,
+      normalizedPhone,
+      PMS_TEMPLATE_SPEC.excludedDefaultValue,
+    ]);
   }
 
   return dedupedRows;
@@ -714,24 +681,20 @@ export function filterAndFormatPmsRows(
 export function buildPmsCsvFromFormattedRows(
   rows: Array<[string, string, string, string]>
 ): Buffer {
-  const csvLines = [PMS_EMAIL_HEADERS.map(escapeCsvCell).join(',')];
-  for (const row of rows) {
-    csvLines.push(row.map((c) => escapeCsvCell(String(c))).join(','));
-  }
-  return Buffer.from('\uFEFF' + csvLines.join('\r\n'), 'utf8');
+  return buildPmsCsvBuffer(rows);
 }
 
-export function buildPmsMarketingWorkbookFromRows(
+export async function buildPmsMarketingWorkbookFromRows(
   records: PmsExportRowInput[],
   pmsOptions: PmsExportOptions = {},
   exclusionLookup?: ExclusionLookup
-): {
+): Promise<{
   buffer: Buffer;
   totalEligible: number;
   totalChunks: number;
   chunkPage: number;
   exportedRows: number;
-} {
+}> {
   const dedupedRows = filterAndFormatPmsRows(records, pmsOptions, exclusionLookup);
 
   const totalEligible = dedupedRows.length;
@@ -749,12 +712,7 @@ export function buildPmsMarketingWorkbookFromRows(
       ? dedupedRows.slice((chunkPage - 1) * chunkSize, chunkPage * chunkSize)
       : dedupedRows;
 
-  const buffer = buildSimpleXlsxBuffer(PMS_EMAIL_HEADERS, slicedRows, {
-    sheetName: PMS_EMAIL_SHEET_NAME,
-    colWidths: PMS_EMAIL_COL_WIDTHS,
-    headerFillRgb: 'FFFDE68A',
-    headerFontRgb: 'FF0F172A',
-  });
+  const buffer = await buildPmsExcelJsWorkbookBuffer(slicedRows);
 
   return {
     buffer,
@@ -793,12 +751,34 @@ export async function previewPmsMarketingExportStats(
   const rawChunkSize = Number(pmsOptions.chunkSize || 0);
   const chunkSize = Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 0;
   const totalChunks = chunkSize > 0 ? Math.max(1, Math.ceil(totalEligible / chunkSize)) : 1;
+  const rawPage = Number(pmsOptions.chunkPage || 1);
+  const chunkPage =
+    Number.isFinite(rawPage) && rawPage >= 1
+      ? Math.min(totalChunks, Math.floor(rawPage))
+      : 1;
+
+  const slicedRows =
+    chunkSize > 0
+      ? dedupedRows.slice((chunkPage - 1) * chunkSize, chunkPage * chunkSize)
+      : dedupedRows;
+
+  const sampleRows = slicedRows
+    .slice(0, PMS_EXPORT_DEFAULTS.previewSampleRowsLimit)
+    .map(([email, name, phone, excluded]) => ({
+      email,
+      name,
+      phone,
+      excluded,
+    }));
 
   return {
     totalEligible,
     totalChunks,
     chunkSize,
     regionSlug: pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName),
+    chunkPage,
+    currentChunkRowCount: slicedRows.length,
+    sampleRows,
   };
 }
 
@@ -849,14 +829,15 @@ export async function exportPmsMarketingCsvBuffer(
       ? dedupedRows.slice((chunkPage - 1) * chunkSize, chunkPage * chunkSize)
       : dedupedRows;
 
-  const buffer = buildPmsCsvFromFormattedRows(slicedRows);
-  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
-  const stamp = formatLocalTimestampForFilename();
-  const prefix = isSafeMode ? 'pms-7days-safe' : 'pms-7days-all-emails';
+  const buffer = buildPmsCsvBuffer(slicedRows);
+  const filename =
+    chunkSize > 0
+      ? formatPmsBatchFilename(chunkPage, totalChunks, 'csv')
+      : formatPmsSingleFilename('csv');
 
   return {
     buffer,
-    filename: `${prefix}-${regionSlug}-${slicedRows.length}rows-lo${chunkPage}-${stamp}.csv`,
+    filename,
     contentType: 'text/csv; charset=utf-8',
     totalRows: slicedRows.length,
     totalEligible,
@@ -868,7 +849,7 @@ export async function exportPmsMarketingCsvBuffer(
 export async function exportPmsMarketingZipBuffer(
   filter: GmailExportFilter,
   pmsOptions: PmsExportOptions = {},
-  innerFormat: 'csv' | 'xlsx' = 'csv'
+  innerFormat: 'csv' | 'xlsx' = 'xlsx'
 ): Promise<{
   buffer: Buffer;
   filename: string;
@@ -903,32 +884,25 @@ export async function exportPmsMarketingZipBuffer(
   const chunkSize =
     Number.isFinite(rawChunkSize) && rawChunkSize > 0
       ? Math.floor(rawChunkSize)
-      : SES_SAFE_LIMITS.defaultPmsExportChunkSize;
+      : PMS_EXPORT_DEFAULTS.defaultChunkSize;
   const totalChunks = Math.max(1, Math.ceil(totalEligible / chunkSize));
-  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
-  const stamp = formatLocalTimestampForFilename();
-  const prefix = isSafeMode ? 'pms-7days-safe' : 'pms-7days-all-emails';
 
   const zipEntries: Array<{ name: string; data: Buffer }> = [];
   for (let page = 1; page <= totalChunks; page += 1) {
     const slice = dedupedRows.slice((page - 1) * chunkSize, page * chunkSize);
     if (slice.length === 0 && totalChunks > 1) continue;
-    const entryName = `${prefix}-${regionSlug}-lo${page}-${slice.length}rows.${innerFormat}`;
+    const entryName = formatPmsBatchFilename(page, totalChunks, innerFormat);
     const data =
       innerFormat === 'xlsx'
-        ? buildSimpleXlsxBuffer(PMS_EMAIL_HEADERS, slice, {
-            sheetName: PMS_EMAIL_SHEET_NAME,
-            colWidths: PMS_EMAIL_COL_WIDTHS,
-            headerFillRgb: 'FFFDE68A',
-            headerFontRgb: 'FF0F172A',
-          })
-        : buildPmsCsvFromFormattedRows(slice);
+        ? await buildPmsExcelJsWorkbookBuffer(slice)
+        : buildPmsCsvBuffer(slice);
     zipEntries.push({ name: entryName, data });
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 
   return {
     buffer: buildMinimalZip(zipEntries),
-    filename: `${prefix}-${regionSlug}-${totalChunks}lo-${totalEligible}rows-${stamp}.zip`,
+    filename: formatPmsZipFilename(),
     contentType: 'application/zip',
     totalRows: totalEligible,
     totalEligible,
@@ -968,14 +942,13 @@ export async function exportPmsMarketingExcelBuffer(
     isSafeMode ? loadExclusionLookup() : Promise.resolve(undefined),
   ]);
 
-  const built = buildPmsMarketingWorkbookFromRows(records, pmsOptions, exclusionLookup);
-  const isAllRaw = pmsOptions.pmsMode === 'ALL_RAW_NO_CHECK';
-  const regionSlug = pmsOptions.ignoreUiFilters ? 'all' : slugifyRegionForFilename(filter.regionName);
-  const stamp = formatLocalTimestampForFilename();
-
-  const filename = isAllRaw
-    ? `pms-7days-all-emails-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`
-    : `pms-7days-safe-${regionSlug}-${built.exportedRows}rows-lo${built.chunkPage}-${stamp}.xlsx`;
+  const built = await buildPmsMarketingWorkbookFromRows(records, pmsOptions, exclusionLookup);
+  const rawChunkSize = Number(pmsOptions.chunkSize || 0);
+  const chunkSize = Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 0;
+  const filename =
+    chunkSize > 0
+      ? formatPmsBatchFilename(built.chunkPage, built.totalChunks, 'xlsx')
+      : formatPmsSingleFilename('xlsx');
 
   return {
     buffer: built.buffer,

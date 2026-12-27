@@ -1,3 +1,5 @@
+import { PMS_EXPORT_UI } from '@/config/pms-export-config';
+
 export const APP_FEATURES = {
   defaultMaxPages: 5,
   minMaxPages: 1,
@@ -718,8 +720,7 @@ export const UI_CONFIG = {
     allRawDownloadingBtn: 'Đang tạo file PMS tất cả email...',
     toggleBtn: 'Xuất Chuẩn PMS 7Days (Chỉ Email Đã Lọc Sạch)',
     panelTitle: 'Xuất File Excel Chuẩn Mẫu Import PMS 7Days (pms.hotel7days.com)',
-    summaryLine:
-      'Sheet: "Danh sách Email" | 4 cột: Email * - Họ tên - Số điện thoại - Loại trừ (false)',
+    summaryLine: PMS_EXPORT_UI.summaryLine,
     exportModeLabel: 'Chế độ lọc kiểm tra:',
     exportModeOptions: [
       {
@@ -753,18 +754,14 @@ export const UI_CONFIG = {
       },
     ],
     fileFormatLabel: 'Định dạng file xuất:',
-    fileFormatOptions: [
-      { code: 'pms_csv', label: 'CSV chuẩn PMS (UTF-8 BOM - Khuyên dùng)' },
-      { code: 'pms_xlsx', label: 'Excel (.xlsx chuẩn mẫu PMS)' },
-    ],
+    fileFormatOptions: PMS_EXPORT_UI.fileFormatOptions,
     chunkSizeLabel: 'Kích thước chia lô gửi:',
-    chunkSizeOptions: [
-      { value: 0, label: 'Tất cả SAFE_TIER_1 (1 file duy nhất)' },
-      { value: 500, label: '500 email / lô (Kiểm soát Bounce SES)' },
-      { value: 1000, label: '1.000 email / lô (Kiểm soát Bounce SES)' },
-      { value: 200, label: '200 email / lô' },
-      { value: 2000, label: '2.000 email / lô' },
-    ],
+    chunkSizeOptions: PMS_EXPORT_UI.chunkSizeOptions,
+    previewToggleLabel: PMS_EXPORT_UI.previewToggleLabel,
+    previewEmptyText: PMS_EXPORT_UI.previewEmptyText,
+    expandAllBatchesPrefix: PMS_EXPORT_UI.expandAllBatchesPrefix,
+    collapseBatchesLabel: PMS_EXPORT_UI.collapseBatchesLabel,
+    currentBatchInfoPrefix: PMS_EXPORT_UI.currentBatchInfoPrefix,
     downloadAllZipBtn: 'Tải Tự Động Tất Cả Các Lô (.zip)',
     rawWarningTitle: 'Cảnh báo rủi ro Amazon SES Bounce > 5%!',
     rawWarningBody:

@@ -3,7 +3,7 @@ import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
   productionBrowserSourceMaps: false,
-  serverExternalPackages: ['puppeteer-core', 'xlsx'],
+  serverExternalPackages: ['puppeteer-core', 'xlsx', 'exceljs'],
   outputFileTracingRoot: path.join(__dirname),
 };
 

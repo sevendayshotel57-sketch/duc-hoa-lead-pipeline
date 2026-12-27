@@ -37,6 +37,7 @@ export async function POST(request: NextRequest) {
       onlineGovMode?: OnlineGovCrawlMode;
       onlineGovStartPage?: number;
       onlineGovEndPage?: number;
+      onlineGovSweepAll?: boolean;
       onlineGovRadioSearch?: OnlineGovRadioSearch;
       onlineGovKeywords?: string[];
       cddnScanSitemap?: boolean;
@@ -88,6 +89,7 @@ export async function POST(request: NextRequest) {
       onlineGovMode: body.onlineGovMode,
       onlineGovStartPage: Number(body.onlineGovStartPage || 0) || undefined,
       onlineGovEndPage: Number(body.onlineGovEndPage || 0) || undefined,
+      onlineGovSweepAll: Boolean(body.onlineGovSweepAll),
       onlineGovRadioSearch: body.onlineGovRadioSearch,
       onlineGovKeywords: Array.isArray(body.onlineGovKeywords)
         ? body.onlineGovKeywords.map((v) => String(v || '').trim()).filter(Boolean)

@@ -1107,6 +1107,7 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
   btnRadioSearch?: OnlineGovRadioSearch;
   startPage?: number;
   endPage?: number;
+  sweepAllPages?: boolean;
   tv247PaceMode?: Tv247PaceMode;
   signal?: AbortSignal;
   isPaused?: () => boolean;
@@ -1172,7 +1173,11 @@ export async function streamHarvestOnlineGovIndexTimKiemForTurbo(params: {
 
   const initParsed = parseOnlineGovIndexTimKiemHtml(initRes.body, initUrl, 1);
   let detectedMaxPage = initParsed.maxPage > 1 ? initParsed.maxPage : requestedEndPage;
-  const effectiveEndPage = Math.min(requestedEndPage, detectedMaxPage);
+  const effectiveEndPage = params.sweepAllPages
+    ? initParsed.maxPage > 1
+      ? initParsed.maxPage
+      : Math.max(requestedEndPage, 2800)
+    : Math.min(requestedEndPage, detectedMaxPage);
   const totalTargetPages = Math.max(1, effectiveEndPage - startPage + 1);
 
   params.onLog?.(

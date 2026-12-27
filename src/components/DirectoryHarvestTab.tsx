@@ -10,6 +10,13 @@ import {
   type TurboSpeedProfileId,
   type Tv247PaceModeId,
 } from '@/config/ui-config';
+import {
+  ALL_DIRECTORY_SOURCES,
+  DIRECTORY_SCRAPER_UI,
+  ONLINEGOV_PAGE_DEFAULTS,
+  VIETNAM_63_PROVINCE_MST_PREFIXES,
+  formatTv247RegionDisplayName,
+} from '@/config/directory-scraper-ui';
 import type {
   CddnAuthStatus,
   DirectorySourceId,
@@ -74,8 +81,9 @@ export function DirectoryHarvestTab({
 
   // Native Catalog State: ONLINEGOV IndexTimKiem (54.795 websites)
   const [ogovMode, setOgovMode] = useState<OnlineGovCrawlMode>('INDEX_TIMKIEM_ALL');
-  const [ogovStartPage, setOgovStartPage] = useState<number>(1);
-  const [ogovEndPage, setOgovEndPage] = useState<number>(20);
+  const [ogovStartPage, setOgovStartPage] = useState<number>(ONLINEGOV_PAGE_DEFAULTS.defaultStartPage);
+  const [ogovEndPage, setOgovEndPage] = useState<number>(ONLINEGOV_PAGE_DEFAULTS.defaultEndPage);
+  const [ogovSweepAllPages, setOgovSweepAllPages] = useState<boolean>(false);
   const [ogovLastSavedPage, setOgovLastSavedPage] = useState<number>(0);
   const [ogovMstPrefixes, setOgovMstPrefixes] = useState<Array<{ prefix: string; name: string }>>([]);
   const [ogovRadioSearch, setOgovRadioSearch] = useState<OnlineGovRadioSearch>('opt-mst');
@@ -246,17 +254,48 @@ export function DirectoryHarvestTab({
     setLogs((prev) => [...lines, ...prev].slice(0, 350));
   };
 
-  const activeRegions = useMemo(() => {
-    const srcList = taxonomyBySource?.[activeViewSource]?.regions;
-    if (srcList && srcList.length > 0) return srcList;
-    return activeViewSource === 'TRANGVANG247' ? regions : [];
-  }, [taxonomyBySource, activeViewSource, regions]);
+  const selectedRegionSet = useMemo(() => new Set(selectedRegions), [selectedRegions]);
+  const selectedCategorySet = useMemo(() => new Set(selectedCategories), [selectedCategories]);
 
-  const activeCategories = useMemo(() => {
-    const srcList = taxonomyBySource?.[activeViewSource]?.categories;
-    if (srcList && srcList.length > 0) return srcList;
-    return activeViewSource === 'TRANGVANG247' ? categories : [];
-  }, [taxonomyBySource, activeViewSource, categories]);
+  const parsedOgovKeywords = useMemo(
+    () =>
+      ogovKeywordsText
+        .split(/[,\r\n;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [ogovKeywordsText]
+  );
+
+  const parsedOgovKeywordSet = useMemo(() => new Set(parsedOgovKeywords), [parsedOgovKeywords]);
+
+  const getSourceTaxonomy = useCallback(
+    (src: DirectorySourceId) => {
+      const srcRegions =
+        taxonomyBySource?.[src]?.regions && taxonomyBySource[src].regions.length > 0
+          ? taxonomyBySource[src].regions
+          : src === 'TRANGVANG247'
+            ? regions
+            : [];
+      const srcCats =
+        taxonomyBySource?.[src]?.categories && taxonomyBySource[src].categories.length > 0
+          ? taxonomyBySource[src].categories
+          : src === 'TRANGVANG247'
+            ? categories
+            : [];
+      return { regions: srcRegions, categories: srcCats };
+    },
+    [taxonomyBySource, regions, categories]
+  );
+
+  const activeRegions = useMemo(
+    () => getSourceTaxonomy(activeViewSource).regions,
+    [getSourceTaxonomy, activeViewSource]
+  );
+
+  const activeCategories = useMemo(
+    () => getSourceTaxonomy(activeViewSource).categories,
+    [getSourceTaxonomy, activeViewSource]
+  );
 
   const filteredRegions = useMemo(() => {
     const q = regionQuery.trim().toLowerCase();
@@ -416,13 +455,13 @@ export function DirectoryHarvestTab({
   }, [activeCategories, categoryQuery, activeViewSource, tvvnActiveLetter, tvvnOnlyParentBold, tvvnSortBy]);
 
   const activeSelectedRegionCount = useMemo(
-    () => activeRegions.filter((r) => selectedRegions.includes(r.code)).length,
-    [activeRegions, selectedRegions]
+    () => activeRegions.filter((r) => selectedRegionSet.has(r.code)).length,
+    [activeRegions, selectedRegionSet]
   );
 
   const activeSelectedCategoryCount = useMemo(
-    () => activeCategories.filter((c) => selectedCategories.includes(c.code)).length,
-    [activeCategories, selectedCategories]
+    () => activeCategories.filter((c) => selectedCategorySet.has(c.code)).length,
+    [activeCategories, selectedCategorySet]
   );
 
   const toggleSourceSelected = (src: DirectorySourceId) => {
@@ -438,30 +477,231 @@ export function DirectoryHarvestTab({
     }
   };
 
-  const getSourceSelectedCounts = (src: DirectorySourceId) => {
-    const srcRegions =
-      taxonomyBySource?.[src]?.regions && taxonomyBySource[src].regions.length > 0
-        ? taxonomyBySource[src].regions
-        : src === 'TRANGVANG247'
-          ? regions
-          : [];
-    const srcCats =
-      taxonomyBySource?.[src]?.categories && taxonomyBySource[src].categories.length > 0
-        ? taxonomyBySource[src].categories
-        : src === 'TRANGVANG247'
-          ? categories
-          : [];
-    return {
-      regCount: srcRegions.filter((r) => selectedRegions.includes(r.code)).length,
-      catCount: srcCats.filter((c) => selectedCategories.includes(c.code)).length,
-    };
+  const getSourceSelectedCounts = useCallback(
+    (src: DirectorySourceId) => {
+      const tax = getSourceTaxonomy(src);
+      return {
+        regCount: tax.regions.filter((r) => selectedRegionSet.has(r.code)).length,
+        totalRegs: tax.regions.length,
+        catCount: tax.categories.filter((c) => selectedCategorySet.has(c.code)).length,
+        totalCats: tax.categories.length,
+      };
+    },
+    [getSourceTaxonomy, selectedRegionSet, selectedCategorySet]
+  );
+
+  const formatSourceSwitcherBadge = useCallback(
+    (srcId: DirectorySourceId): string => {
+      const name = UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId;
+      const counts = getSourceSelectedCounts(srcId);
+      if (srcId === 'TRANGVANG247') {
+        return `${name}: ${counts.regCount}/${counts.totalRegs} tỉnh, ${counts.catCount}/${counts.totalCats} mục`;
+      }
+      if (srcId === 'TRANGVANGVIETNAM') {
+        if (tvvnFindexAutoSweep) {
+          return `${name}: Full /findex${tvvnIncludePsearchEmail ? ' + Email' : ''}${counts.catCount > 0 ? ` (${counts.catCount} mục)` : ''}`;
+        }
+        if (tvvnProvinceScopeMode === 'NATIONWIDE') {
+          return `${name}: Toàn quốc, ${counts.catCount} mục${tvvnIncludePsearchEmail ? ' + Email' : ''}`;
+        }
+        return `${name}: ${counts.regCount} tỉnh, ${counts.catCount} mục${tvvnIncludePsearchEmail ? ' + Email' : ''}`;
+      }
+      if (srcId === 'CONGDONGDOANHNGHIEP') {
+        return `${name}: ${counts.regCount}/${counts.totalRegs} tỉnh, ${counts.catCount}/${counts.totalCats} mục${cddnScanSitemap ? ' + Sitemap' : ''}`;
+      }
+      if (ogovMode === 'INDEX_TIMKIEM_ALL') {
+        return `${name}: ${ogovSweepAllPages ? 'Toàn kho (Trang 1-Cuối)' : `Trang ${ogovStartPage}-${ogovEndPage}`}`;
+      }
+      if (ogovMode === 'INDEX_TIMKIEM_SEARCH') {
+        return `${name}: ${parsedOgovKeywords.length} MST/từ khóa`;
+      }
+      return `${name}: ${counts.regCount}/${counts.totalRegs} tỉnh, ${counts.catCount}/${counts.totalCats} mục`;
+    },
+    [
+      getSourceSelectedCounts,
+      tvvnFindexAutoSweep,
+      tvvnIncludePsearchEmail,
+      tvvnProvinceScopeMode,
+      cddnScanSitemap,
+      ogovMode,
+      ogovSweepAllPages,
+      ogovStartPage,
+      ogovEndPage,
+      parsedOgovKeywords.length,
+    ]
+  );
+
+  const handleSelectAll4Sources = () => {
+    setSelectedSources([...ALL_DIRECTORY_SOURCES]);
+    setDeepFetchTvvnDetail(true);
+  };
+
+  const handleClearAllSources = () => {
+    setSelectedSources([]);
+  };
+
+  const handleMasterSelectAll4Tools = () => {
+    const nextRegSet = new Set<string>(selectedRegions);
+    const nextCatSet = new Set<string>(selectedCategories);
+
+    // 1. TRANGVANG247: all regions + all categories
+    const tv247Tax = getSourceTaxonomy('TRANGVANG247');
+    for (const r of tv247Tax.regions) nextRegSet.add(r.code);
+    for (const c of tv247Tax.categories) nextCatSet.add(c.code);
+
+    // 2. TRANGVANGVIETNAM: auto sweep /findex + /psearch/email + all parent-bold categories (fallback all) + nationwide
+    const tvvnTax = getSourceTaxonomy('TRANGVANGVIETNAM');
+    const tvvnParentCats = tvvnTax.categories.filter((c) => c.isParentBold === true);
+    const tvvnTargets = tvvnParentCats.length > 0 ? tvvnParentCats : tvvnTax.categories;
+    for (const c of tvvnTargets) nextCatSet.add(c.code);
+    setTvvnFindexAutoSweep(true);
+    setTvvnIncludePsearchEmail(true);
+    setTvvnProvinceScopeMode('NATIONWIDE');
+    setDeepFetchTvvnDetail(true);
+
+    // 3. CONGDONGDOANHNGHIEP: all regions + all categories + sitemap
+    const cddnTax = getSourceTaxonomy('CONGDONGDOANHNGHIEP');
+    for (const r of cddnTax.regions) nextRegSet.add(r.code);
+    for (const c of cddnTax.categories) nextCatSet.add(c.code);
+    setCddnScanSitemap(true);
+
+    // 4. ONLINEGOV: full catalog sweep (1 -> actual maxPage or 2800) + preload Tab 3 regions/cats
+    const ogovTax = getSourceTaxonomy('ONLINEGOV');
+    for (const r of ogovTax.regions) nextRegSet.add(r.code);
+    for (const c of ogovTax.categories) nextCatSet.add(c.code);
+    setOgovMode('INDEX_TIMKIEM_ALL');
+    setOgovSweepAllPages(true);
+    setOgovStartPage(1);
+    setOgovEndPage(ogovPreviewData?.maxPage || ONLINEGOV_PAGE_DEFAULTS.fullCatalogFallbackMaxPage);
+
+    setSelectedSources([...ALL_DIRECTORY_SOURCES]);
+    setSelectedRegions(Array.from(nextRegSet));
+    setSelectedCategories(Array.from(nextCatSet));
+  };
+
+  const handleSelectAllCurrentTool = () => {
+    const src = activeViewSource;
+    const tax = getSourceTaxonomy(src);
+    if (!selectedSources.includes(src)) {
+      setSelectedSources((prev) => Array.from(new Set([...prev, src])));
+    }
+
+    if (src === 'TRANGVANGVIETNAM') {
+      const parentCats = tax.categories.filter((c) => c.isParentBold === true);
+      const targets = parentCats.length > 0 ? parentCats : tax.categories;
+      setSelectedCategories((prev) =>
+        Array.from(new Set([...prev, ...targets.map((c) => c.code)]))
+      );
+      if (tvvnProvinceScopeMode === 'BY_PROVINCE') {
+        setSelectedRegions((prev) =>
+          Array.from(new Set([...prev, ...tax.regions.map((r) => r.code)]))
+        );
+      }
+      setTvvnFindexAutoSweep(true);
+      setTvvnIncludePsearchEmail(true);
+      return;
+    }
+
+    if (src === 'ONLINEGOV') {
+      if (ogovMode === 'INDEX_TIMKIEM_ALL') {
+        setOgovSweepAllPages(true);
+        setOgovStartPage(1);
+        setOgovEndPage(ogovPreviewData?.maxPage || ONLINEGOV_PAGE_DEFAULTS.fullCatalogFallbackMaxPage);
+      } else if (ogovMode === 'INDEX_TIMKIEM_SEARCH') {
+        setOgovRadioSearch('opt-mst');
+        setOgovKeywordsText(VIETNAM_63_PROVINCE_MST_PREFIXES.map((m) => m.prefix).join(', '));
+      } else {
+        setSelectedRegions((prev) =>
+          Array.from(new Set([...prev, ...tax.regions.map((r) => r.code)]))
+        );
+        setSelectedCategories((prev) =>
+          Array.from(new Set([...prev, ...tax.categories.map((c) => c.code)]))
+        );
+      }
+      return;
+    }
+
+    setSelectedRegions((prev) =>
+      Array.from(new Set([...prev, ...tax.regions.map((r) => r.code)]))
+    );
+    setSelectedCategories((prev) =>
+      Array.from(new Set([...prev, ...tax.categories.map((c) => c.code)]))
+    );
+    if (src === 'CONGDONGDOANHNGHIEP') {
+      setCddnScanSitemap(true);
+    }
+  };
+
+  const handleResetAll4Tools = () => {
+    setSelectedRegions([]);
+    setSelectedCategories([]);
+    setTvvnFindexAutoSweep(false);
+    setTvvnIncludePsearchEmail(false);
+    setCddnScanSitemap(false);
+    setOgovSweepAllPages(false);
+    setOgovStartPage(ONLINEGOV_PAGE_DEFAULTS.defaultStartPage);
+    setOgovEndPage(ONLINEGOV_PAGE_DEFAULTS.defaultEndPage);
+    setOgovKeywordsText('');
+  };
+
+  const isAll4ToolsSelected = useMemo(() => {
+    if (selectedSources.length < ALL_DIRECTORY_SOURCES.length) return false;
+    const tv247 = getSourceSelectedCounts('TRANGVANG247');
+    const cddn = getSourceSelectedCounts('CONGDONGDOANHNGHIEP');
+    const tv247Done =
+      tv247.totalRegs > 0 &&
+      tv247.regCount === tv247.totalRegs &&
+      tv247.totalCats > 0 &&
+      tv247.catCount === tv247.totalCats;
+    const cddnDone =
+      cddn.totalRegs > 0 &&
+      cddn.regCount === cddn.totalRegs &&
+      cddn.totalCats > 0 &&
+      cddn.catCount === cddn.totalCats &&
+      cddnScanSitemap;
+    const tvvnDone = tvvnFindexAutoSweep && tvvnIncludePsearchEmail;
+    const ogovDone = ogovMode === 'INDEX_TIMKIEM_ALL' && ogovSweepAllPages;
+    return tv247Done && cddnDone && tvvnDone && ogovDone;
+  }, [
+    selectedSources.length,
+    getSourceSelectedCounts,
+    cddnScanSitemap,
+    tvvnFindexAutoSweep,
+    tvvnIncludePsearchEmail,
+    ogovMode,
+    ogovSweepAllPages,
+  ]);
+
+  const tvvnParentCategories = useMemo(
+    () => getSourceTaxonomy('TRANGVANGVIETNAM').categories.filter((c) => c.isParentBold === true),
+    [getSourceTaxonomy]
+  );
+
+  const tvvnHasFilter =
+    tvvnActiveLetter !== 'ALL' || tvvnOnlyParentBold || categoryQuery.trim().length > 0;
+
+  const isAllActiveRegionsSelected =
+    activeRegions.length > 0 && activeSelectedRegionCount === activeRegions.length;
+  const isAllActiveCategoriesSelected =
+    activeCategories.length > 0 && activeSelectedCategoryCount === activeCategories.length;
+  const isAllActiveBothSelected = isAllActiveRegionsSelected && isAllActiveCategoriesSelected;
+
+  const handleSelectAllPriorityRegions = () => {
+    const codes = PRIORITY_REGION_CODES.filter((code) =>
+      activeRegions.some((r) => r.code === code)
+    );
+    if (codes.length === 0) return;
+    setSelectedRegions((prev) => Array.from(new Set([...prev, ...codes])));
   };
 
   const handleSelectAll34Tvvn = () => {
-    const tvvnRegs = (taxonomyBySource?.TRANGVANGVIETNAM?.regions || []).map((r) => r.code);
-    const tvvnCats = (taxonomyBySource?.TRANGVANGVIETNAM?.categories || []).map((c) => c.code);
-    setSelectedRegions((prev) => Array.from(new Set([...prev, ...tvvnRegs])));
-    setSelectedCategories((prev) => Array.from(new Set([...prev, ...tvvnCats])));
+    const tvvnTax = getSourceTaxonomy('TRANGVANGVIETNAM');
+    setSelectedRegions((prev) =>
+      Array.from(new Set([...prev, ...tvvnTax.regions.map((r) => r.code)]))
+    );
+    setSelectedCategories((prev) =>
+      Array.from(new Set([...prev, ...tvvnTax.categories.map((c) => c.code)]))
+    );
     if (!selectedSources.includes('TRANGVANGVIETNAM')) {
       setSelectedSources((prev) => [...prev, 'TRANGVANGVIETNAM']);
     }
@@ -755,6 +995,7 @@ export function DirectoryHarvestTab({
           onlineGovMode: ogovMode,
           onlineGovStartPage: ogovStartPage,
           onlineGovEndPage: ogovEndPage,
+          onlineGovSweepAll: ogovSweepAllPages,
           onlineGovRadioSearch: ogovRadioSearch,
           onlineGovKeywords: parsedOgovKeywords,
           cddnScanSitemap,
@@ -960,9 +1201,31 @@ export function DirectoryHarvestTab({
         {/* Multi-Source B2B Directory Selector Cards */}
         <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-[#0F172A]">
-              {UI_CONFIG.harvest.sources.sectionTitle}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-[#0F172A]">
+                {UI_CONFIG.harvest.sources.sectionTitle}
+              </span>
+              <button
+                type="button"
+                disabled={running}
+                onClick={handleSelectAll4Sources}
+                className={`min-h-[30px] rounded-md border px-2 py-0.5 text-[11px] font-semibold transition disabled:opacity-50 ${
+                  selectedSources.length === ALL_DIRECTORY_SOURCES.length
+                    ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                    : 'border-blue-200 bg-white text-[#1D4ED8] hover:bg-blue-50'
+                }`}
+              >
+                {DIRECTORY_SCRAPER_UI.selectAll4SourcesBtn}
+              </button>
+              <button
+                type="button"
+                disabled={running || selectedSources.length === 0}
+                onClick={handleClearAllSources}
+                className="min-h-[30px] rounded-md border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {DIRECTORY_SCRAPER_UI.clearSourcesBtn}
+              </button>
+            </div>
             <span className="text-slate-600">
               {UI_CONFIG.harvest.sources.viewingTreeHint}{' '}
               <strong className="text-[#1D4ED8]">
@@ -1195,15 +1458,46 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
+        {/* Level 1: Master Select All Control Bar */}
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/40 px-3 py-2.5">
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleMasterSelectAll4Tools}
+            className={`min-h-[38px] rounded-lg border px-3 py-1.5 text-xs font-bold transition disabled:opacity-50 ${
+              isAll4ToolsSelected
+                ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                : 'border-[#1D4ED8] bg-white text-[#1D4ED8] hover:bg-blue-50'
+            }`}
+          >
+            {DIRECTORY_SCRAPER_UI.selectAll4ToolsBtn}
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleSelectAllCurrentTool}
+            className="min-h-[38px] rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] hover:bg-blue-50 disabled:opacity-50"
+          >
+            {DIRECTORY_SCRAPER_UI.selectCurrentToolBtn}
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleResetAll4Tools}
+            className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {DIRECTORY_SCRAPER_UI.resetAll4ToolsBtn}
+          </button>
+        </div>
+
         {/* Active Source Taxonomy Switcher Bar (prevents selecting an unchecked source's tree) */}
         {selectedSources.length > 0 && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2">
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="mr-1 text-xs font-medium text-slate-700">
                 {UI_CONFIG.harvest.sources.configTabsTitle}
               </span>
               {selectedSources.map((srcId) => {
-                const counts = getSourceSelectedCounts(srcId);
                 const active = activeViewSource === srcId;
                 return (
                   <button
@@ -1216,8 +1510,7 @@ export function DirectoryHarvestTab({
                         : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:border-slate-300'
                     }`}
                   >
-                    {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}: {counts.regCount} tỉnh,{' '}
-                    {counts.catCount} mục
+                    {formatSourceSwitcherBadge(srcId)}
                   </button>
                 );
               })}
@@ -1235,16 +1528,49 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
+        {/* Compact Selection Summary Strip */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-[11px] text-slate-600">
+          <span className="font-semibold text-[#0F172A]">
+            {DIRECTORY_SCRAPER_UI.summary.title}: {selectedSources.length}/4 nguồn
+          </span>
+          {selectedSources.map((srcId) => (
+            <span key={`sum-${srcId}`} className="rounded bg-[#F8FAFC] px-1.5 py-0.5 text-slate-700">
+              {formatSourceSwitcherBadge(srcId)}
+            </span>
+          ))}
+          {selectedSources.includes('TRANGVANGVIETNAM') &&
+            tvvnFindexAutoSweep &&
+            getSourceSelectedCounts('TRANGVANGVIETNAM').catCount > 0 && (
+              <span className="font-medium text-emerald-700">
+                {DIRECTORY_SCRAPER_UI.summary.tvvnDedupHint}
+              </span>
+            )}
+        </div>
+
         {/* Priority region presets (TrangVang247 view) */}
         {activeViewSource === 'TRANGVANG247' && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
             <span className="mr-1 text-xs font-medium text-slate-600">
               {UI_CONFIG.harvest.quickPresetsLabel}
             </span>
+            <button
+              type="button"
+              disabled={running}
+              onClick={handleSelectAllPriorityRegions}
+              className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                PRIORITY_REGION_CODES.every(
+                  (code) => !activeRegions.some((r) => r.code === code) || selectedRegionSet.has(code)
+                )
+                  ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                  : 'border-blue-200 bg-blue-50 text-[#1D4ED8] hover:bg-blue-100'
+              }`}
+            >
+              {DIRECTORY_SCRAPER_UI.dual.selectAllPriorityRegionsBtn}
+            </button>
             {PRIORITY_REGION_CODES.map((code) => {
               const reg = activeRegions.find((r) => r.code === code);
               if (!reg) return null;
-              const active = selectedRegions.includes(code);
+              const active = selectedRegionSet.has(code);
               return (
                 <button
                   key={code}
@@ -1257,7 +1583,7 @@ export function DirectoryHarvestTab({
                       : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:border-slate-300'
                   }`}
                 >
-                  {reg.name}
+                  {formatTv247RegionDisplayName(reg.name)}
                 </button>
               );
             })}
@@ -1305,7 +1631,7 @@ export function DirectoryHarvestTab({
             </div>
 
             {ogovMode === 'INDEX_TIMKIEM_ALL' && (
-              <div className="flex flex-wrap items-end gap-3 rounded-lg border border-[#E2E8F0] bg-white p-3">
+              <div className="flex flex-wrap items-end gap-2.5 rounded-lg border border-[#E2E8F0] bg-white p-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
                     {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.startPageLabel}
@@ -1313,10 +1639,13 @@ export function DirectoryHarvestTab({
                   <input
                     type="number"
                     min={1}
-                    max={6000}
+                    max={ONLINEGOV_PAGE_DEFAULTS.maxInputPage}
                     disabled={running}
                     value={ogovStartPage}
-                    onChange={(e) => setOgovStartPage(Math.max(1, Number(e.target.value) || 1))}
+                    onChange={(e) => {
+                      setOgovSweepAllPages(false);
+                      setOgovStartPage(Math.max(1, Number(e.target.value) || 1));
+                    }}
                     className="mt-1 min-h-[42px] w-28 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
                   />
                 </div>
@@ -1327,20 +1656,52 @@ export function DirectoryHarvestTab({
                   <input
                     type="number"
                     min={ogovStartPage}
-                    max={6000}
+                    max={ONLINEGOV_PAGE_DEFAULTS.maxInputPage}
                     disabled={running}
                     value={ogovEndPage}
-                    onChange={(e) =>
-                      setOgovEndPage(Math.max(ogovStartPage, Number(e.target.value) || ogovStartPage))
-                    }
+                    onChange={(e) => {
+                      setOgovSweepAllPages(false);
+                      setOgovEndPage(Math.max(ogovStartPage, Number(e.target.value) || ogovStartPage));
+                    }}
                     className="mt-1 min-h-[42px] w-28 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-sm text-[#0F172A]"
                   />
                 </div>
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => {
+                    setOgovSweepAllPages(true);
+                    setOgovStartPage(1);
+                    setOgovEndPage(
+                      ogovPreviewData?.maxPage || ONLINEGOV_PAGE_DEFAULTS.fullCatalogFallbackMaxPage
+                    );
+                  }}
+                  className={`min-h-[42px] rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                    ogovSweepAllPages
+                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      : 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                  }`}
+                >
+                  {DIRECTORY_SCRAPER_UI.onlineGov.selectAllPagesBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => {
+                    setOgovSweepAllPages(false);
+                    setOgovStartPage(ONLINEGOV_PAGE_DEFAULTS.defaultStartPage);
+                    setOgovEndPage(ONLINEGOV_PAGE_DEFAULTS.defaultEndPage);
+                  }}
+                  className="min-h-[42px] rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {DIRECTORY_SCRAPER_UI.onlineGov.resetDefaultPagesBtn}
+                </button>
                 {ogovLastSavedPage > 0 && (
                   <button
                     type="button"
                     disabled={running}
                     onClick={() => {
+                      setOgovSweepAllPages(false);
                       const nextStart = ogovLastSavedPage + 1;
                       setOgovStartPage(nextStart);
                       setOgovEndPage(nextStart + 19);
@@ -1355,22 +1716,52 @@ export function DirectoryHarvestTab({
 
             {ogovMode === 'INDEX_TIMKIEM_SEARCH' && (
               <div className="space-y-2.5 rounded-lg border border-[#E2E8F0] bg-white p-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="text-xs font-semibold text-slate-700">
-                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radioSearchLabel}
-                  </span>
-                  {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radios.map((r) => (
-                    <label key={r.code} className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
-                      <input
-                        type="radio"
-                        name="ogov-radio-search"
-                        checked={ogovRadioSearch === r.code}
-                        onChange={() => setOgovRadioSearch(r.code as OnlineGovRadioSearch)}
-                        className="h-4 w-4"
-                      />
-                      <span>{r.label}</span>
-                    </label>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-xs font-semibold text-slate-700">
+                      {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radioSearchLabel}
+                    </span>
+                    {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.radios.map((r) => (
+                      <label key={r.code} className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#0F172A]">
+                        <input
+                          type="radio"
+                          name="ogov-radio-search"
+                          checked={ogovRadioSearch === r.code}
+                          onChange={() => setOgovRadioSearch(r.code as OnlineGovRadioSearch)}
+                          className="h-4 w-4"
+                        />
+                        <span>{r.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={running}
+                      onClick={() => {
+                        setOgovRadioSearch('opt-mst');
+                        setOgovKeywordsText(
+                          VIETNAM_63_PROVINCE_MST_PREFIXES.map((m) => m.prefix).join(', ')
+                        );
+                      }}
+                      className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                        parsedOgovKeywords.length >= VIETNAM_63_PROVINCE_MST_PREFIXES.length &&
+                        ogovRadioSearch === 'opt-mst'
+                          ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                          : 'border-blue-200 bg-blue-50 text-[#1D4ED8] hover:bg-blue-100'
+                      }`}
+                    >
+                      {DIRECTORY_SCRAPER_UI.onlineGov.selectAll63MstBtn}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={running || !ogovKeywordsText.trim()}
+                      onClick={() => setOgovKeywordsText('')}
+                      className="min-h-[34px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {DIRECTORY_SCRAPER_UI.onlineGov.clearMstBtn}
+                    </button>
+                  </div>
                 </div>
 
                 {ogovRadioSearch === 'opt-mst' && ogovMstPrefixes.length > 0 && (
@@ -1379,10 +1770,7 @@ export function DirectoryHarvestTab({
                       {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.mstPresetsLabel}
                     </span>
                     {ogovMstPrefixes.map((m) => {
-                      const active = ogovKeywordsText
-                        .split(/[,\r\n;]+/)
-                        .map((s) => s.trim())
-                        .includes(m.prefix);
+                      const active = parsedOgovKeywordSet.has(m.prefix);
                       return (
                         <button
                           key={m.prefix}
@@ -1398,6 +1786,9 @@ export function DirectoryHarvestTab({
                         </button>
                       );
                     })}
+                    <span className="ml-1 text-[11px] font-semibold text-[#1D4ED8]">
+                      ({parsedOgovKeywords.length}/{VIETNAM_63_PROVINCE_MST_PREFIXES.length} tỉnh)
+                    </span>
                   </div>
                 )}
 
@@ -1625,9 +2016,81 @@ export function DirectoryHarvestTab({
                 </div>
               </div>
 
+              {/* Level 2: TVVN /findex Select All Toolbar */}
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-2 text-xs">
+                <span className="font-semibold text-[#0F172A]">
+                  {DIRECTORY_SCRAPER_UI.tvvn.selectedPrefix}{' '}
+                  <span className="text-[#1D4ED8]">
+                    {activeSelectedCategoryCount}/{activeCategories.length}
+                  </span>{' '}
+                  ngành
+                  {tvvnHasFilter ? ` (đang hiện ${filteredCategories.length})` : ''}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={running || filteredCategories.length === 0}
+                    onClick={() =>
+                      setSelectedCategories((prev) =>
+                        Array.from(new Set([...prev, ...filteredCategories.map((c) => c.code)]))
+                      )
+                    }
+                    className={`min-h-[32px] rounded-md border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                      filteredCategories.length > 0 &&
+                      filteredCategories.every((c) => selectedCategorySet.has(c.code))
+                        ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                        : 'border-blue-200 bg-white text-[#1D4ED8] hover:bg-blue-50'
+                    }`}
+                  >
+                    {DIRECTORY_SCRAPER_UI.tvvn.selectAllFilteredBtn} ({filteredCategories.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running || tvvnParentCategories.length === 0}
+                    onClick={() =>
+                      setSelectedCategories((prev) =>
+                        Array.from(new Set([...prev, ...tvvnParentCategories.map((c) => c.code)]))
+                      )
+                    }
+                    className={`min-h-[32px] rounded-md border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                      tvvnParentCategories.length > 0 &&
+                      tvvnParentCategories.every((c) => selectedCategorySet.has(c.code))
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                        : 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8] hover:bg-blue-100'
+                    }`}
+                  >
+                    {DIRECTORY_SCRAPER_UI.tvvn.selectAllParentBoldBtn} ({tvvnParentCategories.length})
+                  </button>
+                  {tvvnHasFilter && (
+                    <button
+                      type="button"
+                      disabled={running || filteredCategories.length === 0}
+                      onClick={() => {
+                        const filteredSet = new Set(filteredCategories.map((c) => c.code));
+                        setSelectedCategories((prev) => prev.filter((c) => !filteredSet.has(c)));
+                      }}
+                      className="min-h-[32px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {DIRECTORY_SCRAPER_UI.tvvn.clearFilteredBtn}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={running || activeSelectedCategoryCount === 0}
+                    onClick={() => {
+                      const activeSet = new Set(activeCategories.map((c) => c.code));
+                      setSelectedCategories((prev) => prev.filter((c) => !activeSet.has(c)));
+                    }}
+                    className="min-h-[32px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {DIRECTORY_SCRAPER_UI.tvvn.clearAllBtn}
+                  </button>
+                </div>
+              </div>
+
               <div className="mt-2.5 grid max-h-64 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
                 {filteredCategories.map((cat) => {
-                  const checked = selectedCategories.includes(cat.code);
+                  const checked = selectedCategorySet.has(cat.code);
                   return (
                     <label
                       key={cat.code}
@@ -1722,29 +2185,32 @@ export function DirectoryHarvestTab({
           </div>
         )}
 
-        {/* Region + Category Dual Selectors (Hidden for ONLINEGOV IndexTimKiem modes and TVVN Nationwide /findex mode) */}
-        {((activeViewSource === 'TRANGVANG247') ||
-          (activeViewSource === 'CONGDONGDOANHNGHIEP') ||
-          (activeViewSource === 'ONLINEGOV' && ogovMode === 'PROVINCE_PORTAL') ||
-          (activeViewSource === 'TRANGVANGVIETNAM' && tvvnProvinceScopeMode === 'BY_PROVINCE')) && (
-        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+        {/* TVVN Province-Only Selector when scope = BY_PROVINCE */}
+        {activeViewSource === 'TRANGVANGVIETNAM' && tvvnProvinceScopeMode === 'BY_PROVINCE' && (
+          <div className="mt-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[#0F172A]">
                 {UI_CONFIG.harvest.regionsLabel} ({activeSelectedRegionCount}/{activeRegions.length})
               </span>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
-                  disabled={running}
-                  onClick={() =>
+                  disabled={running || filteredRegions.length === 0}
+                  onClick={() => {
+                    const targets = regionQuery.trim() ? filteredRegions : activeRegions;
                     setSelectedRegions((prev) =>
-                      Array.from(new Set([...prev, ...activeRegions.map((r) => r.code)]))
-                    )
-                  }
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-[#1D4ED8]"
+                      Array.from(new Set([...prev, ...targets.map((r) => r.code)]))
+                    );
+                  }}
+                  className={`rounded border px-2 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                    isAllActiveRegionsSelected && !regionQuery.trim()
+                      ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                      : 'border-blue-200 bg-white text-[#1D4ED8] hover:bg-blue-50'
+                  }`}
                 >
-                  {UI_CONFIG.harvest.selectAllBtn}
+                  {regionQuery.trim()
+                    ? `${DIRECTORY_SCRAPER_UI.dual.selectFilteredResultsPrefix} (${filteredRegions.length})`
+                    : DIRECTORY_SCRAPER_UI.tvvn.provinceSelectAllBtn}
                 </button>
                 <button
                   type="button"
@@ -1753,9 +2219,9 @@ export function DirectoryHarvestTab({
                     const activeSet = new Set(activeRegions.map((r) => r.code));
                     setSelectedRegions((prev) => prev.filter((code) => !activeSet.has(code)));
                   }}
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600"
+                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
                 >
-                  {UI_CONFIG.harvest.clearSelectBtn}
+                  {DIRECTORY_SCRAPER_UI.tvvn.provinceClearBtn}
                 </button>
               </div>
             </div>
@@ -1763,12 +2229,12 @@ export function DirectoryHarvestTab({
               type="text"
               value={regionQuery}
               onChange={(e) => setRegionQuery(e.target.value)}
-              placeholder={UI_CONFIG.harvest.regionSearchPlaceholder}
+              placeholder={DIRECTORY_SCRAPER_UI.tvvn.provinceSearchPlaceholder}
               className="mt-2 min-h-[42px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
             />
-            <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+            <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
               {filteredRegions.map((reg) => {
-                const checked = selectedRegions.includes(reg.code);
+                const checked = selectedRegionSet.has(reg.code);
                 return (
                   <label
                     key={reg.code}
@@ -1791,6 +2257,134 @@ export function DirectoryHarvestTab({
               })}
             </div>
           </div>
+        )}
+
+        {/* Region + Category Dual Selectors (TV247, VBC, ONLINEGOV Province Portal) */}
+        {(activeViewSource === 'TRANGVANG247' ||
+          activeViewSource === 'CONGDONGDOANHNGHIEP' ||
+          (activeViewSource === 'ONLINEGOV' && ogovMode === 'PROVINCE_PORTAL')) && (
+        <div className="mt-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#0F172A]">
+              {UI_CONFIG.companies.sourceDirectoryLabels[activeViewSource] || activeViewSource}:{' '}
+              {activeSelectedRegionCount}/{activeRegions.length} tỉnh,{' '}
+              {activeSelectedCategoryCount}/{activeCategories.length} ngành
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => {
+                  setSelectedRegions((prev) =>
+                    Array.from(new Set([...prev, ...activeRegions.map((r) => r.code)]))
+                  );
+                  setSelectedCategories((prev) =>
+                    Array.from(new Set([...prev, ...activeCategories.map((c) => c.code)]))
+                  );
+                }}
+                className={`min-h-[34px] rounded-lg border px-3 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                  isAllActiveBothSelected
+                    ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                    : 'border-blue-200 bg-blue-50 text-[#1D4ED8] hover:bg-blue-100'
+                }`}
+              >
+                {DIRECTORY_SCRAPER_UI.dual.selectAllRegionAndCatBtn}
+              </button>
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => {
+                  const regSet = new Set(activeRegions.map((r) => r.code));
+                  const catSet = new Set(activeCategories.map((c) => c.code));
+                  setSelectedRegions((prev) => prev.filter((code) => !regSet.has(code)));
+                  setSelectedCategories((prev) => prev.filter((code) => !catSet.has(code)));
+                }}
+                className="min-h-[34px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {DIRECTORY_SCRAPER_UI.dual.clearRegionAndCatBtn}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0F172A]">
+                {UI_CONFIG.harvest.regionsLabel} ({activeSelectedRegionCount}/{activeRegions.length})
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={running || filteredRegions.length === 0}
+                  onClick={() => {
+                    const targets = regionQuery.trim() ? filteredRegions : activeRegions;
+                    setSelectedRegions((prev) =>
+                      Array.from(new Set([...prev, ...targets.map((r) => r.code)]))
+                    );
+                  }}
+                  className={`rounded border px-2 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                    isAllActiveRegionsSelected && !regionQuery.trim()
+                      ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                      : 'border-[#E2E8F0] bg-white text-[#1D4ED8]'
+                  }`}
+                >
+                  {regionQuery.trim()
+                    ? `${DIRECTORY_SCRAPER_UI.dual.selectFilteredResultsPrefix} (${filteredRegions.length})`
+                    : activeViewSource === 'ONLINEGOV'
+                      ? DIRECTORY_SCRAPER_UI.onlineGov.selectAllProvincesBtn
+                      : UI_CONFIG.harvest.selectAllBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => {
+                    const activeSet = new Set(activeRegions.map((r) => r.code));
+                    setSelectedRegions((prev) => prev.filter((code) => !activeSet.has(code)));
+                  }}
+                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-slate-600"
+                >
+                  {activeViewSource === 'ONLINEGOV'
+                    ? DIRECTORY_SCRAPER_UI.onlineGov.clearProvincesBtn
+                    : UI_CONFIG.harvest.clearSelectBtn}
+                </button>
+              </div>
+            </div>
+            <input
+              type="text"
+              value={regionQuery}
+              onChange={(e) => setRegionQuery(e.target.value)}
+              placeholder={UI_CONFIG.harvest.regionSearchPlaceholder}
+              className="mt-2 min-h-[42px] w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-base text-[#0F172A] sm:text-sm"
+            />
+            <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+              {filteredRegions.map((reg) => {
+                const checked = selectedRegionSet.has(reg.code);
+                const label =
+                  activeViewSource === 'TRANGVANG247'
+                    ? formatTv247RegionDisplayName(reg.name)
+                    : reg.name;
+                return (
+                  <label
+                    key={reg.code}
+                    className={`flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                      checked
+                        ? 'border-[#1D4ED8] bg-white font-semibold text-[#1D4ED8]'
+                        : 'border-[#E2E8F0] bg-white text-[#0F172A]'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={running}
+                      onChange={() => toggleRegion(reg.code)}
+                      className="h-4 w-4 shrink-0 rounded border-slate-300"
+                    />
+                    <span className="truncate">{label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1798,18 +2392,25 @@ export function DirectoryHarvestTab({
                 {UI_CONFIG.harvest.categoriesLabel} ({activeSelectedCategoryCount}/
                 {activeCategories.length})
               </span>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
-                  disabled={running}
-                  onClick={() =>
+                  disabled={running || filteredCategories.length === 0}
+                  onClick={() => {
+                    const targets = categoryQuery.trim() ? filteredCategories : activeCategories;
                     setSelectedCategories((prev) =>
-                      Array.from(new Set([...prev, ...activeCategories.map((c) => c.code)]))
-                    )
-                  }
-                  className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs text-[#1D4ED8]"
+                      Array.from(new Set([...prev, ...targets.map((c) => c.code)]))
+                    );
+                  }}
+                  className={`rounded border px-2 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                    isAllActiveCategoriesSelected && !categoryQuery.trim()
+                      ? 'border-[#1D4ED8] bg-blue-100 text-[#1D4ED8]'
+                      : 'border-[#E2E8F0] bg-white text-[#1D4ED8]'
+                  }`}
                 >
-                  {UI_CONFIG.harvest.selectAllBtn}
+                  {categoryQuery.trim()
+                    ? `${DIRECTORY_SCRAPER_UI.dual.selectFilteredResultsPrefix} (${filteredCategories.length})`
+                    : UI_CONFIG.harvest.selectAllBtn}
                 </button>
                 <button
                   type="button"
@@ -1833,7 +2434,7 @@ export function DirectoryHarvestTab({
             />
             <div className="mt-2 grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
               {filteredCategories.map((cat) => {
-                const checked = selectedCategories.includes(cat.code);
+                const checked = selectedCategorySet.has(cat.code);
                 return (
                   <label
                     key={cat.code}
@@ -1855,6 +2456,7 @@ export function DirectoryHarvestTab({
                 );
               })}
             </div>
+          </div>
           </div>
         </div>
         )}

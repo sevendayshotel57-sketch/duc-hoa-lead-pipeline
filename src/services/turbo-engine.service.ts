@@ -80,6 +80,7 @@ export interface TurboStartInput {
   onlineGovMode?: OnlineGovCrawlMode;
   onlineGovStartPage?: number;
   onlineGovEndPage?: number;
+  onlineGovSweepAll?: boolean;
   onlineGovRadioSearch?: OnlineGovRadioSearch;
   onlineGovKeywords?: string[];
   cddnScanSitemap?: boolean;
@@ -105,6 +106,7 @@ export interface TurboComboTask {
   onlineGovRadioSearch?: OnlineGovRadioSearch;
   onlineGovStartPage?: number;
   onlineGovEndPage?: number;
+  onlineGovSweepAll?: boolean;
   label: string;
 }
 
@@ -247,9 +249,13 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
   combos: TurboComboTask[];
 } {
   const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
-  const directUrls = (input.directUrls || []).map((u) => u.trim()).filter(Boolean);
-  const regions = input.regionCodes || [];
-  const categories = input.categoryCodes || [];
+  const directUrls = Array.from(
+    new Set((input.directUrls || []).map((u) => u.trim()).filter(Boolean))
+  );
+  const regions = Array.from(new Set((input.regionCodes || []).map((r) => r.trim()).filter(Boolean)));
+  const categories = Array.from(
+    new Set((input.categoryCodes || []).map((c) => c.trim()).filter(Boolean))
+  );
 
   if (mode === 'PENDING_ONLY') {
     return { selectedSources: [], combos: [] };
@@ -293,8 +299,12 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
   for (const src of explicitSources) {
     if (src === 'ONLINEGOV') {
       if (input.onlineGovMode === 'INDEX_TIMKIEM_ALL') {
-        const sPage = Math.max(1, Math.floor(input.onlineGovStartPage || 1));
-        const ePage = Math.max(sPage, Math.floor(input.onlineGovEndPage || sPage + (input.maxPages || 10) - 1));
+        const sPage = input.onlineGovSweepAll
+          ? 1
+          : Math.max(1, Math.floor(input.onlineGovStartPage || 1));
+        const ePage = input.onlineGovSweepAll
+          ? Math.max(2800, Math.floor(input.onlineGovEndPage || 2800))
+          : Math.max(sPage, Math.floor(input.onlineGovEndPage || sPage + (input.maxPages || 10) - 1));
         ogovCombos.push({
           source: 'ONLINEGOV',
           onlineGovMode: 'INDEX_TIMKIEM_ALL',
@@ -302,15 +312,18 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
           onlineGovRadioSearch: 'opt-domain-web-name-app',
           onlineGovStartPage: sPage,
           onlineGovEndPage: ePage,
-          label: `[ONLINEGOV IndexTimKiem] Kho tổng 54.795 web (Trang ${sPage} -> ${ePage})`,
+          onlineGovSweepAll: Boolean(input.onlineGovSweepAll),
+          label: input.onlineGovSweepAll
+            ? `[ONLINEGOV IndexTimKiem] Toàn bộ kho 54.795+ web (Trang ${sPage} -> cuối)`
+            : `[ONLINEGOV IndexTimKiem] Kho tổng 54.795 web (Trang ${sPage} -> ${ePage})`,
         });
         continue;
       }
 
       if (input.onlineGovMode === 'INDEX_TIMKIEM_SEARCH') {
-        const kws = (input.onlineGovKeywords || [])
-          .map((k) => k.trim())
-          .filter(Boolean);
+        const kws = Array.from(
+          new Set((input.onlineGovKeywords || []).map((k) => k.trim()).filter(Boolean))
+        );
         const effKws = kws.length > 0 ? kws : ['03'];
         const radio: OnlineGovRadioSearch = input.onlineGovRadioSearch || 'opt-mst';
         const pagesPerKw = Math.max(1, Math.min(200, input.maxPages || 5));
@@ -367,6 +380,7 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
       const srcCats = categories.filter(
         (c) =>
           !c.startsWith(TVVN_CAT_PREFIX) &&
+          !c.startsWith(TVVN_FINDEX_PREFIX) &&
           !c.startsWith(CDDN_CAT_PREFIX) &&
           !c.startsWith(OGOV_CAT_PREFIX)
       );
@@ -510,18 +524,36 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
 
   // Interleave high-yield sources (ONLINEGOV + TVVN + TV247) and VBC 3:1 Round-Robin
   const highYieldCombos: TurboComboTask[] = [...ogovCombos, ...tvvnCombos, ...tv247Combos];
-  const combos: TurboComboTask[] = [];
+  const rawCombos: TurboComboTask[] = [];
   let hyIdx = 0;
   let cddnIdx = 0;
   while (hyIdx < highYieldCombos.length || cddnIdx < cddnCombos.length) {
     for (let k = 0; k < 3 && hyIdx < highYieldCombos.length; k += 1) {
-      combos.push(highYieldCombos[hyIdx]);
+      rawCombos.push(highYieldCombos[hyIdx]);
       hyIdx += 1;
     }
     if (cddnIdx < cddnCombos.length) {
-      combos.push(cddnCombos[cddnIdx]);
+      rawCombos.push(cddnCombos[cddnIdx]);
       cddnIdx += 1;
     }
+  }
+
+  // Final strict deduplication pass so zero duplicate URLs/tasks enter Lane 1
+  const seenComboKeys = new Set<string>();
+  const combos: TurboComboTask[] = [];
+  for (const item of rawCombos) {
+    const key = [
+      item.source,
+      item.directUrl || '',
+      item.onlineGovMode || '',
+      item.onlineGovKeySearch || '',
+      item.provinceSlug || '',
+      item.categorySlug || '',
+      item.tvvnFindexAutoSweep ? '1' : '0',
+    ].join('|');
+    if (seenComboKeys.has(key)) continue;
+    seenComboKeys.add(key);
+    combos.push(item);
   }
 
   if (combos.length === 0) {
@@ -856,9 +888,13 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   const useChrome9222 = input.useChrome9222 === true;
   const maxPages = Math.max(1, Math.min(200, input.maxPages ?? 5));
 
-  const directUrls = (input.directUrls || []).map((u) => u.trim()).filter(Boolean);
-  const regions = input.regionCodes || [];
-  const categories = input.categoryCodes || [];
+  const directUrls = Array.from(
+    new Set((input.directUrls || []).map((u) => u.trim()).filter(Boolean))
+  );
+  const regions = Array.from(new Set((input.regionCodes || []).map((r) => r.trim()).filter(Boolean)));
+  const categories = Array.from(
+    new Set((input.categoryCodes || []).map((c) => c.trim()).filter(Boolean))
+  );
   const { selectedSources, combos } = buildIsolatedTurboCombos(input);
 
   const batchSourceDirectory =
@@ -1292,6 +1328,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                   btnRadioSearch: combo.onlineGovRadioSearch || 'opt-domain-web-name-app',
                   startPage: combo.onlineGovStartPage || 1,
                   endPage: combo.onlineGovEndPage || maxPages,
+                  sweepAllPages: Boolean(combo.onlineGovSweepAll),
                   tv247PaceMode,
                   signal: comboController.signal,
                   isPaused: isPausedFn,
