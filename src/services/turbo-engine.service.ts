@@ -803,6 +803,15 @@ const globalForTurbo = globalThis as unknown as {
   __tv247TurboEngine?: TurboRuntimeState;
 };
 
+export function resolveTurboExecutionFlags(
+  input?: Pick<TurboStartInput, 'skipVerification' | 'autoGeminiAudit'>
+): { skipVerification: boolean; autoGeminiAudit: boolean } {
+  return {
+    skipVerification: input?.skipVerification !== false,
+    autoGeminiAudit: false,
+  };
+}
+
 function createEmptyState(): TurboRuntimeState {
   return {
     state: 'IDLE',
@@ -814,7 +823,7 @@ function createEmptyState(): TurboRuntimeState {
     tv247CooldownActive: false,
     tv247CooldownMessage: null,
     earlyExitOnEmail: true,
-    skipVerification: false,
+    skipVerification: true,
     incrementalFastSkip: true,
     autoGeminiAudit: false,
     autoGeminiAuditedCount: 0,
@@ -1075,9 +1084,8 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   const mode = input.mode === 'PENDING_ONLY' ? 'PENDING_ONLY' : 'FULL_PIPELINE';
   const earlyExitOnEmail = input.earlyExitOnEmail !== false;
   const contactFirstCrawl = input.contactFirstCrawl !== false;
-  const skipVerification = Boolean(input.skipVerification);
+  const { skipVerification, autoGeminiAudit } = resolveTurboExecutionFlags(input);
   const incrementalFastSkip = input.incrementalFastSkip !== false;
-  const autoGeminiAudit = Boolean(input.autoGeminiAudit);
   const useChrome9222 = input.useChrome9222 === true;
   const maxPages = Math.max(1, Math.min(200, input.maxPages ?? 5));
 
@@ -1378,7 +1386,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   appendTurboLog(
     rt,
     formatTimeLog(
-      `[TURBO BẮT ĐẦU] ${profile.label} | Nguồn: ${selectedSources.join(' + ')} | Nhịp=${tv247PaceMode} | EarlyExit=${earlyExitOnEmail ? 'BẬT' : 'TẮT'} | Xác thực=${skipVerification ? 'BỎ QUA (Máy vệ tinh)' : 'SONG SONG 2 LÀN'}`
+      `[TURBO BẮT ĐẦU] ${profile.label} | Nguồn: ${selectedSources.join(' + ')} | Nhịp=${tv247PaceMode} | EarlyExit=${earlyExitOnEmail ? 'BẬT' : 'TẮT'} | Xác thực=${skipVerification ? 'TẮT (Thu thập 2 làn thuần túy)' : 'SONG SONG 2 LÀN'}`
     )
   );
   diagnosticLogger.log({
@@ -1955,7 +1963,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       appendTurboLog(
         rt,
         formatTimeLog(
-          `[TURBO ${stoppedByUser ? 'ĐÃ DỪNG' : 'HOÀN TẤT'}] Quét ${finalStats.lane2.completed} Web (${finalStats.websitesPerMin} web/phút), bắt ${finalStats.lane1.directEmailsSaved + finalStats.lane2.newEmailsSaved} Email mới (${finalStats.emailsPerMin} email/phút), xác thực ${finalStats.lane3.checkedCount} Email.`
+          `[TURBO ${stoppedByUser ? 'ĐÃ DỪNG' : 'HOÀN TẤT'}] Quét ${finalStats.lane2.completed} Web (${finalStats.websitesPerMin} web/phút), bắt ${finalStats.lane1.directEmailsSaved + finalStats.lane2.newEmailsSaved} Email mới (${finalStats.emailsPerMin} email/phút)${finalStats.lane3.enabled ? `, xác thực ${finalStats.lane3.checkedCount} Email` : ' (Thu thập 2 làn thuần túy - chưa chạy kiểm tra SMTP)'}.`
         )
       );
     } catch (err) {

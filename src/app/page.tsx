@@ -12,10 +12,11 @@ import type {
 } from '@/types/tv247';
 import { FunnelHeader } from '@/components/FunnelHeader';
 import { DirectoryHarvestTab } from '@/components/DirectoryHarvestTab';
+import { EmailVerifyAuditTab } from '@/components/EmailVerifyAuditTab';
 import { CompaniesWebsiteTab } from '@/components/CompaniesWebsiteTab';
 import { LiveGmailsExportTab } from '@/components/LiveGmailsExportTab';
 
-type TabKey = 'harvest' | 'companies' | 'gmails';
+type TabKey = 'harvest' | 'verify' | 'gmails' | 'companies';
 
 const EMPTY_FUNNEL = {
   totalCompanies: 0,
@@ -218,12 +219,16 @@ export default function HomePage() {
               [
                 { key: 'harvest', label: UI_CONFIG.tabs.harvest },
                 {
-                  key: 'companies',
-                  label: `${UI_CONFIG.tabs.companies} (${funnel.totalCompanies.toLocaleString('vi-VN')})`,
+                  key: 'verify',
+                  label: `${UI_CONFIG.tabs.verify} (${funnel.unverifiedGmailsCount.toLocaleString('vi-VN')})`,
                 },
                 {
                   key: 'gmails',
                   label: `${UI_CONFIG.tabs.gmails} (${funnel.totalGmailsCount.toLocaleString('vi-VN')})`,
+                },
+                {
+                  key: 'companies',
+                  label: `${UI_CONFIG.tabs.companies} (${funnel.totalCompanies.toLocaleString('vi-VN')})`,
                 },
               ] as const
             ).map((t) => {
@@ -252,10 +257,23 @@ export default function HomePage() {
             categories={categories}
             taxonomyBySource={taxonomyBySource}
             pendingWebsitesCount={funnel.pendingWebsitesCount}
+            unverifiedGmailsCount={funnel.unverifiedGmailsCount}
             chromeStatus={dashboard?.chromeStatus ?? null}
             onSyncTaxonomy={syncTaxonomy}
             onRefreshDashboard={loadDashboard}
             onNotify={showNotice}
+            onSelectTab={setActiveTab}
+          />
+        )}
+
+        {activeTab === 'verify' && (
+          <EmailVerifyAuditTab
+            funnel={funnel}
+            batches={dashboard?.batches ?? []}
+            regionOptions={dashboard?.filterOptions.gmailRegions ?? []}
+            onRefreshDashboard={loadDashboard}
+            onNotify={showNotice}
+            onSelectTab={setActiveTab}
           />
         )}
 
@@ -284,6 +302,7 @@ export default function HomePage() {
           <LiveGmailsExportTab
             gmails={dashboard?.gmails ?? []}
             totalRawGmailsCount={funnel.totalRawGmailsCount ?? funnel.totalGmailsCount}
+            unverifiedGmailsCount={funnel.unverifiedGmailsCount}
             batches={dashboard?.batches ?? []}
             emailTypeFilter={gmailEmailType}
             regionFilter={gmailRegion}
@@ -303,6 +322,7 @@ export default function HomePage() {
             onChangeSearch={setGmailQ}
             onRefreshDashboard={loadDashboard}
             onNotify={showNotice}
+            onSelectTab={setActiveTab}
           />
         )}
       </main>

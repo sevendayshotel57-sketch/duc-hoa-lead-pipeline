@@ -45,10 +45,12 @@ interface DirectoryHarvestTabProps {
     { regions: TaxonomyItemData[]; categories: TaxonomyItemData[] }
   >;
   pendingWebsitesCount: number;
+  unverifiedGmailsCount: number;
   chromeStatus: TempChromeStatusData | null;
   onSyncTaxonomy: (source?: DirectorySourceId | 'ALL') => Promise<void>;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (type: 'success' | 'error', message: string) => void;
+  onSelectTab: (tab: 'harvest' | 'verify' | 'gmails' | 'companies') => void;
 }
 
 export function DirectoryHarvestTab({
@@ -56,10 +58,12 @@ export function DirectoryHarvestTab({
   categories,
   taxonomyBySource,
   pendingWebsitesCount,
+  unverifiedGmailsCount,
   chromeStatus,
   onSyncTaxonomy,
   onRefreshDashboard,
   onNotify,
+  onSelectTab,
 }: DirectoryHarvestTabProps) {
   const [activeViewSource, setActiveViewSource] = useState<DirectorySourceId>('TRANGVANG247');
   const [selectedSources, setSelectedSources] = useState<DirectorySourceId[]>(['TRANGVANG247']);
@@ -122,9 +126,7 @@ export function DirectoryHarvestTab({
   const [earlyExitOnEmail, setEarlyExitOnEmail] = useState(true);
   const [contactFirstCrawl, setContactFirstCrawl] = useState(true);
   const [retryingDeadDns, setRetryingDeadDns] = useState(false);
-  const [skipVerification, setSkipVerification] = useState(false);
   const [incrementalFastSkip, setIncrementalFastSkip] = useState(true);
-  const [autoGeminiAudit, setAutoGeminiAudit] = useState(false);
   const [turboStatus, setTurboStatus] = useState<TurboEngineStatus | null>(null);
   const [turboActiveMode, setTurboActiveMode] = useState(false);
 
@@ -869,9 +871,9 @@ export function DirectoryHarvestTab({
           useChrome9222,
           earlyExitOnEmail,
           contactFirstCrawl,
-          skipVerification,
+          skipVerification: true,
           incrementalFastSkip,
-          autoGeminiAudit,
+          autoGeminiAudit: false,
           deepFetchTvvnDetail,
           deepFetchDcdnDetail,
           allowTvvnCfBridge: true,
@@ -938,9 +940,9 @@ export function DirectoryHarvestTab({
           useChrome9222,
           earlyExitOnEmail,
           contactFirstCrawl,
-          skipVerification,
+          skipVerification: true,
           incrementalFastSkip,
-          autoGeminiAudit,
+          autoGeminiAudit: false,
         }),
       });
       const data = (await res.json()) as {
@@ -1134,7 +1136,35 @@ export function DirectoryHarvestTab({
           </div>
         </div>
 
-        {/* Progress & 3-Lane Telemetry (Only shown while running or just finished) */}
+        {/* Post-harvest quick navigation banner when unverified emails exist */}
+        {!running && unverifiedGmailsCount > 0 && (
+          <div className="mt-3 flex flex-col gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-950 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              {UI_CONFIG.harvest.postHarvestVerifyBannerPrefix}{' '}
+              <strong className="font-semibold">
+                {unverifiedGmailsCount.toLocaleString('vi-VN')}
+              </strong>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectTab('verify')}
+                className="min-h-[34px] rounded-lg bg-[#0F172A] px-3 py-1 text-xs font-semibold text-white transition hover:bg-slate-800"
+              >
+                {UI_CONFIG.harvest.goToVerifyTabBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectTab('gmails')}
+                className="min-h-[34px] rounded-lg border border-blue-300 bg-white px-3 py-1 text-xs font-semibold text-blue-800 transition hover:bg-blue-50"
+              >
+                {UI_CONFIG.harvest.goToExportTabBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Progress & 2-Lane Telemetry (Only shown while running or just finished) */}
         {showActiveTelemetry && (
           <div className="mt-3 space-y-3 border-t border-[#E2E8F0] pt-3">
             <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
@@ -1152,7 +1182,7 @@ export function DirectoryHarvestTab({
 
             {turboStatus && turboStatus.state !== 'IDLE' && (
               <div className="space-y-2.5">
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
                     <div className="text-[11px] text-[#64748B]">
                       {UI_CONFIG.harvest.turbo.websitesPerMinLabel}
@@ -1171,14 +1201,6 @@ export function DirectoryHarvestTab({
                   </div>
                   <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
                     <div className="text-[11px] text-[#64748B]">
-                      {UI_CONFIG.harvest.turbo.verifiedPerMinLabel}
-                    </div>
-                    <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
-                      {turboStatus.lane3.enabled ? turboStatus.verifiedPerMin : 'Tắt'}
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[11px] text-[#64748B]">
                       {UI_CONFIG.harvest.turbo.elapsedLabel}
                     </div>
                     <div className="mt-0.5 text-lg font-bold text-[#0F172A]">
@@ -1186,7 +1208,7 @@ export function DirectoryHarvestTab({
                       {String(turboStatus.elapsedSec % 60).padStart(2, '0')}
                     </div>
                   </div>
-                  <div className="col-span-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 sm:col-span-1">
+                  <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
                     <div className="text-[11px] text-[#64748B]">
                       {UI_CONFIG.harvest.turbo.etaLabel}
                     </div>
@@ -1246,11 +1268,6 @@ export function DirectoryHarvestTab({
                   Làn 2 Web: đang chạy <strong className="text-[#0F172A]">{turboStatus.lane2.active}</strong> | chờ{' '}
                   {turboStatus.lane2.pending} | xong {turboStatus.lane2.completed} | Email từ Web:{' '}
                   <strong className="text-emerald-700">{turboStatus.lane2.newEmailsSaved}</strong>
-                  {'  |  '}
-                  Làn 3 SMTP:{' '}
-                  {turboStatus.lane3.enabled
-                    ? `đã kiểm tra ${turboStatus.lane3.checkedCount} (250 OK: ${turboStatus.lane3.liveCount})`
-                    : 'Đang tạm tắt'}
                 </div>
 
                 {turboStatus.tv247CooldownActive && turboStatus.tv247CooldownMessage && (
@@ -1261,7 +1278,7 @@ export function DirectoryHarvestTab({
               </div>
             )}
 
-            <RealTimeDiagnosticConsole fallbackLogs={logs} onNotify={onNotify} />
+            <RealTimeDiagnosticConsole fallbackLogs={logs} hideSmtpFilter={true} onNotify={onNotify} />
           </div>
         )}
 
@@ -1276,7 +1293,7 @@ export function DirectoryHarvestTab({
               <ChevronDownIcon className="h-4 w-4" />
             </summary>
             <div className="mt-3">
-              <RealTimeDiagnosticConsole fallbackLogs={logs} onNotify={onNotify} />
+              <RealTimeDiagnosticConsole fallbackLogs={logs} hideSmtpFilter={true} onNotify={onNotify} />
             </div>
           </details>
         )}
@@ -2505,26 +2522,6 @@ export function DirectoryHarvestTab({
                   className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
                 />
                 <span>{UI_CONFIG.harvest.turbo.incrementalFastSkipLabel}</span>
-              </label>
-              <label className="flex cursor-pointer items-start gap-2">
-                <input
-                  type="checkbox"
-                  checked={skipVerification}
-                  disabled={running}
-                  onChange={(e) => setSkipVerification(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
-                />
-                <span>{UI_CONFIG.harvest.turbo.skipVerifyLabel}</span>
-              </label>
-              <label className="flex cursor-pointer items-start gap-2">
-                <input
-                  type="checkbox"
-                  checked={autoGeminiAudit}
-                  disabled={running}
-                  onChange={(e) => setAutoGeminiAudit(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300"
-                />
-                <span>{UI_CONFIG.harvest.turbo.autoGeminiAuditLabel}</span>
               </label>
               <label className="flex cursor-pointer items-start gap-2">
                 <input

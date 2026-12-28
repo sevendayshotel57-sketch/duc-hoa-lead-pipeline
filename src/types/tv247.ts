@@ -633,3 +633,34 @@ export interface DiagnosticSnapshot {
   activeIssues: DiagnosticActiveIssue[];
   sourceMetrics: DiagnosticSourceMetric[];
 }
+
+export type VerifierEngineState =
+  | 'IDLE'
+  | 'RUNNING'
+  | 'PAUSED'
+  | 'STOPPING'
+  | 'COMPLETED'
+  | 'STOPPED'
+  | 'ERROR';
+
+export interface VerifierEngineStatus {
+  state: VerifierEngineState;
+  emailTypeFilter: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
+  regionFilter: string;
+  batchIdFilter: string;
+  reverifyAll: boolean;
+  totalTargets: number;
+  checkedCount: number;
+  liveCount: number;
+  catchAllCount: number;
+  syntaxMxCount: number;
+  deadCount: number;
+  deferredCount: number;
+  remainingCount: number;
+  emailsPerMin: number;
+  elapsedSec: number;
+  etaSeconds: number | null;
+  ispPort25Blocked: boolean;
+  logs: string[];
+  errorMessage: string | null;
+}

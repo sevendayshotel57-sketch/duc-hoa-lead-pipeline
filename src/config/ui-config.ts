@@ -143,13 +143,17 @@ export const UI_CONFIG = {
     exportXlsxBtn: 'Xuất Excel (.xlsx)',
   },
   tabs: {
-    harvest: '1. Thu Thập Tự Động',
-    companies: '2. Website Doanh Nghiệp',
+    harvest: '1. Quét & Lấy Email',
+    verify: '2. Kiểm Tra & Lọc Email',
     gmails: '3. Kho Email & Xuất PMS',
+    companies: '4. Website Doanh Nghiệp',
   },
   harvest: {
     taxonomyTitle: 'Chọn nguồn danh bạ, khu vực & ngành nghề',
-    startAutoBtn: 'Bắt Đầu Quét Tự Động',
+    startAutoBtn: 'Tự Động Quét Danh Bạ & Vào Website Lấy Email',
+    postHarvestVerifyBannerPrefix: 'Email mới chưa kiểm tra:',
+    goToVerifyTabBtn: 'Sang Tab 2: Kiểm Tra & Lọc Email',
+    goToExportTabBtn: 'Sang Tab 3: Xuất PMS Ngay',
     stopNowBtn: 'Dừng Quét',
     previewShortBtn: 'Xem thử 1 trang',
     crawlPendingShortBtn: 'Cào tiếp Web chờ',
@@ -369,7 +373,7 @@ export const UI_CONFIG = {
     previewBtn: 'Xem Thử 1 Trang Đầu (Preview Không Lưu DB)',
     previewingBtn: 'Đang tải thử trang 1...',
     runFullBtn:
-      'Chạy Trọn Luồng Tự Động: Quét Danh Bạ Đã Chọn -> Vào Website Lấy Email -> Kiểm Tra Sống',
+      'Tự Động Quét Danh Bạ & Vào Website Lấy Email',
     crawlPendingBtn: 'Chỉ Cào Tiếp Các Website Đang Chờ (PENDING)',
     retryDeadDnsBtn: 'Quét Phục Hồi Website Lỗi DNS / Timeout Cũ',
     retryingDeadDnsBtn: 'Đang nạp lại Website lỗi DNS...',
@@ -389,7 +393,7 @@ export const UI_CONFIG = {
     logsEmpty:
       'Chưa có nhật ký. Hãy chọn Khu vực và Danh mục (hoặc dán URL trangvang247.com) rồi bấm "Xem Thử 1 Trang Đầu" hoặc "Chạy Trọn Luồng Tự Động".',
     turbo: {
-      panelTitle: 'Cấu Hình Động Cơ Turbo Streaming (Bất Đối Xứng Chống 502 + Gối Đầu 3 Làn)',
+      panelTitle: 'Cấu Hình Động Cơ Quét 2 Làn (Làn 1: Danh Bạ -> Làn 2: Cào Website Lấy Email)',
       speedLabel: 'Tốc độ Làn 2 (Website doanh nghiệp):',
       paceLabel: 'Nhịp quét Làn 1 (TrangVang247 chống HTTP 502):',
       earlyExitLabel: 'Cắt sớm trang con ngay khi trang chủ đã có Email (Tăng tốc gấp 4 lần)',
@@ -524,7 +528,8 @@ export const UI_CONFIG = {
   gmails: {
     title: 'Kho Email & Xuất PMS',
     copyShortBtn: 'Sao chép Email',
-    toolsToggleBtn: 'Công cụ Kho & Kiểm tra AI',
+    toolsToggleBtn: 'Nhập / Gộp File & Lịch Sử Đợt Quét',
+    goToVerifyTabBtn: 'Mở Tab 2: Kiểm Tra Email',
     toolsTabAudit: 'Kiểm tra Sống/Chết & Kiểm toán AI',
     toolsTabImportExport: 'Nhập / Gộp File & Xuất Đối Soát Khác',
     mxActiveTooltip: 'Máy chủ mail doanh nghiệp đang hoạt động (Catch-All / MX hợp lệ)',
@@ -697,7 +702,8 @@ export const UI_CONFIG = {
   messages: {
     taxonomySynced: 'Đã đồng bộ xong Khu vực và Danh mục mới nhất từ trangvang247.com.',
     previewLoaded: 'Đã tải xong dữ liệu xem thử trang đầu từ trangvang247.com.',
-    fullPipelineDone: 'Hoàn tất trọn luồng Quét TrangVang247 -> Website -> Kiểm tra Email sống.',
+    fullPipelineDone:
+      'Hoàn tất quét danh bạ và cào Website lấy Email. Bạn có thể chuyển sang Tab 2 để kiểm tra Sống/Chết hoặc Tab 3 để xuất PMS.',
     crawlPendingDone: 'Hoàn tất cào bổ sung các Website đang chờ.',
     verifyDone: 'Hoàn tất kiểm tra hộp thư Email qua DNS MX & ESMTP Port 25.',
     backfillDone: 'Đã đồng bộ xong Email tên miền công ty từ dữ liệu Website đã quét.',
@@ -707,6 +713,49 @@ export const UI_CONFIG = {
     chromeClosed: 'Đã đóng cửa sổ Chrome 9222 và xóa sạch thư mục tạm ngoài dự án.',
     copiedGmails: 'Đã sao chép danh sách Email đang lọc vào bộ nhớ tạm.',
     rollbackDone: 'Đã hoàn tác đợt chạy an toàn.',
+  },
+  verifyTab: {
+    title: 'Kiểm Tra Sống/Chết & Kiểm Toán Độ Khớp Email',
+    subtitle:
+      'Xác thực hộp thư chạy nền trên máy chủ (DNS MX + SPF + ESMTP Port 25) và kiểm toán độ khớp Email - Doanh nghiệp bằng Google Gemini API.',
+    goToExportTabBtn: 'Sang Tab 3: Xuất Excel Chuẩn PMS 7Days',
+    smtpSectionTitle: 'A. Trung Tâm Kiểm Tra Hộp Thư Sống / Chết (DNS MX + SPF + ESMTP Port 25)',
+    smtpSectionSubtitle:
+      'Duy trì 1 bộ đệm RAM chung (MX / SPF / Catch-All / Port 25) và quét cuốn chiếu toàn bộ kho Email theo lô 250 dòng không giới hạn.',
+    filterEmailTypeLabel: 'Loại hộp thư',
+    filterRegionLabel: 'Khu vực',
+    filterBatchLabel: 'Đợt quét',
+    filterModeLabel: 'Chế độ kiểm tra',
+    modeUnverifiedOnly: 'Chỉ Email mới chưa kiểm tra',
+    modeReverifyAll: 'Kiểm tra lại toàn bộ kho',
+    startBtn: 'Bắt Đầu Kiểm Tra Sống / Chết',
+    pauseBtn: 'Tạm dừng',
+    resumeBtn: 'Tiếp tục',
+    stopBtn: 'Dừng Kiểm Tra',
+    statPendingLabel: 'Đang Chờ Kiểm Tra',
+    statLiveLabel: '250 OK (Sống)',
+    statMxCatchAllLabel: 'MX Hoạt Động / Catch-All',
+    statDeadLabel: 'Hộp Thư Chết',
+    speedLabel: 'Email KT / phút',
+    elapsedLabel: 'Thời gian chạy',
+    etaLabel: 'Ước tính còn lại (ETA)',
+    etaComputingText: 'Đang tính...',
+    ispBlockedWarning:
+      'Phát hiện mạng / ISP đang chặn cổng 25 (ESMTP). Hệ thống đã tự động chuyển sang xác thực an toàn bằng DNS MX + SPF để không bị treo kết nối.',
+    logsTitle: 'Nhật ký kiểm tra trực tiếp',
+    logsEmpty: 'Chưa có nhật ký kiểm tra. Chọn phạm vi rồi bấm "Bắt Đầu Kiểm Tra Sống / Chết".',
+    stateLabels: {
+      IDLE: 'Sẵn sàng',
+      RUNNING: 'Đang kiểm tra nền',
+      PAUSED: 'Đang tạm dừng',
+      STOPPING: 'Đang dừng và lưu SQLite...',
+      COMPLETED: 'Hoàn tất kiểm tra',
+      STOPPED: 'Đã dừng an toàn',
+      ERROR: 'Gặp lỗi khi kiểm tra',
+    } as Record<string, string>,
+    auditSectionTitle: 'B. Kiểm Toán Độ Khớp Email - Doanh Nghiệp & Bể Đa Khóa Google Gemini API',
+    auditSectionSubtitle:
+      'Quét phát hiện rác hệ thống, tên công ty gán sai và đối chiếu tự động bằng bể khóa Gemini (AQ. & AIza) có sao lưu Quarantine.',
   },
   dataAudit: {
     toggleBtn: 'Kiểm Toán & Lọc Dữ Liệu Gán Sai',

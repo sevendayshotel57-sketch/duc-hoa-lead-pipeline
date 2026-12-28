@@ -38,7 +38,7 @@ import {
   extractDcdnListingId,
   shouldSkipTvvnDetailFetch,
 } from '../src/lib/known-entity-index';
-import { TURBO_SPEED_PROFILES, UI_VISIBILITY_FLAGS } from '../src/config/ui-config';
+import { TURBO_SPEED_PROFILES, UI_CONFIG, UI_VISIBILITY_FLAGS } from '../src/config/ui-config';
 import {
   formatCleanRegionDisplay,
   getSafeDisplayWebsite,
@@ -57,7 +57,9 @@ import {
   buildIsolatedTurboCombos,
   computeTurboRates,
   detectDirectUrlSource,
+  getTurboEngineStatus,
   mapSelectedProvincesAcrossSources,
+  resolveTurboExecutionFlags,
   runParallelSourceLanes,
 } from '../src/services/turbo-engine.service';
 import {
@@ -83,6 +85,7 @@ import {
 import {
   createVerifyContext,
   detectMailProviderFromMx,
+  getVerifierEngineStatus,
   SmtpLineReader,
   verifyGmailLiveStatus,
 } from '../src/services/gmail-verifier.service';
@@ -2749,7 +2752,60 @@ async function main() {
     `18. PASS: DIACHIDOANHNGHIEP (health=${dcdnHealth.status}/${dcdnHealth.statusCode}, ${dcdnLiveSummary}, idle-cut OK, 2-level ?s= tree OK, observer keep-open OK, 0 admin/gov leak, RAM ID skip OK, PMS exclude OK, DB intact ${group18SitesCount}/${group18EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 18 NHOM NGHIEM THU DA DAT 100% ===');
+  // 19. Decoupled 2-lane harvester (Tab 1) & stateful background VerifierEngine (Tab 2)
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), 'src/components/EmailVerifyAuditTab.tsx')),
+    true,
+    'Phai ton tai src/components/EmailVerifyAuditTab.tsx'
+  );
+  assert.equal(UI_CONFIG.tabs.harvest, '1. Quét & Lấy Email');
+  assert.equal(UI_CONFIG.tabs.verify, '2. Kiểm Tra & Lọc Email');
+  assert.equal(UI_CONFIG.tabs.gmails, '3. Kho Email & Xuất PMS');
+  assert.equal(UI_CONFIG.tabs.companies, '4. Website Doanh Nghiệp');
+
+  const defaultFlags = resolveTurboExecutionFlags();
+  assert.equal(defaultFlags.skipVerification, true, 'Mac dinh Tab 1 phai tat xac thuc SMTP');
+  assert.equal(defaultFlags.autoGeminiAudit, false, 'Mac dinh Tab 1 phai tat hau kiem Gemini nen');
+  const explicitBypassFalse = resolveTurboExecutionFlags({
+    skipVerification: false,
+    autoGeminiAudit: true,
+  });
+  assert.equal(explicitBypassFalse.skipVerification, false);
+  assert.equal(explicitBypassFalse.autoGeminiAudit, false, 'autoGeminiAudit luon tat o Tab 1');
+
+  const idleTurbo = getTurboEngineStatus();
+  assert.equal(idleTurbo.state, 'IDLE');
+  assert.equal(idleTurbo.skipVerification, true, 'TurboEngine IDLE phai co skipVerification=true');
+  assert.equal(idleTurbo.lane3.enabled, false, 'TurboEngine IDLE phai co lane3.enabled=false');
+
+  const idleVerifier = getVerifierEngineStatus();
+  assert.equal(idleVerifier.state, 'IDLE');
+  assert.equal(idleVerifier.checkedCount, 0);
+  assert.equal(Array.isArray(idleVerifier.logs), true);
+
+  const compatVerify = await verifyGmailLiveStatus('info@example-compat.vn', createVerifyContext(), {
+    resolveMxFn: async () => [{ exchange: 'mail.example-compat.vn', priority: 10 }],
+    resolveTxtFn: async () => [['v=spf1 mx -all']],
+    probePort25Fn: async () => ({ open: true }),
+    smtpRcptCheckFn: async (_mx, email) =>
+      email.startsWith('info@')
+        ? { code: 250, response: '250 2.1.5 Ok' }
+        : { code: 550, response: '550 5.1.1 User unknown' },
+  });
+  assert.equal(compatVerify.verifyStatus, 'LIVE');
+
+  const [group19SitesCount, group19EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group19SitesCount, sitesBefore);
+  assert.equal(group19EmailsCount, emailsBefore);
+
+  console.log(
+    `19. PASS: Tach 2 lan Quet (Tab 1) & VerifierEngine nen (Tab 2) (4 tabs OK, Turbo IDLE skipVerification=true/lane3=false, VerifierEngine IDLE OK, verifyGmailLiveStatus compat OK, DB intact ${group19SitesCount}/${group19EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 19 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

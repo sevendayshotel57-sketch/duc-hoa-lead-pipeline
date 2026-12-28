@@ -11,6 +11,7 @@ import type {
 
 interface RealTimeDiagnosticConsoleProps {
   fallbackLogs?: string[];
+  hideSmtpFilter?: boolean;
   onNotify?: (type: 'success' | 'error', text: string) => void;
 }
 
@@ -32,6 +33,7 @@ const LEVEL_BADGE_MAP: Record<string, string> = {
 
 export function RealTimeDiagnosticConsole({
   fallbackLogs = [],
+  hideSmtpFilter = false,
   onNotify,
 }: RealTimeDiagnosticConsoleProps) {
   const copy = UI_CONFIG.harvest.diagnosticConsole;
@@ -372,7 +374,9 @@ export function RealTimeDiagnosticConsole({
       {/* Filters & Toolbar */}
       <div className="mt-3 flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap gap-1.5">
-          {copy.filters.map((f) => {
+          {copy.filters
+            .filter((f) => !(hideSmtpFilter && f.code === 'LANE3_SMTP'))
+            .map((f) => {
             const active = filterCode === f.code;
             return (
               <button

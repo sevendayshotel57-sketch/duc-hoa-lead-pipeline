@@ -6,10 +6,12 @@ import {
   PerHostLimiter,
   formatTimeLog,
   isGlobalStopRequested,
+  sleep,
 } from '@/lib/async-queue';
 import { classifyAndNormalizeAnyEmail, type EmailType } from '@/lib/email-extractor';
 import { APP_FEATURES } from '@/config/ui-config';
 import { diagnosticLogger } from '@/lib/diagnostic-logger';
+import type { VerifierEngineState, VerifierEngineStatus } from '@/types/tv247';
 
 export type VerifyStatusCode =
   | 'LIVE'
@@ -724,6 +726,10 @@ export class DualLaneVerifierPool {
     return this.enqueuedIds.has(id);
   }
 
+  isIspPort25Blocked(): boolean {
+    return Boolean(this.ctx.port25IspBlockedAnnounced);
+  }
+
   pushEmail(target: VerifyQueueTarget): void {
     if (this.signal?.aborted || this.enqueuedIds.has(target.id)) return;
     this.enqueuedIds.add(target.id);
@@ -908,5 +914,396 @@ export async function verifyPendingGmailsBatch(params: {
     deferredCount: pool.deferredCount,
     remainingUnverified,
     logs,
+  };
+}
+
+interface VerifierEngineRuntime {
+  state: VerifierEngineState;
+  emailTypeFilter: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
+  regionFilter: string;
+  batchIdFilter: string;
+  reverifyAll: boolean;
+  totalTargets: number;
+  checkedCount: number;
+  liveCount: number;
+  catchAllCount: number;
+  syntaxMxCount: number;
+  deadCount: number;
+  deferredCount: number;
+  ispPort25Blocked: boolean;
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  pausedAccumulatedMs: number;
+  lastPauseStartedMs: number | null;
+  logs: string[];
+  errorMessage: string | null;
+  controller: AbortController | null;
+  pool: DualLaneVerifierPool | null;
+  runPromise: Promise<void> | null;
+}
+
+const globalForVerifier = globalThis as unknown as {
+  __ducHoaVerifierEngine?: VerifierEngineRuntime;
+};
+
+function createEmptyVerifierRuntime(): VerifierEngineRuntime {
+  return {
+    state: 'IDLE',
+    emailTypeFilter: 'ALL',
+    regionFilter: 'ALL',
+    batchIdFilter: 'ALL',
+    reverifyAll: false,
+    totalTargets: 0,
+    checkedCount: 0,
+    liveCount: 0,
+    catchAllCount: 0,
+    syntaxMxCount: 0,
+    deadCount: 0,
+    deferredCount: 0,
+    ispPort25Blocked: false,
+    startedAtMs: 0,
+    finishedAtMs: null,
+    pausedAccumulatedMs: 0,
+    lastPauseStartedMs: null,
+    logs: [],
+    errorMessage: null,
+    controller: null,
+    pool: null,
+    runPromise: null,
+  };
+}
+
+function getVerifierRuntime(): VerifierEngineRuntime {
+  if (!globalForVerifier.__ducHoaVerifierEngine) {
+    globalForVerifier.__ducHoaVerifierEngine = createEmptyVerifierRuntime();
+  }
+  return globalForVerifier.__ducHoaVerifierEngine;
+}
+
+function appendVerifierLog(rt: VerifierEngineRuntime, line: string): void {
+  rt.logs.push(line);
+  if (rt.logs.length > 120) {
+    rt.logs.splice(0, rt.logs.length - 120);
+  }
+}
+
+export function getVerifierEngineStatus(): VerifierEngineStatus {
+  const rt = getVerifierRuntime();
+  const now = Date.now();
+  const endTs = rt.finishedAtMs ?? now;
+  const activePauseExtra =
+    rt.state === 'PAUSED' && rt.lastPauseStartedMs ? now - rt.lastPauseStartedMs : 0;
+  const elapsedActiveMs =
+    rt.startedAtMs > 0
+      ? Math.max(0, endTs - rt.startedAtMs - rt.pausedAccumulatedMs - activePauseExtra)
+      : 0;
+  const elapsedSec = Math.round(elapsedActiveMs / 1000);
+
+  const checkedCount = rt.pool ? rt.pool.checkedCount : rt.checkedCount;
+  const liveCount = rt.pool ? rt.pool.liveCount : rt.liveCount;
+  const catchAllCount = rt.pool ? rt.pool.catchAllCount : rt.catchAllCount;
+  const syntaxMxCount = rt.pool ? rt.pool.syntaxMxCount : rt.syntaxMxCount;
+  const deadCount = rt.pool ? rt.pool.deadCount : rt.deadCount;
+  const deferredCount = rt.pool ? rt.pool.deferredCount : rt.deferredCount;
+  const remainingCount = Math.max(0, rt.totalTargets - checkedCount);
+  const ispPort25Blocked = rt.ispPort25Blocked || Boolean(rt.pool?.isIspPort25Blocked());
+
+  const emailsPerMin =
+    elapsedActiveMs >= 1000 && checkedCount > 0
+      ? Math.round((checkedCount / (elapsedActiveMs / 60000)) * 10) / 10
+      : 0;
+
+  let etaSeconds: number | null = null;
+  if (
+    (rt.state === 'RUNNING' || rt.state === 'PAUSED') &&
+    remainingCount > 0 &&
+    emailsPerMin > 0
+  ) {
+    etaSeconds = Math.max(1, Math.round((remainingCount / emailsPerMin) * 60));
+  } else if (rt.state === 'COMPLETED') {
+    etaSeconds = 0;
+  }
+
+  return {
+    state: rt.state,
+    emailTypeFilter: rt.emailTypeFilter,
+    regionFilter: rt.regionFilter,
+    batchIdFilter: rt.batchIdFilter,
+    reverifyAll: rt.reverifyAll,
+    totalTargets: rt.totalTargets,
+    checkedCount,
+    liveCount,
+    catchAllCount,
+    syntaxMxCount,
+    deadCount,
+    deferredCount,
+    remainingCount,
+    emailsPerMin,
+    elapsedSec,
+    etaSeconds,
+    ispPort25Blocked,
+    logs: rt.logs.slice(-120),
+    errorMessage: rt.errorMessage,
+  };
+}
+
+export function pauseVerifierEngine(): VerifierEngineStatus {
+  const rt = getVerifierRuntime();
+  if (rt.state === 'RUNNING') {
+    rt.state = 'PAUSED';
+    rt.lastPauseStartedMs = Date.now();
+    appendVerifierLog(rt, formatTimeLog('[KIỂM TRA] Đã tạm dừng kiểm tra Email.'));
+  }
+  return getVerifierEngineStatus();
+}
+
+export function resumeVerifierEngine(): VerifierEngineStatus {
+  const rt = getVerifierRuntime();
+  if (rt.state === 'PAUSED') {
+    if (rt.lastPauseStartedMs) {
+      rt.pausedAccumulatedMs += Date.now() - rt.lastPauseStartedMs;
+      rt.lastPauseStartedMs = null;
+    }
+    rt.state = 'RUNNING';
+    appendVerifierLog(rt, formatTimeLog('[KIỂM TRA] Tiếp tục kiểm tra Email.'));
+  }
+  return getVerifierEngineStatus();
+}
+
+export async function stopVerifierEngine(): Promise<VerifierEngineStatus> {
+  const rt = getVerifierRuntime();
+  if (rt.state === 'RUNNING' || rt.state === 'PAUSED') {
+    rt.state = 'STOPPING';
+    if (rt.lastPauseStartedMs) {
+      rt.pausedAccumulatedMs += Date.now() - rt.lastPauseStartedMs;
+      rt.lastPauseStartedMs = null;
+    }
+    appendVerifierLog(
+      rt,
+      formatTimeLog('[KIỂM TRA] Đang dừng và lưu kết quả đang xử lý vào SQLite...')
+    );
+    rt.controller?.abort();
+  }
+  if (rt.runPromise) {
+    await Promise.race([rt.runPromise, sleep(5000)]);
+  }
+  return getVerifierEngineStatus();
+}
+
+export async function startVerifierEngine(params: {
+  emailType?: 'ALL' | 'CORPORATE' | 'GMAIL' | 'OTHER_PROVIDER';
+  regionName?: string;
+  batchId?: string;
+  reverifyAll?: boolean;
+  corpConcurrency?: number;
+  gmailConcurrency?: number;
+}): Promise<{
+  started: boolean;
+  alreadyRunning: boolean;
+  status: VerifierEngineStatus;
+}> {
+  const rt = getVerifierRuntime();
+  if (rt.state === 'RUNNING' || rt.state === 'PAUSED' || rt.state === 'STOPPING') {
+    return {
+      started: false,
+      alreadyRunning: true,
+      status: getVerifierEngineStatus(),
+    };
+  }
+
+  await ensureSqliteWalMode();
+
+  const emailTypeFilter =
+    params.emailType && ['CORPORATE', 'GMAIL', 'OTHER_PROVIDER'].includes(params.emailType)
+      ? params.emailType
+      : 'ALL';
+  const regionFilter = params.regionName && params.regionName !== 'ALL' ? params.regionName : 'ALL';
+  const batchIdFilter = params.batchId && params.batchId !== 'ALL' ? params.batchId : 'ALL';
+  const reverifyAll = Boolean(params.reverifyAll);
+
+  const baseWhere = {
+    ...(emailTypeFilter !== 'ALL' ? { emailType: emailTypeFilter } : {}),
+    ...(regionFilter !== 'ALL' ? { regionName: regionFilter } : {}),
+    ...(batchIdFilter !== 'ALL' ? { batchId: batchIdFilter } : {}),
+    ...(reverifyAll ? {} : { verifyStatus: { in: ['UNVERIFIED', 'TEMP_DEFERRED'] } }),
+  };
+
+  const totalTargets = await prisma.businessGmail.count({ where: baseWhere });
+
+  Object.assign(rt, {
+    state: totalTargets === 0 ? 'COMPLETED' : 'RUNNING',
+    emailTypeFilter,
+    regionFilter,
+    batchIdFilter,
+    reverifyAll,
+    totalTargets,
+    checkedCount: 0,
+    liveCount: 0,
+    catchAllCount: 0,
+    syntaxMxCount: 0,
+    deadCount: 0,
+    deferredCount: 0,
+    ispPort25Blocked: false,
+    startedAtMs: Date.now(),
+    finishedAtMs: totalTargets === 0 ? Date.now() : null,
+    pausedAccumulatedMs: 0,
+    lastPauseStartedMs: null,
+    logs: [],
+    errorMessage: null,
+    controller: null,
+    pool: null,
+    runPromise: null,
+  });
+
+  if (totalTargets === 0) {
+    appendVerifierLog(rt, formatTimeLog('Không có Email nào cần kiểm tra trong bộ lọc hiện tại.'));
+    return {
+      started: false,
+      alreadyRunning: false,
+      status: getVerifierEngineStatus(),
+    };
+  }
+
+  const controller = new AbortController();
+  const isPausedFn = () => rt.state === 'PAUSED';
+
+  const pool = new DualLaneVerifierPool({
+    corpConcurrency: Math.max(1, params.corpConcurrency ?? 15),
+    gmailConcurrency: Math.max(1, params.gmailConcurrency ?? 2),
+    signal: controller.signal,
+    isPaused: isPausedFn,
+    onOutcome: (outcome) => {
+      if (pool.isIspPort25Blocked() && !rt.ispPort25Blocked) {
+        rt.ispPort25Blocked = true;
+        appendVerifierLog(
+          rt,
+          formatTimeLog(
+            '[CỔNG 25] Phát hiện mạng/ISP chặn cổng 25. Tự động chuyển sang chế độ DNS MX + SPF.'
+          )
+        );
+      }
+      if (pool.checkedCount > 0 && pool.checkedCount % 25 === 0) {
+        appendVerifierLog(
+          rt,
+          formatTimeLog(
+            `[TIẾN ĐỘ] Đã kiểm tra ${pool.checkedCount}/${rt.totalTargets} | 250 OK: ${pool.liveCount} | Catch-All: ${pool.catchAllCount} | MX sống: ${pool.syntaxMxCount} | Chết: ${pool.deadCount}`
+          )
+        );
+      } else if (outcome.verifyStatus === 'LIVE' && pool.liveCount <= 10) {
+        appendVerifierLog(
+          rt,
+          formatTimeLog(`[250 OK] ${outcome.email} (${outcome.emailDomain})`)
+        );
+      }
+    },
+  });
+
+  rt.controller = controller;
+  rt.pool = pool;
+
+  appendVerifierLog(
+    rt,
+    formatTimeLog(
+      `[BẮT ĐẦU] Kiểm tra ${totalTargets.toLocaleString('vi-VN')} Email | Loại: ${emailTypeFilter} | Khu vực: ${regionFilter} | Chế độ: ${reverifyAll ? 'Kiểm tra lại toàn bộ' : 'Chỉ Email mới chưa kiểm tra'}`
+    )
+  );
+
+  rt.runPromise = (async () => {
+    const CHUNK_SIZE = 250;
+    let lastId: string | null = null;
+    try {
+      while (!controller.signal.aborted) {
+        while (rt.state === 'PAUSED' && !controller.signal.aborted) {
+          await sleep(250);
+        }
+        if (controller.signal.aborted) break;
+
+        const stats = pool.getStats();
+        if (stats.laneAPending + stats.laneBPending > 500) {
+          await sleep(250);
+          continue;
+        }
+
+        const chunk: Array<{
+          id: string;
+          email: string;
+          emailType: string;
+          emailDomain: string;
+        }> = await prisma.businessGmail.findMany({
+          where: {
+            ...baseWhere,
+            ...(lastId ? { id: { gt: lastId } } : {}),
+          },
+          orderBy: { id: 'asc' },
+          take: CHUNK_SIZE,
+          select: {
+            id: true,
+            email: true,
+            emailType: true,
+            emailDomain: true,
+          },
+        });
+
+        if (chunk.length === 0) break;
+        lastId = chunk[chunk.length - 1].id;
+
+        pool.pushMany(
+          chunk.map((row) => ({
+            id: row.id,
+            email: row.email,
+            emailType:
+              row.emailType === 'CORPORATE' || row.emailType === 'OTHER_PROVIDER'
+                ? row.emailType
+                : 'GMAIL',
+            emailDomain: row.emailDomain,
+          }))
+        );
+
+        if (chunk.length < CHUNK_SIZE) break;
+      }
+
+      pool.markProducerDone();
+      await pool.waitIdle();
+
+      rt.checkedCount = pool.checkedCount;
+      rt.liveCount = pool.liveCount;
+      rt.catchAllCount = pool.catchAllCount;
+      rt.syntaxMxCount = pool.syntaxMxCount;
+      rt.deadCount = pool.deadCount;
+      rt.deferredCount = pool.deferredCount;
+      rt.ispPort25Blocked = rt.ispPort25Blocked || pool.isIspPort25Blocked();
+      rt.finishedAtMs = Date.now();
+      const stoppedByUser = controller.signal.aborted;
+      rt.state = stoppedByUser ? 'STOPPED' : 'COMPLETED';
+
+      appendVerifierLog(
+        rt,
+        formatTimeLog(
+          `[${stoppedByUser ? 'ĐÃ DỪNG' : 'HOÀN TẤT'}] Đã kiểm tra ${rt.checkedCount.toLocaleString('vi-VN')} Email | 250 OK: ${rt.liveCount} | Catch-All: ${rt.catchAllCount} | MX sống: ${rt.syntaxMxCount} | Chết: ${rt.deadCount} | Hoãn: ${rt.deferredCount}.`
+        )
+      );
+    } catch (err) {
+      rt.checkedCount = pool.checkedCount;
+      rt.liveCount = pool.liveCount;
+      rt.catchAllCount = pool.catchAllCount;
+      rt.syntaxMxCount = pool.syntaxMxCount;
+      rt.deadCount = pool.deadCount;
+      rt.deferredCount = pool.deferredCount;
+      rt.ispPort25Blocked = rt.ispPort25Blocked || pool.isIspPort25Blocked();
+      rt.finishedAtMs = Date.now();
+      rt.state = 'ERROR';
+      rt.errorMessage = err instanceof Error ? err.message : 'Lỗi không xác định khi kiểm tra Email';
+      appendVerifierLog(rt, formatTimeLog(`[LỖI] ${rt.errorMessage}`));
+    } finally {
+      pool.dispose();
+      rt.pool = null;
+      rt.controller = null;
+    }
+  })();
+
+  return {
+    started: true,
+    alreadyRunning: false,
+    status: getVerifierEngineStatus(),
   };
 }

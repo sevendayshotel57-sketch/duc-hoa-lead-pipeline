@@ -1,18 +1,14 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { APP_FEATURES, UI_CONFIG, UI_VISIBILITY_FLAGS } from '@/config/ui-config';
+import { UI_CONFIG, UI_VISIBILITY_FLAGS } from '@/config/ui-config';
 import { getSafeDisplayWebsite } from '@/lib/ui-formatters';
 import type {
   AuditCleanupResult,
-  AuditMismatchItem,
-  AuditScanReport,
   BusinessGmailData,
   EmailOriginFilter,
   EmailProviderType,
   EmailStatusFilterMode,
-  GeminiConfigStatus,
-  GoogleVerifyBatchResult,
   ImportCommitResult,
   ImportPreviewReport,
   PmsExportMode,
@@ -26,13 +22,13 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   EyeIcon,
-  PlayIcon,
   RefreshIcon,
 } from '@/components/Icons';
 
 interface LiveGmailsExportTabProps {
   gmails: BusinessGmailData[];
   totalRawGmailsCount?: number;
+  unverifiedGmailsCount: number;
   batches: ScrapeBatchData[];
   emailTypeFilter: 'ALL' | EmailProviderType;
   regionFilter: string;
@@ -52,11 +48,13 @@ interface LiveGmailsExportTabProps {
   onChangeSearch: (v: string) => void;
   onRefreshDashboard: () => Promise<void>;
   onNotify: (type: 'success' | 'error', message: string) => void;
+  onSelectTab: (tab: 'harvest' | 'verify' | 'gmails' | 'companies') => void;
 }
 
 export function LiveGmailsExportTab({
   gmails,
   totalRawGmailsCount,
+  unverifiedGmailsCount,
   batches,
   emailTypeFilter,
   regionFilter,
@@ -76,8 +74,8 @@ export function LiveGmailsExportTab({
   onChangeSearch,
   onRefreshDashboard,
   onNotify,
+  onSelectTab,
 }: LiveGmailsExportTabProps) {
-  const [verifying, setVerifying] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [rollbackPreview, setRollbackPreview] = useState<{
@@ -89,11 +87,10 @@ export function LiveGmailsExportTab({
   } | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
 
-  // Admin Tools Drawer state (V3.0.0 Progressive Disclosure)
+  // Import / Merge & Batch History Drawer state
   const [showToolsDrawer, setShowToolsDrawer] = useState<boolean>(
     UI_VISIBILITY_FLAGS.defaultExpandEmailToolsDrawer
   );
-  const [toolsDrawerTab, setToolsDrawerTab] = useState<'AUDIT_AI' | 'IMPORT_EXPORT'>('AUDIT_AI');
 
   // Multi-machine Excel/CSV Import state
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -102,45 +99,9 @@ export function LiveGmailsExportTab({
   const [isDragging, setIsDragging] = useState(false);
   const [previewingImport, setPreviewingImport] = useState(false);
   const [committingImport, setCommittingImport] = useState(false);
-  const [verifyingImported, setVerifyingImported] = useState(false);
   const [previewReport, setPreviewReport] = useState<ImportPreviewReport | null>(null);
   const [commitResult, setCommitResult] = useState<ImportCommitResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Data Audit & Quarantine state
-  const [scanningAudit, setScanningAudit] = useState(false);
-  const [cleaningAudit, setCleaningAudit] = useState(false);
-  const [auditReport, setAuditReport] = useState<AuditScanReport | null>(null);
-  const [auditViewBucket, setAuditViewBucket] = useState<
-    'NEEDS_GOOGLE_CHECK' | 'CONFIRMED_JUNK' | 'GOOGLE_SUGGEST_RENAME' | 'GOOGLE_VERIFIED_OK'
-  >('NEEDS_GOOGLE_CHECK');
-  const [selectedAuditIds, setSelectedAuditIds] = useState<string[]>([]);
-  const [auditResultNote, setAuditResultNote] = useState<string | null>(null);
-
-  // Google Gemini API Audit state
-  const [geminiConfig, setGeminiConfig] = useState<GeminiConfigStatus | null>(null);
-  const [geminiKeyInput, setGeminiKeyInput] = useState('');
-  const [selectedGeminiModel, setSelectedGeminiModel] = useState('AUTO');
-  const [availableGeminiModels, setAvailableGeminiModels] = useState<string[]>([]);
-  const [testingGemini, setTestingGemini] = useState(false);
-  const [geminiTestFeedback, setGeminiTestFeedback] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
-  const [enableGoogleWebSearch, setEnableGoogleWebSearch] = useState(true);
-  const [verifyingWithGoogle, setVerifyingWithGoogle] = useState(false);
-  const [googleVerifyError, setGoogleVerifyError] = useState<string | null>(null);
-  const [googleAuditLogs, setGoogleAuditLogs] = useState<string[]>([]);
-  const [googleVerifyProgress, setGoogleVerifyProgress] = useState({
-    done: 0,
-    total: 0,
-    pct: 0,
-    okCount: 0,
-    renameCount: 0,
-    junkCount: 0,
-    lastModel: '',
-  });
-  const googleVerifyStopRef = useRef(false);
 
   // Inline quick row edit/delete on Tab 3 Email Table
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
@@ -384,44 +345,6 @@ export function LiveGmailsExportTab({
     }
   };
 
-  const handleVerifyLoop = async (reverifyAll: boolean, targetBatchId?: string) => {
-    if (targetBatchId) setVerifyingImported(true);
-    else setVerifying(true);
-    try {
-      let rounds = 0;
-      while (rounds < 30) {
-        rounds += 1;
-        const res = await fetch('/api/scraper/stage3-verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            batchId: targetBatchId || undefined,
-            emailType: targetBatchId ? 'ALL' : emailTypeFilter,
-            reverifyAll: reverifyAll && rounds === 1,
-            limit: APP_FEATURES.verifyBatchSize,
-          }),
-        });
-        const data = (await res.json()) as {
-          checkedCount?: number;
-          remainingUnverified?: number;
-          error?: string;
-        };
-        if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-        await onRefreshDashboard();
-        if (!data.checkedCount || !data.remainingUnverified) break;
-      }
-      if (targetBatchId) {
-        setCommitResult((prev) => (prev ? { ...prev, newUnverifiedCount: 0 } : null));
-      }
-      onNotify('success', UI_CONFIG.messages.verifyDone);
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
-    } finally {
-      setVerifying(false);
-      setVerifyingImported(false);
-    }
-  };
-
   const handleAddFiles = (filesList: FileList | null) => {
     if (!filesList || filesList.length === 0) return;
     const accepted = Array.from(filesList).filter((f) =>
@@ -541,336 +464,8 @@ export function LiveGmailsExportTab({
     }
   };
 
-  const handleScanAudit = async () => {
-    setScanningAudit(true);
-    setAuditResultNote(null);
-    try {
-      const [auditRes, cfgRes] = await Promise.all([
-        fetch('/api/audit/mismatches', { cache: 'no-store' }),
-        fetch('/api/audit/google-verify', { cache: 'no-store' }),
-      ]);
-      const data = (await auditRes.json()) as AuditScanReport & { error?: string };
-      if (!auditRes.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-      setAuditReport(data);
-      setSelectedAuditIds([]);
-      if (cfgRes.ok) {
-        const cfg = (await cfgRes.json()) as GeminiConfigStatus;
-        setGeminiConfig(cfg);
-        setAvailableGeminiModels(cfg.availableModels || []);
-      }
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
-    } finally {
-      setScanningAudit(false);
-    }
-  };
-
-  const appendGoogleLogs = (lines: string[]) => {
-    if (!lines || lines.length === 0) return;
-    setGoogleAuditLogs((prev) => [...lines, ...prev].slice(0, 120));
-  };
-
-  const handleManageGeminiKeyPool = async (
-    action: 'ADD_KEYS' | 'REPLACE_KEYS' | 'TEST_ALL_KEYS'
-  ) => {
-    setTestingGemini(true);
-    setGeminiTestFeedback(null);
-    setGoogleVerifyError(null);
-    try {
-      const candidate = geminiKeyInput.trim();
-      if ((action === 'ADD_KEYS' || action === 'REPLACE_KEYS') && !candidate) {
-        throw new Error(UI_CONFIG.dataAudit.googleApi.keyPlaceholder);
-      }
-      const res = await fetch('/api/audit/google-verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action,
-          apiKeys: candidate || undefined,
-          preferredModel:
-            selectedGeminiModel && selectedGeminiModel !== 'AUTO' ? selectedGeminiModel : undefined,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        readyCount?: number;
-        totalCount?: number;
-        keyPreview?: string;
-        maskedKey?: string;
-        activeModel?: string;
-        selectedModel?: string;
-        availableModels?: string[];
-        slots?: GeminiConfigStatus['poolSlots'];
-        message?: string;
-        error?: string;
-        detail?: string;
-      };
-      if (!res.ok) {
-        const errMsg = data.detail || data.error || UI_CONFIG.errors.genericError;
-        setGeminiTestFeedback({ ok: false, message: errMsg });
-        throw new Error(errMsg);
-      }
-      if (action === 'ADD_KEYS' || action === 'REPLACE_KEYS') {
-        setGeminiKeyInput('');
-      }
-      const nextAvailable = data.availableModels || availableGeminiModels;
-      setAvailableGeminiModels(nextAvailable);
-      const nextSlots = data.slots || [];
-      const nextConfig: GeminiConfigStatus = {
-        hasSavedKey: (data.totalCount ?? nextSlots.length) > 0,
-        hasKey: (data.totalCount ?? nextSlots.length) > 0,
-        keyPreview: data.keyPreview || data.maskedKey || null,
-        maskedKey: data.maskedKey || data.keyPreview || null,
-        source: 'DB',
-        preferredModel: data.activeModel || data.selectedModel || 'gemini-3.5-flash-lite',
-        availableModels: nextAvailable,
-        totalKeys: data.totalCount ?? nextSlots.length,
-        readyKeys: data.readyCount ?? nextSlots.filter((s) => s.status === 'READY').length,
-        poolSlots: nextSlots,
-      };
-      setGeminiConfig(nextConfig);
-      const summaryMsg = data.message || 'Đã kiểm tra sức khỏe bể khóa Google API.';
-      setGeminiTestFeedback({ ok: Boolean(data.ok), message: summaryMsg });
-      appendGoogleLogs([`[BỂ KHÓA] ${summaryMsg}`]);
-      onNotify(data.ok ? 'success' : 'error', summaryMsg);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : UI_CONFIG.errors.networkError;
-      setGeminiTestFeedback({ ok: false, message: msg });
-      appendGoogleLogs([`[LỖI BỂ KHÓA] ${msg}`]);
-      onNotify('error', msg);
-    } finally {
-      setTestingGemini(false);
-    }
-  };
-
-  const handleRunGoogleVerifyBatch = async (onlySelectedIds?: string[]) => {
-    if (!auditReport) return;
-    const queueIds =
-      onlySelectedIds && onlySelectedIds.length > 0 ? [...onlySelectedIds] : null;
-    const totalToCheck = queueIds ? queueIds.length : auditReport.needsGoogleCheckCount;
-    if (totalToCheck === 0) return;
-
-    googleVerifyStopRef.current = false;
-    setVerifyingWithGoogle(true);
-    setGoogleVerifyError(null);
-    setGoogleAuditLogs([]);
-
-    let doneTotal = 0;
-    let okCount = 0;
-    let renameCount = 0;
-    let junkCount = 0;
-    let consecutiveRateLimits = 0;
-    let useNoSearchFallback = false;
-
-    setGoogleVerifyProgress({
-      done: 0,
-      total: totalToCheck,
-      pct: 4,
-      okCount: 0,
-      renameCount: 0,
-      junkCount: 0,
-      lastModel: '',
-    });
-
-    const candidateKey = geminiKeyInput.trim();
-    const batchLimitPerTick = (geminiConfig?.readyKeys ?? 0) >= 2 ? 36 : 20;
-    const interBatchDelayMs = (geminiConfig?.readyKeys ?? 0) >= 2 ? 300 : 1200;
-    appendGoogleLogs([
-      `[BẮT ĐẦU] Kiểm chứng ${totalToCheck} dòng (Web Search Grounding: ${
-        enableGoogleWebSearch ? 'BẬT' : 'TẮT'
-      } | Cỡ lô song song: ${batchLimitPerTick} dòng/nhịp).`,
-    ]);
-
-    try {
-      while (!googleVerifyStopRef.current) {
-        const nextSliceIds = queueIds ? queueIds.splice(0, batchLimitPerTick) : undefined;
-        if (queueIds && (!nextSliceIds || nextSliceIds.length === 0)) {
-          break;
-        }
-
-        const res = await fetch('/api/audit/google-verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'VERIFY_BATCH',
-            apiKey: candidateKey || undefined,
-            preferredModel:
-              selectedGeminiModel && selectedGeminiModel !== 'AUTO'
-                ? selectedGeminiModel
-                : undefined,
-            ids: nextSliceIds,
-            limit: batchLimitPerTick,
-            enableWebSearch: enableGoogleWebSearch,
-            fallbackNoSearch: useNoSearchFallback,
-          }),
-        });
-        const data = (await res.json()) as GoogleVerifyBatchResult & {
-          error?: string;
-          detail?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data.detail || data.error || `HTTP ${res.status}`);
-        }
-
-        if (data.poolSlots && data.poolSlots.length > 0) {
-          setGeminiConfig((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  poolSlots: data.poolSlots || prev.poolSlots,
-                  readyKeys: data.readyKeysCount ?? prev.readyKeys,
-                  totalKeys: data.totalKeysCount ?? prev.totalKeys,
-                }
-              : prev
-          );
-        }
-
-        if (data.logs && data.logs.length > 0) {
-          appendGoogleLogs(data.logs);
-        }
-
-        if (data.processedCount > 0) {
-          doneTotal += data.processedCount;
-          okCount += data.verifiedOkCount;
-          renameCount += data.suggestRenameCount;
-          junkCount += data.confirmedJunkCount;
-          appendGoogleLogs([
-            `[LÔ] Model: ${data.usedModel} | Đã xử lý +${data.processedCount} (Khớp +${data.verifiedOkCount}, Đổi tên +${data.suggestRenameCount}, Rác +${data.confirmedJunkCount}) | Còn chờ: ${data.remainingNeedsCheck}`,
-          ]);
-          const pct = Math.min(100, Math.round((doneTotal / Math.max(1, totalToCheck)) * 100));
-          setGoogleVerifyProgress({
-            done: doneTotal,
-            total: totalToCheck,
-            pct,
-            okCount,
-            renameCount,
-            junkCount,
-            lastModel: data.usedModel,
-          });
-          await handleScanAudit();
-        }
-
-        if (data.rateLimited) {
-          consecutiveRateLimits += 1;
-          if (consecutiveRateLimits >= 4) {
-            appendGoogleLogs([
-              '[DỪNG AN TOÀN] Đã chạm giới hạn hạn mức 4 lần liên tiếp (có thể hết quota ngày trên khóa API). Dừng vòng lặp tại đây, bạn có thể chạy tiếp sau hoặc đổi khóa API khác.',
-            ]);
-            break;
-          }
-          const waitSec = data.retryAfterSeconds || 15;
-          appendGoogleLogs([
-            `[HẠN MỨC 429] Đếm ngược ${waitSec} giây trước khi tự động chạy tiếp (lần ${consecutiveRateLimits}/4)...`,
-          ]);
-          if (consecutiveRateLimits >= 2) {
-            useNoSearchFallback = true;
-            appendGoogleLogs([
-              '[TỰ ĐỘNG HẠ BẬC] Chuyển sang Phân tích Ngữ nghĩa Gemini 3.x thuần cho lô kế tiếp để không bị nghẽn quota Search.',
-            ]);
-          }
-          // Re-queue slice IDs if queueIds mode had uncompleted rows
-          if (queueIds && nextSliceIds && data.processedCount < nextSliceIds.length) {
-            const doneSet = new Set(
-              (data as unknown as { results?: Array<{ id: string }> }).results?.map((r) => r.id) ||
-                []
-            );
-            const remainingSlice = nextSliceIds.filter((id) => !doneSet.has(id));
-            queueIds.unshift(...remainingSlice);
-          }
-
-          for (let s = waitSec; s > 0; s -= 1) {
-            if (googleVerifyStopRef.current) break;
-            setGoogleVerifyProgress((prev) => ({
-              ...prev,
-              lastModel: `Chờ ${s}s (429)`,
-            }));
-            await new Promise((r) => setTimeout(r, 1000));
-          }
-          continue;
-        }
-
-        consecutiveRateLimits = 0;
-
-        if (!queueIds && (data.processedCount === 0 || data.remainingNeedsCheck === 0)) {
-          break;
-        }
-        if (queueIds && queueIds.length === 0) {
-          break;
-        }
-
-        // Adaptive pacing based on healthy key count in pool
-        await new Promise((r) => setTimeout(r, interBatchDelayMs));
-      }
-
-      if (candidateKey && (candidateKey.startsWith('AIza') || candidateKey.startsWith('AQ.'))) {
-        setGeminiKeyInput('');
-      }
-      const finishMsg = googleVerifyStopRef.current
-        ? `Đã tạm dừng kiểm chứng Google API (${doneTotal}/${totalToCheck} dòng).`
-        : `Hoàn tất kiểm chứng Google API (${doneTotal} dòng: Khớp ${okCount}, Đổi tên ${renameCount}, Rác ${junkCount}).`;
-      appendGoogleLogs([`[KẾT THÚC] ${finishMsg}`]);
-      onNotify('success', finishMsg);
-      await onRefreshDashboard();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : UI_CONFIG.errors.genericError;
-      setGoogleVerifyError(msg);
-      appendGoogleLogs([`[LỖI GOOGLE API] ${msg}`]);
-      onNotify('error', msg);
-    } finally {
-      setVerifyingWithGoogle(false);
-    }
-  };
-
-  const handleToggleToolsDrawer = async () => {
-    const next = !showToolsDrawer;
-    setShowToolsDrawer(next);
-    if (next && toolsDrawerTab === 'AUDIT_AI' && !auditReport && !scanningAudit) {
-      await handleScanAudit();
-    }
-  };
-
-  const toggleAuditId = (id: string) => {
-    setSelectedAuditIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
-  };
-
-  const handleAuditAction = async (
-    action:
-      | 'PURGE_HARD_MISMATCHES'
-      | 'PURGE_CONFIRMED_JUNK'
-      | 'PURGE_SELECTED_IDS'
-      | 'UNLINK_WRONG_COMPANY_NAME'
-      | 'APPLY_GOOGLE_RENAMES'
-      | 'RESTORE_LAST_QUARANTINE',
-    overrideIds?: string[]
-  ) => {
-    setCleaningAudit(true);
-    try {
-      const idsToSend =
-        overrideIds ??
-        (action === 'PURGE_SELECTED_IDS' || action === 'UNLINK_WRONG_COMPANY_NAME'
-          ? selectedAuditIds
-          : undefined);
-      const res = await fetch('/api/audit/mismatches', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action,
-          ids: idsToSend,
-        }),
-      });
-      const data = (await res.json()) as AuditCleanupResult & { error?: string };
-      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
-      setAuditResultNote(data.message);
-      onNotify('success', data.message);
-      await handleScanAudit();
-      await onRefreshDashboard();
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.genericError);
-    } finally {
-      setCleaningAudit(false);
-    }
+  const handleToggleToolsDrawer = () => {
+    setShowToolsDrawer((prev) => !prev);
   };
 
   const handleSaveRowCompany = async (id: string) => {
@@ -891,7 +486,6 @@ export function LiveGmailsExportTab({
       setEditingRowId(null);
       onNotify('success', data.message);
       await onRefreshDashboard();
-      if (auditReport) await handleScanAudit();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.genericError);
     } finally {
@@ -914,7 +508,6 @@ export function LiveGmailsExportTab({
       if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
       onNotify('success', data.message);
       await onRefreshDashboard();
-      if (auditReport) await handleScanAudit();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.genericError);
     } finally {
@@ -962,10 +555,10 @@ export function LiveGmailsExportTab({
               <span>{UI_CONFIG.gmails.copyShortBtn}</span>
             </button>
 
-            {/* Secondary Neutral 2 — Tools Drawer */}
+            {/* Secondary Neutral 2 — Tools Drawer (Import / Merge & Batch History) */}
             <button
               type="button"
-              onClick={() => void handleToggleToolsDrawer()}
+              onClick={handleToggleToolsDrawer}
               className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
                 showToolsDrawer
                   ? 'border-[#0F172A] bg-[#0F172A] text-white'
@@ -973,12 +566,20 @@ export function LiveGmailsExportTab({
               }`}
             >
               <span>{UI_CONFIG.gmails.toolsToggleBtn}</span>
-              {auditReport && auditReport.totalFlagged > 0 && (
-                <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F172A]">
-                  {auditReport.totalFlagged}
-                </span>
-              )}
             </button>
+
+            {unverifiedGmailsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectTab('verify')}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 transition hover:bg-blue-100"
+              >
+                <span>
+                  {UI_CONFIG.gmails.goToVerifyTabBtn} (
+                  {unverifiedGmailsCount.toLocaleString('vi-VN')})
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1276,511 +877,13 @@ export function LiveGmailsExportTab({
           </div>
         )}
 
-        {/* COLLAPSIBLE ADMIN TOOLS DRAWER (2 Sub-Tabs) */}
+        {/* COLLAPSIBLE IMPORT / MERGE & BATCH HISTORY DRAWER */}
         {showToolsDrawer && (
-          <div className="mt-3 space-y-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 sm:p-4">
-            <div className="inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-[#E2E8F0] bg-white p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setToolsDrawerTab('AUDIT_AI');
-                  if (!auditReport && !scanningAudit) void handleScanAudit();
-                }}
-                className={`min-h-[34px] rounded-md px-3 py-1 text-xs font-medium transition ${
-                  toolsDrawerTab === 'AUDIT_AI'
-                    ? 'bg-[#0F172A] text-white'
-                    : 'text-[#64748B] hover:text-[#0F172A]'
-                }`}
-              >
-                {UI_CONFIG.gmails.toolsTabAudit}
-              </button>
-              <button
-                type="button"
-                onClick={() => setToolsDrawerTab('IMPORT_EXPORT')}
-                className={`min-h-[34px] rounded-md px-3 py-1 text-xs font-medium transition ${
-                  toolsDrawerTab === 'IMPORT_EXPORT'
-                    ? 'bg-[#0F172A] text-white'
-                    : 'text-[#64748B] hover:text-[#0F172A]'
-                }`}
-              >
-                {UI_CONFIG.gmails.toolsTabImportExport}
-              </button>
-            </div>
-
-            {toolsDrawerTab === 'AUDIT_AI' && (
-              <div className="space-y-3">
+          <div className="mt-3 space-y-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 sm:p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={verifying}
-                    onClick={() => void handleVerifyLoop(false)}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    <PlayIcon className="h-3.5 w-3.5" />
-                    <span>
-                      {verifying
-                        ? UI_CONFIG.gmails.verifyingBtn
-                        : UI_CONFIG.gmails.verifyPendingBtn}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={verifying || gmails.length === 0}
-                    onClick={() => void handleVerifyLoop(true)}
-                    className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    {UI_CONFIG.gmails.reverifyAllBtn}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={scanningAudit || cleaningAudit || verifyingWithGoogle}
-                    onClick={() => void handleScanAudit()}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    <RefreshIcon className={`h-3.5 w-3.5 ${scanningAudit ? 'animate-spin' : ''}`} />
-                    <span>
-                      {scanningAudit ? UI_CONFIG.dataAudit.scanningBtn : UI_CONFIG.dataAudit.scanBtn}
-                    </span>
-                  </button>
-                </div>
-
-                {/* Gemini 5-Key Pool Management */}
-                <div className="rounded-lg border border-[#E2E8F0] bg-white p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#0F172A]">
-                      {UI_CONFIG.dataAudit.googleApi.sectionTitle}
-                    </span>
-                    <span className="rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                      {geminiConfig?.totalKeys
-                        ? `${geminiConfig.readyKeys}/${geminiConfig.totalKeys} ${UI_CONFIG.dataAudit.googleApi.poolStatusReady} | ${geminiConfig.preferredModel}`
-                        : UI_CONFIG.dataAudit.googleApi.notConfiguredBadge}
-                    </span>
-                  </div>
-
-                  <textarea
-                    rows={2}
-                    autoComplete="off"
-                    value={geminiKeyInput}
-                    onChange={(e) => setGeminiKeyInput(e.target.value)}
-                    placeholder={
-                      (geminiConfig?.totalKeys ?? 0) > 0
-                        ? `${UI_CONFIG.dataAudit.googleApi.poolLoadedPlaceholderPrefix}${geminiConfig?.totalKeys}${UI_CONFIG.dataAudit.googleApi.poolLoadedPlaceholderSuffix}`
-                        : UI_CONFIG.dataAudit.googleApi.keyPlaceholder
-                    }
-                    className="mt-2 w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 font-mono text-base text-[#0F172A] sm:text-xs"
-                  />
-
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label={UI_CONFIG.dataAudit.googleApi.modelSelectLabel}
-                      value={selectedGeminiModel}
-                      disabled={testingGemini || verifyingWithGoogle}
-                      onChange={(e) => setSelectedGeminiModel(e.target.value)}
-                      className="min-h-[38px] max-w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-base text-[#0F172A] sm:max-w-[280px] sm:text-xs"
-                    >
-                      <option value="AUTO">{UI_CONFIG.dataAudit.googleApi.autoModelOption}</option>
-                      {availableGeminiModels.map((modelName) => (
-                        <option key={modelName} value={modelName}>
-                          {modelName}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      disabled={testingGemini || verifyingWithGoogle || !geminiKeyInput.trim()}
-                      onClick={() => void handleManageGeminiKeyPool('ADD_KEYS')}
-                      className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                    >
-                      {UI_CONFIG.dataAudit.googleApi.addKeysBtn}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testingGemini || verifyingWithGoogle || !geminiKeyInput.trim()}
-                      onClick={() => void handleManageGeminiKeyPool('REPLACE_KEYS')}
-                      className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                    >
-                      {UI_CONFIG.dataAudit.googleApi.replaceKeysBtn}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testingGemini || verifyingWithGoogle}
-                      onClick={() => void handleManageGeminiKeyPool('TEST_ALL_KEYS')}
-                      className="min-h-[38px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                    >
-                      {testingGemini
-                        ? UI_CONFIG.dataAudit.googleApi.testingBtn
-                        : `${UI_CONFIG.dataAudit.googleApi.testAllKeysBtn} (${geminiConfig?.totalKeys ?? 0})`}
-                    </button>
-                  </div>
-
-                  {(geminiConfig?.poolSlots?.length ?? 0) > 0 && (
-                    <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {geminiConfig?.poolSlots.map((slot) => (
-                        <div
-                          key={`${slot.index}-${slot.maskedKey}`}
-                          className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-[11px] text-[#0F172A]"
-                        >
-                          <div className="font-semibold">
-                            Key #{slot.index} ({slot.maskedKey}):{' '}
-                            <span
-                              className={
-                                slot.status === 'READY'
-                                  ? 'text-emerald-700'
-                                  : slot.status === 'COOLDOWN_429'
-                                    ? 'text-amber-700'
-                                    : 'text-rose-700'
-                              }
-                            >
-                              {slot.status === 'READY'
-                                ? UI_CONFIG.dataAudit.googleApi.poolStatusReady
-                                : slot.status === 'COOLDOWN_429'
-                                  ? `${UI_CONFIG.dataAudit.googleApi.poolStatusCooldown} ${slot.cooldownRemainingSec}s`
-                                  : UI_CONFIG.dataAudit.googleApi.poolStatusInvalid}
-                            </span>
-                          </div>
-                          <div className="text-[10px] text-[#64748B]">
-                            {slot.transport} | {slot.activeModel || 'AUTO'} | {slot.totalRequests} req
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {geminiTestFeedback && (
-                    <div
-                      className={`mt-2 rounded-md border px-2.5 py-1.5 text-xs ${
-                        geminiTestFeedback.ok
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                          : 'border-rose-200 bg-rose-50 text-rose-800'
-                      }`}
-                    >
-                      {geminiTestFeedback.message}
-                    </div>
-                  )}
-
-                  <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-[#64748B]">
-                    <input
-                      type="checkbox"
-                      checked={enableGoogleWebSearch}
-                      disabled={verifyingWithGoogle}
-                      onChange={(e) => setEnableGoogleWebSearch(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300"
-                    />
-                    <span>{UI_CONFIG.dataAudit.googleApi.webSearchToggleLabel}</span>
-                  </label>
-                </div>
-
-                {auditResultNote && (
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                    {auditResultNote}
-                  </div>
-                )}
-
-                {auditReport && (
-                  <div className="space-y-2.5">
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                      <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                        <div className="text-[11px] text-[#64748B]">
-                          {UI_CONFIG.dataAudit.statTotalScanned}
-                        </div>
-                        <div className="text-lg font-bold text-[#0F172A]">
-                          {auditReport.totalScanned.toLocaleString('vi-VN')}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                        <div className="text-[11px] text-[#64748B]">
-                          {UI_CONFIG.dataAudit.statHardMismatch}
-                        </div>
-                        <div className="text-lg font-bold text-rose-700">
-                          {auditReport.confirmedJunkCount.toLocaleString('vi-VN')}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                        <div className="text-[11px] text-[#64748B]">
-                          {UI_CONFIG.dataAudit.statCrossDup}
-                        </div>
-                        <div className="text-lg font-bold text-[#0F172A]">
-                          {auditReport.needsGoogleCheckCount.toLocaleString('vi-VN')}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5">
-                        <div className="text-[11px] text-[#64748B]">
-                          {UI_CONFIG.dataAudit.statSuspectCluster}
-                        </div>
-                        <div className="text-lg font-bold text-emerald-700">
-                          {auditReport.googleVerifiedCount.toLocaleString('vi-VN')} /{' '}
-                          {auditReport.googleRenameCount.toLocaleString('vi-VN')}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {auditReport.needsGoogleCheckCount > 0 && !verifyingWithGoogle && (
-                        <button
-                          type="button"
-                          disabled={cleaningAudit}
-                          onClick={() => void handleRunGoogleVerifyBatch()}
-                          className="min-h-[36px] rounded-lg border border-[#E2E8F0] bg-[#0F172A] px-3 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-                        >
-                          {UI_CONFIG.dataAudit.googleApi.verifyBatchBtn} (
-                          {auditReport.needsGoogleCheckCount})
-                        </button>
-                      )}
-                      {verifyingWithGoogle && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            googleVerifyStopRef.current = true;
-                          }}
-                          className="min-h-[36px] rounded-lg border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-medium text-rose-700"
-                        >
-                          {UI_CONFIG.dataAudit.googleApi.pauseBtn}
-                        </button>
-                      )}
-                      {auditReport.confirmedJunkCount > 0 && (
-                        <button
-                          type="button"
-                          disabled={cleaningAudit || verifyingWithGoogle}
-                          onClick={() => void handleAuditAction('PURGE_CONFIRMED_JUNK')}
-                          className="min-h-[36px] rounded-lg border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
-                        >
-                          {cleaningAudit
-                            ? UI_CONFIG.dataAudit.workingBtn
-                            : `${UI_CONFIG.dataAudit.purgeHardBtn} (${auditReport.confirmedJunkCount})`}
-                        </button>
-                      )}
-                      {auditReport.googleRenameCount > 0 && (
-                        <button
-                          type="button"
-                          disabled={cleaningAudit || verifyingWithGoogle}
-                          onClick={() => void handleAuditAction('APPLY_GOOGLE_RENAMES')}
-                          className="min-h-[36px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                        >
-                          {UI_CONFIG.dataAudit.googleApi.applyAllRenamesBtn} (
-                          {auditReport.googleRenameCount})
-                        </button>
-                      )}
-                      {selectedAuditIds.length > 0 && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={cleaningAudit}
-                            onClick={() => void handleRunGoogleVerifyBatch(selectedAuditIds)}
-                            className="min-h-[36px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700"
-                          >
-                            {UI_CONFIG.dataAudit.googleApi.verifySelectedBtn} ({selectedAuditIds.length})
-                          </button>
-                          <button
-                            type="button"
-                            disabled={cleaningAudit}
-                            onClick={() => void handleAuditAction('PURGE_SELECTED_IDS')}
-                            className="min-h-[36px] rounded-lg border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-medium text-rose-700"
-                          >
-                            {UI_CONFIG.dataAudit.purgeSelectedBtn} ({selectedAuditIds.length})
-                          </button>
-                          <button
-                            type="button"
-                            disabled={cleaningAudit}
-                            onClick={() => void handleAuditAction('UNLINK_WRONG_COMPANY_NAME')}
-                            className="min-h-[36px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700"
-                          >
-                            {UI_CONFIG.dataAudit.unlinkSelectedBtn} ({selectedAuditIds.length})
-                          </button>
-                        </>
-                      )}
-                      {auditReport.quarantineFiles.length > 0 && (
-                        <button
-                          type="button"
-                          disabled={cleaningAudit}
-                          onClick={() => void handleAuditAction('RESTORE_LAST_QUARANTINE')}
-                          className="min-h-[36px] rounded-lg border border-[#E2E8F0] bg-white px-3 py-1 text-xs font-medium text-slate-700"
-                        >
-                          {UI_CONFIG.dataAudit.restoreLastBtn} (
-                          {auditReport.quarantineFiles[0].recordCount})
-                        </button>
-                      )}
-                    </div>
-
-                    {googleVerifyError && (
-                      <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800">
-                        {googleVerifyError}
-                      </div>
-                    )}
-
-                    {(verifyingWithGoogle || googleVerifyProgress.done > 0) && (
-                      <div className="rounded-lg border border-[#E2E8F0] bg-white p-2.5 text-xs">
-                        <div className="flex justify-between font-medium text-[#0F172A]">
-                          <span>
-                            {googleVerifyProgress.done}/{googleVerifyProgress.total} | Khớp:{' '}
-                            {googleVerifyProgress.okCount} | Đổi tên:{' '}
-                            {googleVerifyProgress.renameCount} | Rác: {googleVerifyProgress.junkCount}
-                          </span>
-                          <span>{googleVerifyProgress.pct}%</span>
-                        </div>
-                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                          <div
-                            className="h-full rounded-full bg-blue-700"
-                            style={{ width: `${googleVerifyProgress.pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {googleAuditLogs.length > 0 && (
-                      <ul className="max-h-28 space-y-0.5 overflow-y-auto rounded-lg border border-[#E2E8F0] bg-white p-2 font-mono text-[11px] text-[#64748B]">
-                        {googleAuditLogs.map((line, i) => (
-                          <li key={i}>{line}</li>
-                        ))}
-                      </ul>
-                    )}
-
-                    <div className="flex flex-wrap gap-1.5">
-                      {(
-                        [
-                          {
-                            key: 'NEEDS_GOOGLE_CHECK' as const,
-                            label: `${UI_CONFIG.dataAudit.googleApi.filterTabs.NEEDS_GOOGLE_CHECK} (${auditReport.needsGoogleCheckCount})`,
-                          },
-                          {
-                            key: 'CONFIRMED_JUNK' as const,
-                            label: `${UI_CONFIG.dataAudit.googleApi.filterTabs.CONFIRMED_JUNK} (${auditReport.confirmedJunkCount})`,
-                          },
-                          {
-                            key: 'GOOGLE_SUGGEST_RENAME' as const,
-                            label: `${UI_CONFIG.dataAudit.googleApi.filterTabs.GOOGLE_SUGGEST_RENAME} (${auditReport.googleRenameCount})`,
-                          },
-                          {
-                            key: 'GOOGLE_VERIFIED_OK' as const,
-                            label: `${UI_CONFIG.dataAudit.googleApi.filterTabs.GOOGLE_VERIFIED_OK} (${auditReport.googleVerifiedCount})`,
-                          },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.key}
-                          type="button"
-                          onClick={() => {
-                            setAuditViewBucket(tab.key);
-                            setSelectedAuditIds([]);
-                          }}
-                          className={`min-h-[32px] rounded-md border px-2.5 py-1 text-xs font-medium ${
-                            auditViewBucket === tab.key
-                              ? 'border-[#0F172A] bg-[#0F172A] text-white'
-                              : 'border-[#E2E8F0] bg-white text-slate-700'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {(() => {
-                      const visibleAuditItems: AuditMismatchItem[] =
-                        auditViewBucket === 'CONFIRMED_JUNK'
-                          ? auditReport.confirmedJunkItems
-                          : auditViewBucket === 'GOOGLE_SUGGEST_RENAME'
-                            ? auditReport.googleRenameItems
-                            : auditViewBucket === 'GOOGLE_VERIFIED_OK'
-                              ? auditReport.googleVerifiedItems
-                              : auditReport.needsGoogleCheckItems;
-                      if (visibleAuditItems.length === 0) {
-                        return (
-                          <p className="rounded-lg border border-[#E2E8F0] bg-white p-3 text-center text-xs text-[#64748B]">
-                            {UI_CONFIG.dataAudit.cleanDbMessage}
-                          </p>
-                        );
-                      }
-                      return (
-                        <div className="touch-scroll-x max-h-72 overflow-auto rounded-lg border border-[#E2E8F0] bg-white">
-                          <table className="w-full min-w-[720px] border-collapse text-left text-xs">
-                            <thead>
-                              <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[#64748B]">
-                                <th className="w-8 px-2 py-2">
-                                  <input
-                                    type="checkbox"
-                                    checked={
-                                      visibleAuditItems.length > 0 &&
-                                      visibleAuditItems.every((it) =>
-                                        selectedAuditIds.includes(it.id)
-                                      )
-                                    }
-                                    onChange={() =>
-                                      setSelectedAuditIds(
-                                        visibleAuditItems.every((it) =>
-                                          selectedAuditIds.includes(it.id)
-                                        )
-                                          ? []
-                                          : visibleAuditItems.map((it) => it.id)
-                                      )
-                                    }
-                                    className="h-4 w-4 rounded border-slate-300"
-                                  />
-                                </th>
-                                <th className="px-2 py-2 font-semibold">
-                                  {UI_CONFIG.dataAudit.cols.email}
-                                </th>
-                                <th className="px-2 py-2 font-semibold">
-                                  {UI_CONFIG.dataAudit.cols.company}
-                                </th>
-                                <th className="px-2 py-2 font-semibold">
-                                  {UI_CONFIG.dataAudit.cols.reason}
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[#E2E8F0]">
-                              {visibleAuditItems.map((it) => (
-                                <tr key={it.id} className="align-top hover:bg-slate-50/70">
-                                  <td className="px-2 py-2">
-                                    <input
-                                      type="checkbox"
-                                      checked={selectedAuditIds.includes(it.id)}
-                                      onChange={() => toggleAuditId(it.id)}
-                                      className="h-4 w-4 rounded border-slate-300"
-                                    />
-                                  </td>
-                                  <td className="px-2 py-2 font-medium text-[#0F172A]">
-                                    {it.email}
-                                  </td>
-                                  <td className="px-2 py-2 text-slate-700">
-                                    <div>{it.companyName}</div>
-                                    {it.suggestedCompany && (
-                                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                                        <span className="text-[11px] font-medium text-blue-700">
-                                          -&gt; {it.suggestedCompany}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          disabled={cleaningAudit}
-                                          onClick={() =>
-                                            void handleAuditAction('APPLY_GOOGLE_RENAMES', [it.id])
-                                          }
-                                          className="text-[11px] font-medium text-emerald-700 hover:underline"
-                                        >
-                                          {UI_CONFIG.dataAudit.googleApi.applySingleRenameBtn}
-                                        </button>
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td className="px-2 py-2 text-[11px] text-[#64748B]">
-                                    {it.reason}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {toolsDrawerTab === 'IMPORT_EXPORT' && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={backfilling || verifying}
+                    disabled={backfilling}
                     onClick={() => void handleBackfillWorkEmails()}
                     className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
@@ -1941,11 +1044,10 @@ export function LiveGmailsExportTab({
                       {commitResult.newUnverifiedCount > 0 && (
                         <button
                           type="button"
-                          disabled={verifyingImported}
-                          onClick={() => void handleVerifyLoop(false, commitResult.batchId)}
-                          className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-800"
+                          onClick={() => onSelectTab('verify')}
+                          className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100/50"
                         >
-                          {UI_CONFIG.importMerge.verifyImportedBtn} ({commitResult.newUnverifiedCount})
+                          {UI_CONFIG.gmails.goToVerifyTabBtn} ({commitResult.newUnverifiedCount})
                         </button>
                       )}
                     </div>
@@ -2040,8 +1142,6 @@ export function LiveGmailsExportTab({
                     )}
                   </div>
                 </div>
-              </div>
-            )}
           </div>
         )}
 
