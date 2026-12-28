@@ -38,31 +38,59 @@ export function RealTimeDiagnosticConsole({
 }: RealTimeDiagnosticConsoleProps) {
   const copy = UI_CONFIG.harvest.diagnosticConsole;
 
-  const [connMode, setConnMode] = useState<'CONNECTING' | 'SSE' | 'POLLING'>('CONNECTING');
+  const [connMode, setConnMode] = useState<'CONNECTING' | 'SSE' | 'RECONNECTING' | 'POLLING'>(
+    'CONNECTING'
+  );
   const [events, setEvents] = useState<DiagnosticEvent[]>([]);
   const [activeIssues, setActiveIssues] = useState<DiagnosticActiveIssue[]>([]);
   const [sourceMetrics, setSourceMetrics] = useState<DiagnosticSourceMetric[]>([]);
   const [filterCode, setFilterCode] = useState<ConsoleFilterCode>('ALL');
   const [searchText, setSearchText] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
+  const [showHeartbeat, setShowHeartbeat] = useState(true);
+  const [lastHeartbeatTime, setLastHeartbeatTime] = useState<string | null>(null);
 
   const latestSeqRef = useRef(0);
+  const lastSignalMsRef = useRef<number>(Date.now());
   const logContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const applySnapshot = useCallback((snap: DiagnosticSnapshot) => {
-    latestSeqRef.current = Math.max(latestSeqRef.current, snap.latestSeq || 0);
-    setEvents(snap.events.slice(-600));
-    setActiveIssues(snap.activeIssues || []);
-    setSourceMetrics(snap.sourceMetrics || []);
+  const stampHeartbeat = useCallback((isoOrEpoch?: string | number) => {
+    const d = isoOrEpoch ? new Date(isoOrEpoch) : new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    setLastHeartbeatTime(`${hh}:${mm}:${ss}`);
+    lastSignalMsRef.current = Date.now();
   }, []);
+
+  const applySnapshot = useCallback(
+    (snap: DiagnosticSnapshot) => {
+      latestSeqRef.current = Math.max(latestSeqRef.current, snap.latestSeq || 0);
+      setEvents(snap.events.slice(-600));
+      setActiveIssues(snap.activeIssues || []);
+      setSourceMetrics(snap.sourceMetrics || []);
+      stampHeartbeat();
+    },
+    [stampHeartbeat]
+  );
 
   useEffect(() => {
     let closed = false;
     let es: EventSource | null = null;
     let pollTimer: number | null = null;
+    let watchdogTimer: number | null = null;
+    let reconnectAttempts = 0;
+
+    const closeEventSource = () => {
+      if (es) {
+        es.close();
+        es = null;
+      }
+    };
 
     const startPolling = () => {
       if (closed || pollTimer !== null) return;
+      closeEventSource();
       setConnMode('POLLING');
       pollTimer = window.setInterval(() => {
         void (async () => {
@@ -79,6 +107,7 @@ export function RealTimeDiagnosticConsole({
             }
             setActiveIssues(snap.activeIssues || []);
             setSourceMetrics(snap.sourceMetrics || []);
+            stampHeartbeat();
           } catch {
             // Keep polling quietly
           }
@@ -86,65 +115,111 @@ export function RealTimeDiagnosticConsole({
       }, 1500);
     };
 
-    try {
-      es = new EventSource('/api/telemetry/stream');
-      es.addEventListener('snapshot', (e) => {
-        if (closed) return;
-        setConnMode('SSE');
-        try {
-          applySnapshot(JSON.parse((e as MessageEvent).data) as DiagnosticSnapshot);
-        } catch {
-          // ignore malformed payload
-        }
-      });
-      es.addEventListener('log', (e) => {
-        if (closed) return;
-        try {
-          const payload = JSON.parse((e as MessageEvent).data) as {
-            event: DiagnosticEvent;
-            activeIssues: DiagnosticActiveIssue[];
-            sourceMetrics: DiagnosticSourceMetric[];
-          };
-          latestSeqRef.current = Math.max(latestSeqRef.current, payload.event.seq);
-          setEvents((prev) => [...prev, payload.event].slice(-600));
-          setActiveIssues(payload.activeIssues || []);
-          setSourceMetrics(payload.sourceMetrics || []);
-        } catch {
-          // ignore malformed payload
-        }
-      });
-      es.addEventListener('state', (e) => {
-        if (closed) return;
-        try {
-          const payload = JSON.parse((e as MessageEvent).data) as {
-            activeIssues: DiagnosticActiveIssue[];
-            sourceMetrics: DiagnosticSourceMetric[];
-            latestSeq: number;
-          };
-          latestSeqRef.current = Math.max(latestSeqRef.current, payload.latestSeq || 0);
-          setActiveIssues(payload.activeIssues || []);
-          setSourceMetrics(payload.sourceMetrics || []);
-        } catch {
-          // ignore malformed payload
-        }
-      });
-      es.onerror = () => {
-        if (es) {
-          es.close();
-          es = null;
-        }
+    const openEventSource = () => {
+      if (closed || pollTimer !== null) return;
+      closeEventSource();
+      try {
+        es = new EventSource('/api/telemetry/stream');
+        lastSignalMsRef.current = Date.now();
+        es.addEventListener('snapshot', (e) => {
+          if (closed) return;
+          reconnectAttempts = 0;
+          setConnMode('SSE');
+          try {
+            applySnapshot(JSON.parse((e as MessageEvent).data) as DiagnosticSnapshot);
+          } catch {
+            // ignore malformed payload
+          }
+        });
+        es.addEventListener('heartbeat', (e) => {
+          if (closed) return;
+          reconnectAttempts = 0;
+          setConnMode('SSE');
+          try {
+            const hb = JSON.parse((e as MessageEvent).data) as { ts?: string; latestSeq?: number };
+            if (typeof hb.latestSeq === 'number') {
+              latestSeqRef.current = Math.max(latestSeqRef.current, hb.latestSeq);
+            }
+            stampHeartbeat(hb.ts);
+          } catch {
+            stampHeartbeat();
+          }
+        });
+        es.addEventListener('log', (e) => {
+          if (closed) return;
+          setConnMode('SSE');
+          try {
+            const payload = JSON.parse((e as MessageEvent).data) as {
+              event: DiagnosticEvent;
+              activeIssues: DiagnosticActiveIssue[];
+              sourceMetrics: DiagnosticSourceMetric[];
+            };
+            latestSeqRef.current = Math.max(latestSeqRef.current, payload.event.seq);
+            setEvents((prev) => [...prev, payload.event].slice(-600));
+            setActiveIssues(payload.activeIssues || []);
+            setSourceMetrics(payload.sourceMetrics || []);
+            stampHeartbeat(payload.event.epochMs);
+          } catch {
+            // ignore malformed payload
+          }
+        });
+        es.addEventListener('state', (e) => {
+          if (closed) return;
+          setConnMode('SSE');
+          try {
+            const payload = JSON.parse((e as MessageEvent).data) as {
+              activeIssues: DiagnosticActiveIssue[];
+              sourceMetrics: DiagnosticSourceMetric[];
+              latestSeq: number;
+            };
+            latestSeqRef.current = Math.max(latestSeqRef.current, payload.latestSeq || 0);
+            setActiveIssues(payload.activeIssues || []);
+            setSourceMetrics(payload.sourceMetrics || []);
+            stampHeartbeat();
+          } catch {
+            // ignore malformed payload
+          }
+        });
+        es.onerror = () => {
+          closeEventSource();
+          if (reconnectAttempts < 1) {
+            reconnectAttempts += 1;
+            setConnMode('RECONNECTING');
+            window.setTimeout(() => {
+              if (!closed && pollTimer === null) openEventSource();
+            }, 1000);
+          } else {
+            startPolling();
+          }
+        };
+      } catch {
         startPolling();
-      };
-    } catch {
-      startPolling();
-    }
+      }
+    };
+
+    openEventSource();
+
+    // 10-second client watchdog: auto-reconnect SSE or fall back to 1.5s polling
+    watchdogTimer = window.setInterval(() => {
+      if (closed || pollTimer !== null) return;
+      if (Date.now() - lastSignalMsRef.current > 10_000) {
+        if (reconnectAttempts < 1) {
+          reconnectAttempts += 1;
+          setConnMode('RECONNECTING');
+          openEventSource();
+        } else {
+          startPolling();
+        }
+      }
+    }, 2000);
 
     return () => {
       closed = true;
-      if (es) es.close();
+      closeEventSource();
       if (pollTimer !== null) window.clearInterval(pollTimer);
+      if (watchdogTimer !== null) window.clearInterval(watchdogTimer);
     };
-  }, [applySnapshot]);
+  }, [applySnapshot, stampHeartbeat]);
 
   useEffect(() => {
     if (!autoScroll || !logContainerRef.current) return;
@@ -168,6 +243,7 @@ export function RealTimeDiagnosticConsole({
   const filteredEvents = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return events.filter((ev) => {
+      if (!showHeartbeat && ev.code === 'HEARTBEAT_PROGRESS') return false;
       if (filterCode === 'ISSUES') {
         if (ev.level !== 'WARN' && ev.level !== 'ERROR' && ev.level !== 'CRITICAL') return false;
       } else if (filterCode !== 'ALL' && ev.lane !== filterCode) {
@@ -179,7 +255,7 @@ export function RealTimeDiagnosticConsole({
       }
       return true;
     });
-  }, [events, filterCode, searchText]);
+  }, [events, filterCode, searchText, showHeartbeat]);
 
   const buildReportText = () => {
     const lines: string[] = [
@@ -260,17 +336,24 @@ export function RealTimeDiagnosticConsole({
             className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
               connMode === 'SSE'
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                : connMode === 'POLLING'
+                : connMode === 'POLLING' || connMode === 'RECONNECTING'
                   ? 'border-amber-300 bg-amber-50 text-amber-900'
                   : 'border-slate-200 bg-slate-100 text-slate-600'
             }`}
           >
             {connMode === 'SSE'
               ? copy.liveBadge
-              : connMode === 'POLLING'
-                ? copy.pollBadge
-                : copy.connectingBadge}
+              : connMode === 'RECONNECTING'
+                ? copy.reconnectingBadge
+                : connMode === 'POLLING'
+                  ? copy.pollBadge
+                  : copy.connectingBadge}
           </span>
+          {lastHeartbeatTime && (
+            <span className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+              {`${copy.lastHeartbeatPrefix} ${lastHeartbeatTime}`}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -396,6 +479,15 @@ export function RealTimeDiagnosticConsole({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+            <input
+              type="checkbox"
+              checked={showHeartbeat}
+              onChange={(e) => setShowHeartbeat(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300"
+            />
+            <span>{copy.showHeartbeatToggle}</span>
+          </label>
           <input
             type="text"
             value={searchText}
@@ -435,6 +527,12 @@ export function RealTimeDiagnosticConsole({
       </div>
 
       {/* Live Diagnostic Stream */}
+      {filteredEvents.length > 0 && fallbackLogs.length > 0 && (
+        <div className="mt-2 truncate rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 font-mono text-[11px] text-blue-950">
+          <strong className="font-sans font-semibold">{copy.latestFallbackPrefix}</strong>{' '}
+          {fallbackLogs[0]}
+        </div>
+      )}
       <div
         ref={logContainerRef}
         className="mt-2.5 max-h-72 overflow-y-auto rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 font-mono text-[11px] leading-relaxed text-slate-800 sm:text-xs"

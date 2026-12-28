@@ -473,6 +473,16 @@ export interface TurboEngineStatus {
     skippedOldCount?: number;
   };
   lane1BySource?: TurboLane1SourceProgress[];
+  heartbeatSeq?: number;
+  serverTimeIso?: string;
+  lastActivityAgoMs?: number;
+  livenessState?: TurboLivenessState;
+  progressPctExact?: number;
+  currentActionDetail?: string;
+  httpRequestsTotal?: number;
+  emptyCombosSkipped?: number;
+  inFlightCount?: number;
+  inFlightSample?: InFlightRequestItem[];
   lane2: {
     pending: number;
     active: number;
@@ -627,11 +637,33 @@ export interface DiagnosticSourceMetric {
   lastUpdatedAt: string;
 }
 
+export interface InFlightRequestItem {
+  id: string;
+  lane: 'LANE1_DIR' | 'LANE2_WEB';
+  source: string;
+  url: string;
+  elapsedMs: number;
+}
+
+export type TurboLivenessState =
+  | 'IDLE'
+  | 'ACTIVE_RECEIVING'
+  | 'WAITING_REMOTE_SERVER'
+  | 'STALLED_WARNING';
+
+export interface DiagnosticLivenessSnapshot {
+  totalHttpRequestsCompleted: number;
+  lastNetworkActivityAtMs: number;
+  inFlightCount: number;
+  inFlightSample: InFlightRequestItem[];
+}
+
 export interface DiagnosticSnapshot {
   latestSeq: number;
   events: DiagnosticEvent[];
   activeIssues: DiagnosticActiveIssue[];
   sourceMetrics: DiagnosticSourceMetric[];
+  liveness?: DiagnosticLivenessSnapshot;
 }
 
 export type VerifierEngineState =

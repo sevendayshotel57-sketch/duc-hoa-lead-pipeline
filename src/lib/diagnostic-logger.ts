@@ -4,8 +4,10 @@ import type {
   DiagnosticEvent,
   DiagnosticLane,
   DiagnosticLevel,
+  DiagnosticLivenessSnapshot,
   DiagnosticSnapshot,
   DiagnosticSourceMetric,
+  InFlightRequestItem,
 } from '@/types/tv247';
 
 const MAX_RING_BUFFER = 2000;
@@ -35,12 +37,23 @@ export type DiagnosticBusMessage =
   | { type: 'log'; event: DiagnosticEvent; activeIssues: DiagnosticActiveIssue[]; sourceMetrics: DiagnosticSourceMetric[] }
   | { type: 'state'; activeIssues: DiagnosticActiveIssue[]; sourceMetrics: DiagnosticSourceMetric[]; latestSeq: number };
 
+interface InFlightEntry {
+  lane: 'LANE1_DIR' | 'LANE2_WEB';
+  source: string;
+  url: string;
+  startedAtMs: number;
+}
+
 interface DiagnosticBusState {
   seq: number;
   events: DiagnosticEvent[];
   activeIssues: Map<string, DiagnosticActiveIssue>;
   sourceMetrics: Map<string, DiagnosticSourceMetric>;
   emitter: EventEmitter;
+  inFlightSeq: number;
+  inFlightMap: Map<string, InFlightEntry>;
+  totalHttpRequestsCompleted: number;
+  lastNetworkActivityAtMs: number;
 }
 
 const globalBus = globalThis as unknown as {
@@ -65,7 +78,21 @@ function getBusState(): DiagnosticBusState {
       activeIssues: new Map<string, DiagnosticActiveIssue>(),
       sourceMetrics: new Map<string, DiagnosticSourceMetric>(),
       emitter,
+      inFlightSeq: 0,
+      inFlightMap: new Map<string, InFlightEntry>(),
+      totalHttpRequestsCompleted: 0,
+      lastNetworkActivityAtMs: 0,
     };
+  } else {
+    const existing = globalBus.__ducHoaDiagnosticBus;
+    if (typeof existing.inFlightSeq !== 'number') existing.inFlightSeq = 0;
+    if (!(existing.inFlightMap instanceof Map)) existing.inFlightMap = new Map<string, InFlightEntry>();
+    if (typeof existing.totalHttpRequestsCompleted !== 'number') {
+      existing.totalHttpRequestsCompleted = 0;
+    }
+    if (typeof existing.lastNetworkActivityAtMs !== 'number') {
+      existing.lastNetworkActivityAtMs = 0;
+    }
   }
   return globalBus.__ducHoaDiagnosticBus;
 }
@@ -356,6 +383,60 @@ export const diagnosticLogger = {
     state.emitter.on('message', listener);
     return () => {
       state.emitter.off('message', listener);
+    };
+  },
+
+  beginInFlight(lane: 'LANE1_DIR' | 'LANE2_WEB', source: string, url: string): string {
+    const state = getBusState();
+    const now = Date.now();
+    state.inFlightSeq += 1;
+    const reqId = `req-${state.inFlightSeq}`;
+    state.inFlightMap.set(reqId, {
+      lane,
+      source,
+      url,
+      startedAtMs: now,
+    });
+    state.lastNetworkActivityAtMs = now;
+    return reqId;
+  },
+
+  endInFlight(reqId: string): void {
+    if (!reqId) return;
+    const state = getBusState();
+    if (state.inFlightMap.delete(reqId)) {
+      state.totalHttpRequestsCompleted += 1;
+      state.lastNetworkActivityAtMs = Date.now();
+    }
+  },
+
+  getLivenessSnapshot(): DiagnosticLivenessSnapshot {
+    const state = getBusState();
+    const now = Date.now();
+    const items: InFlightRequestItem[] = [];
+    for (const [id, entry] of state.inFlightMap.entries()) {
+      const elapsedMs = Math.max(0, now - entry.startedAtMs);
+      if (elapsedMs > 120_000) {
+        state.inFlightMap.delete(id);
+        continue;
+      }
+      items.push({
+        id,
+        lane: entry.lane,
+        source: entry.source,
+        url: entry.url,
+        elapsedMs,
+      });
+    }
+    items.sort((a, b) => {
+      if (a.lane !== b.lane) return a.lane === 'LANE1_DIR' ? -1 : 1;
+      return b.elapsedMs - a.elapsedMs;
+    });
+    return {
+      totalHttpRequestsCompleted: state.totalHttpRequestsCompleted,
+      lastNetworkActivityAtMs: state.lastNetworkActivityAtMs,
+      inFlightCount: state.inFlightMap.size,
+      inFlightSample: items.slice(0, 4),
     };
   },
 };

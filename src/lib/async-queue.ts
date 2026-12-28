@@ -982,7 +982,8 @@ function singleFastHttpRequest(
   }
 ): Promise<FastFetchResult> {
   const startedAt = Date.now();
-  return new Promise((resolve) => {
+  const reqId = diagnosticLogger.beginInFlight('LANE2_WEB', 'WEBSITE_CRAWLER', rawUrl);
+  return new Promise<FastFetchResult>((resolve) => {
     if (opts.signal?.aborted) {
       resolve({
         ok: false,
@@ -1356,6 +1357,8 @@ function singleFastHttpRequest(
     });
 
     req.end();
+  }).finally(() => {
+    diagnosticLogger.endInFlight(reqId);
   });
 }
 
@@ -1815,11 +1818,17 @@ function singleDirectoryHttpAttempt(
     earlyCompleteMarkerRe?: RegExp;
     signal?: AbortSignal;
     extraHeaders?: Record<string, string>;
+    sourceLabel?: string;
   }
 ): Promise<Tv247ResilientResult> {
   const startedAt = Date.now();
+  const reqId = diagnosticLogger.beginInFlight(
+    'LANE1_DIR',
+    opts.sourceLabel || 'DIR',
+    rawUrl
+  );
 
-  return new Promise((resolve) => {
+  return new Promise<Tv247ResilientResult>((resolve) => {
     if (opts.signal?.aborted || isGlobalStopRequested()) {
       resolve({
         ok: false,
@@ -2309,6 +2318,8 @@ function singleDirectoryHttpAttempt(
     };
 
     runHop(currentUrl);
+  }).finally(() => {
+    diagnosticLogger.endInFlight(reqId);
   });
 }
 
@@ -2336,6 +2347,16 @@ export async function fetchDirectoryHtmlResilient(
   const maxHops = options.maxHops ?? 6;
   const followRedirects = options.followRedirects !== false;
   const sourceTag = options.sourceTag || 'DIR';
+  const metricSource =
+    sourceTag === 'TVVN'
+      ? 'TRANGVANGVIETNAM'
+      : sourceTag === 'VBC'
+        ? 'CONGDONGDOANHNGHIEP'
+        : sourceTag === 'TV247'
+          ? 'TRANGVANG247'
+          : sourceTag === 'DCDN'
+            ? 'DIACHIDOANHNGHIEP'
+            : sourceTag;
   const gate = options.gate;
 
   let attempts = 0;
@@ -2363,9 +2384,11 @@ export async function fetchDirectoryHtmlResilient(
 
     attempts += 1;
     const ua = options.userAgent?.trim() || gate?.nextUserAgent() || DEFAULT_BROWSER_HEADERS['User-Agent'];
+    let attemptStartedAt = Date.now();
 
-    const executeAttempt = () =>
-      singleDirectoryHttpAttempt(url, {
+    const executeAttempt = () => {
+      attemptStartedAt = Date.now();
+      return singleDirectoryHttpAttempt(url, {
         headerTimeoutMs,
         totalTimeoutMs,
         maxBytes,
@@ -2379,7 +2402,9 @@ export async function fetchDirectoryHtmlResilient(
         earlyCompleteMarkerRe: options.earlyCompleteMarkerRe,
         signal: options.signal,
         extraHeaders: options.headers,
+        sourceLabel: metricSource,
       });
+    };
 
     try {
       lastResult = gate
@@ -2401,7 +2426,7 @@ export async function fetchDirectoryHtmlResilient(
         contentType: '',
         body: '',
         bytesRead: 0,
-        elapsedMs: Date.now() - fnStartedAt,
+        elapsedMs: Date.now() - attemptStartedAt,
         attempts,
         upstreamOverloaded,
         usedConnectionClose: true,
@@ -2416,16 +2441,6 @@ export async function fetchDirectoryHtmlResilient(
       !followRedirects && lastResult.status >= 300 && lastResult.status < 400;
 
     if (lastResult.ok || isRedirectSuccess) {
-      const metricSource =
-        sourceTag === 'TVVN'
-          ? 'TRANGVANGVIETNAM'
-          : sourceTag === 'VBC'
-            ? 'CONGDONGDOANHNGHIEP'
-            : sourceTag === 'TV247'
-              ? 'TRANGVANG247'
-              : sourceTag === 'DCDN'
-                ? 'DIACHIDOANHNGHIEP'
-                : sourceTag;
       const slowWarnThresholdMs =
         sourceTag === 'DCDN' || metricSource === 'DIACHIDOANHNGHIEP' ? 18000 : 8000;
       if (!options.silentDiagnostic && lastResult.elapsedMs > slowWarnThresholdMs) {

@@ -58,6 +58,7 @@ import {
   computeTurboRates,
   detectDirectUrlSource,
   getTurboEngineStatus,
+  isNativeTv247Slug,
   mapSelectedProvincesAcrossSources,
   resolveTurboExecutionFlags,
   runParallelSourceLanes,
@@ -2805,7 +2806,78 @@ async function main() {
     `19. PASS: Tach 2 lan Quet (Tab 1) & VerifierEngine nen (Tab 2) (4 tabs OK, Turbo IDLE skipVerification=true/lane3=false, VerifierEngine IDLE OK, verifyGmailLiveStatus compat OK, DB intact ${group19SitesCount}/${group19EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 19 NHOM NGHIEM THU DA DAT 100% ===');
+  // 20. Anti cross-source combo leak on TRANGVANG247 (fix 21,182 ghost combos) + In-Flight Liveness Tracker
+  assert.equal(isNativeTv247Slug('ho-chi-minh'), true);
+  assert.equal(isNativeTv247Slug('xay-dung'), true);
+  assert.equal(isNativeTv247Slug('TVVN_FINDEX_123'), false);
+  assert.equal(isNativeTv247Slug('DCDN_SUB_109'), false);
+  assert.equal(isNativeTv247Slug('DCDN_CAT_xay-dung'), false);
+  assert.equal(isNativeTv247Slug('DCDN_REGION_90'), false);
+  assert.equal(isNativeTv247Slug('TVVN_REGION_tp-ho-chi-minh'), false);
+
+  const tv247NativeRegions = Array.from({ length: 34 }, (_, i) => `tinh-test-${i + 1}`);
+  const tv247NativeCats = ['xay-dung', 'co-khi', 'logistics', 'bao-bi', 'dien-tu'];
+  const mixedRegions = [
+    ...tv247NativeRegions,
+    'DCDN_REGION_90',
+    'TVVN_REGION_tp-ho-chi-minh',
+    'CDDN_REGION_hcm',
+    'OGOV_REGION_79',
+  ];
+  const mixedCats = [
+    ...tv247NativeCats,
+    ...Array.from({ length: 50 }, (_, i) => `TVVN_FINDEX_${1000 + i}`),
+    ...Array.from({ length: 50 }, (_, i) => `DCDN_SUB_${200 + i}`),
+    ...Array.from({ length: 20 }, (_, i) => `DCDN_CAT_cat-${i}`),
+  ];
+
+  const leakCheckResult = buildIsolatedTurboCombos({
+    mode: 'FULL_PIPELINE',
+    sources: ['TRANGVANG247'],
+    regionCodes: mixedRegions,
+    categoryCodes: mixedCats,
+  });
+  assert.equal(
+    leakCheckResult.combos.length,
+    34 * 5,
+    `TRANGVANG247 chi duoc tao dung 170 chang thuan TV247 (thuc te ${leakCheckResult.combos.length})`
+  );
+  for (const combo of leakCheckResult.combos) {
+    assert.equal(combo.source, 'TRANGVANG247');
+    assert.ok(isNativeTv247Slug(combo.provinceSlug || ''), `Lo ma tinh cheo: ${combo.provinceSlug}`);
+    assert.ok(isNativeTv247Slug(combo.categorySlug || ''), `Lo ma nganh cheo: ${combo.categorySlug}`);
+  }
+
+  const liveBefore = diagnosticLogger.getLivenessSnapshot();
+  const testReqUrl = 'https://trangvang247.com/api/search?page=1';
+  const testReqId = diagnosticLogger.beginInFlight('LANE1_DIR', 'TRANGVANG247', testReqUrl);
+  const liveDuring = diagnosticLogger.getLivenessSnapshot();
+  assert.ok(liveDuring.inFlightCount >= 1, 'inFlightCount phai >= 1 khi dang mo request');
+  assert.ok(
+    liveDuring.inFlightSample.some((item) => item.url === testReqUrl),
+    'inFlightSample phai chua URL dang tai'
+  );
+  diagnosticLogger.endInFlight(testReqId);
+  const liveAfter = diagnosticLogger.getLivenessSnapshot();
+  assert.equal(liveAfter.inFlightCount, liveBefore.inFlightCount, 'inFlightCount phai quay ve ban dau sau endInFlight');
+  assert.equal(
+    liveAfter.totalHttpRequestsCompleted,
+    liveBefore.totalHttpRequestsCompleted + 1,
+    'totalHttpRequestsCompleted phai tang dung 1'
+  );
+
+  const [group20SitesCount, group20EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group20SitesCount, sitesBefore);
+  assert.equal(group20EmailsCount, emailsBefore);
+
+  console.log(
+    `20. PASS: Chong ro ri 21.182 chang TV247 (34x5=170 thuan, 0 TVVN/DCDN leak) & InFlight Liveness Tracker OK (DB intact ${group20SitesCount}/${group20EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 20 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

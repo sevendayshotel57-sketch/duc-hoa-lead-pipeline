@@ -10,9 +10,15 @@ export async function GET(request: NextRequest) {
 
   if (mode === 'poll') {
     const sinceSeq = Math.max(0, Number(sp.get('sinceSeq') || '0') || 0);
-    return NextResponse.json(diagnosticLogger.getEventsSince(sinceSeq), {
-      headers: { 'Cache-Control': 'no-store' },
-    });
+    return NextResponse.json(
+      {
+        ...diagnosticLogger.getEventsSince(sinceSeq),
+        liveness: diagnosticLogger.getLivenessSnapshot(),
+      },
+      {
+        headers: { 'Cache-Control': 'no-store' },
+      }
+    );
   }
 
   const encoder = new TextEncoder();
@@ -44,8 +50,17 @@ export async function GET(request: NextRequest) {
       });
 
       const heartbeat = setInterval(() => {
-        safeEnqueue(': heartbeat\n\n');
-      }, 10_000);
+        const snap = diagnosticLogger.getSnapshot(1);
+        const liveness = diagnosticLogger.getLivenessSnapshot();
+        safeEnqueue(
+          `event: heartbeat\ndata: ${JSON.stringify({
+            ts: new Date().toISOString(),
+            epochMs: Date.now(),
+            latestSeq: snap.latestSeq,
+            ...liveness,
+          })}\n\n`
+        );
+      }, 3000);
 
       cleanup = () => {
         if (closed) return;

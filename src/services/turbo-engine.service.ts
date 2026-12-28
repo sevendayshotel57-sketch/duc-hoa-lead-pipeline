@@ -291,6 +291,13 @@ export function mapSelectedProvincesAcrossSources(
  * maps selected provinces across sources automatically, eliminates empty VBC
  * Cartesian products, and schedules high-yield sources 3:1 ahead of VBC.
  */
+export function isNativeTv247Slug(code: string): boolean {
+  const trimmed = (code || '').trim();
+  if (!trimmed) return false;
+  if (/^(?:TVVN|CDDN|OGOV|DCDN)_/i.test(trimmed)) return false;
+  return /^[a-z0-9-]+$/.test(trimmed);
+}
+
 export function buildIsolatedTurboCombos(input: TurboStartInput): {
   selectedSources: DirectorySourceId[];
   combos: TurboComboTask[];
@@ -405,24 +412,11 @@ export function buildIsolatedTurboCombos(input: TurboStartInput): {
     }
 
     if (src === 'TRANGVANG247') {
-      let srcRegions = regions.filter(
-        (r) =>
-          !r.startsWith(TVVN_REGION_PREFIX) &&
-          !r.startsWith(CDDN_REGION_PREFIX) &&
-          !r.startsWith(OGOV_REGION_PREFIX) &&
-          !r.startsWith(DCDN_REGION_PREFIX)
-      );
+      let srcRegions = regions.filter((r) => isNativeTv247Slug(r));
       if (srcRegions.length === 0 && regions.length > 0) {
         srcRegions = mapSelectedProvincesAcrossSources(regions, 'TRANGVANG247');
       }
-      const srcCats = categories.filter(
-        (c) =>
-          !c.startsWith(TVVN_CAT_PREFIX) &&
-          !c.startsWith(CDDN_CAT_PREFIX) &&
-          !c.startsWith(OGOV_CAT_PREFIX) &&
-          !c.startsWith(DCDN_CAT_PREFIX) &&
-          !c.startsWith(DCDN_SUB_PREFIX)
-      );
+      const srcCats = categories.filter((c) => isNativeTv247Slug(c));
       const sortedRegions = sortTv247PriorityRegions(srcRegions);
       const regList = sortedRegions.length > 0 ? sortedRegions : [undefined];
       const catList = srcCats.length > 0 ? srcCats : [undefined];
@@ -797,6 +791,19 @@ interface TurboRuntimeState {
   crawlWriter: BufferedCrawlWriter | null;
   verifierPool: DualLaneVerifierPool | null;
   runPromise: Promise<void> | null;
+  heartbeatSeq: number;
+  currentActionDetail: string;
+  emptyCombosSkipped: number;
+  currentComboPageRatio: number;
+  activeComboWatchers: Map<
+    string,
+    {
+      source: DirectorySourceId;
+      label: string;
+      controller: AbortController;
+      lastActivityAtMs: number;
+    }
+  >;
 }
 
 const globalForTurbo = globalThis as unknown as {
@@ -857,6 +864,11 @@ function createEmptyState(): TurboRuntimeState {
     crawlWriter: null,
     verifierPool: null,
     runPromise: null,
+    heartbeatSeq: 0,
+    currentActionDetail: '',
+    emptyCombosSkipped: 0,
+    currentComboPageRatio: 0,
+    activeComboWatchers: new Map(),
   };
 }
 
@@ -929,6 +941,39 @@ export function getTurboEngineStatus(): TurboEngineStatus {
     lane2Completed: q2.completed,
   });
 
+  const liveness = diagnosticLogger.getLivenessSnapshot();
+  const lastSignalMs = Math.max(
+    rt.lastActivityAtMs || 0,
+    liveness.lastNetworkActivityAtMs || 0,
+    rt.startedAtMs || 0
+  );
+  const lastActivityAgoMs =
+    rt.state === 'RUNNING' && lastSignalMs > 0 ? Math.max(0, now - lastSignalMs) : 0;
+  let livenessState: TurboEngineStatus['livenessState'] = 'IDLE';
+  if (rt.state === 'RUNNING') {
+    if (lastActivityAgoMs < 5000) livenessState = 'ACTIVE_RECEIVING';
+    else if (lastActivityAgoMs <= 22_000) livenessState = 'WAITING_REMOTE_SERVER';
+    else livenessState = 'STALLED_WARNING';
+  }
+
+  let progressPctExact = 0;
+  if (rt.state === 'COMPLETED') {
+    progressPctExact = 100;
+  } else if (rt.state !== 'IDLE') {
+    const totalCombos = Math.max(1, rt.totalCombinations);
+    const totalWebs = Math.max(1, q2.completed + q2.pending + q2.active);
+    if (rt.mode === 'PENDING_ONLY') {
+      progressPctExact = Math.round(((q2.completed / totalWebs) * 100) * 10) / 10;
+    } else {
+      const fractionalCombo =
+        (rt.completedCombinations + (rt.lane1.active ? rt.currentComboPageRatio : 0)) /
+        totalCombos;
+      const lane1Part = Math.min(1, fractionalCombo) * 65;
+      const lane2Part = q2.completed > 0 ? Math.min(1, q2.completed / totalWebs) * 35 : 0;
+      progressPctExact = Math.round(Math.min(99.9, Math.max(0.1, lane1Part + lane2Part)) * 10) / 10;
+    }
+  }
+
   return {
     state: rt.state,
     mode: rt.mode,
@@ -951,6 +996,16 @@ export function getTurboEngineStatus(): TurboEngineStatus {
     websitesPerMin,
     emailsPerMin,
     verifiedPerMin,
+    heartbeatSeq: rt.heartbeatSeq,
+    serverTimeIso: new Date(now).toISOString(),
+    lastActivityAgoMs,
+    livenessState,
+    progressPctExact,
+    currentActionDetail: rt.currentActionDetail,
+    httpRequestsTotal: liveness.totalHttpRequestsCompleted,
+    emptyCombosSkipped: rt.emptyCombosSkipped,
+    inFlightCount: liveness.inFlightCount,
+    inFlightSample: liveness.inFlightSample,
     lane1: {
       active: rt.lane1.active,
       pagesScanned: rt.lane1.pagesScanned,
@@ -1013,6 +1068,48 @@ export function resumeTurboPipeline(): TurboEngineStatus {
     appendTurboLog(rt, formatTimeLog('[TURBO] Tiếp tục chạy Turbo Streaming.'));
   }
   return getTurboEngineStatus();
+}
+
+export function skipCurrentSlowCombos(): {
+  skippedCount: number;
+  labels: string[];
+  status: TurboEngineStatus;
+} {
+  const rt = getRuntime();
+  if (rt.state !== 'RUNNING' || !(rt.activeComboWatchers instanceof Map) || rt.activeComboWatchers.size === 0) {
+    return {
+      skippedCount: 0,
+      labels: [],
+      status: getTurboEngineStatus(),
+    };
+  }
+  const now = Date.now();
+  const watchers = Array.from(rt.activeComboWatchers.values());
+  let targets = watchers.filter((w) => now - w.lastActivityAtMs >= 5000);
+  if (targets.length === 0) {
+    watchers.sort((a, b) => a.lastActivityAtMs - b.lastActivityAtMs);
+    targets = [watchers[0]];
+  }
+  const labels: string[] = [];
+  for (const w of targets) {
+    labels.push(w.label);
+    w.controller.abort();
+  }
+  const msg = `Bỏ qua thủ công ${labels.length} chặng đang chậm: ${labels.join(' | ')}`;
+  rt.currentActionDetail = msg;
+  appendTurboLog(rt, formatTimeLog(`[SKIP] ${msg}`));
+  diagnosticLogger.log({
+    level: 'WARN',
+    lane: 'LANE1_DIR',
+    source: 'TURBO_ENGINE',
+    code: 'SKIP_SLOW_COMBO',
+    message: msg,
+  });
+  return {
+    skippedCount: labels.length,
+    labels,
+    status: getTurboEngineStatus(),
+  };
 }
 
 export async function stopTurboPipeline(): Promise<TurboEngineStatus> {
@@ -1161,6 +1258,11 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
     errorMessage: null,
     logs: [],
     controller,
+    heartbeatSeq: 0,
+    currentActionDetail: 'Đang khởi tạo các làn quét...',
+    emptyCombosSkipped: 0,
+    currentComboPageRatio: 0,
+    activeComboWatchers: new Map(),
     lane1: {
       active: mode === 'FULL_PIPELINE',
       pagesScanned: 0,
@@ -1264,6 +1366,14 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
             `[+GMAIL] ${site.companyName} (${site.cleanDomain}, ${result.subpagesScanned} trang con): ${validAllEmails.map((e) => e.email).join(', ')}`
           )
         );
+        diagnosticLogger.log({
+          level: 'SUCCESS',
+          lane: 'LANE2_WEB',
+          source: 'WEBSITE_CRAWLER',
+          code: 'NEW_EMAIL_FOUND',
+          message: `Thu được +${validAllEmails.length} email từ ${site.cleanDomain} (${site.companyName}).`,
+          url: site.websiteUrl,
+        });
       } else if (validCorpOrOther.length > 0 || result.workEmails.length > 0) {
         finalStatus = 'DONE_WORK_EMAIL_ONLY';
         rt.lane2Counters.workEmailOnlyCount += 1;
@@ -1273,6 +1383,16 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
             `[+EMAIL CTY] ${site.companyName} (${site.cleanDomain}): ${workNote || validCorpOrOther.map((e) => e.email).join(', ')}`
           )
         );
+        if (validCorpOrOther.length > 0) {
+          diagnosticLogger.log({
+            level: 'SUCCESS',
+            lane: 'LANE2_WEB',
+            source: 'WEBSITE_CRAWLER',
+            code: 'NEW_EMAIL_FOUND',
+            message: `Thu được +${validCorpOrOther.length} email công ty từ ${site.cleanDomain} (${site.companyName}).`,
+            url: site.websiteUrl,
+          });
+        }
       } else {
         finalStatus = 'DONE_NO_EMAIL';
         rt.lane2Counters.noEmailCount += 1;
@@ -1413,18 +1533,12 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
   };
 
   rt.runPromise = (async () => {
-    const activeComboWatchers = new Map<
-      string,
-      {
-        source: DirectorySourceId;
-        label: string;
-        controller: AbortController;
-        lastActivityAtMs: number;
-      }
-    >();
+    const activeComboWatchers = rt.activeComboWatchers;
+    activeComboWatchers.clear();
     let lane3SweepTimer: NodeJS.Timeout | null = null;
     let autoGeminiTimer: NodeJS.Timeout | null = null;
     let heartbeatTimer: NodeJS.Timeout | null = null;
+    let progressPulseTimer: NodeJS.Timeout | null = null;
     let sweepBusy = false;
     let autoGeminiBusy = false;
 
@@ -1540,6 +1654,22 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       }
     }, 10000);
 
+    progressPulseTimer = setInterval(() => {
+      if (rt.state !== 'RUNNING' || controller.signal.aborted) return;
+      rt.heartbeatSeq += 1;
+      const snap = getTurboEngineStatus();
+      const liveness = diagnosticLogger.getLivenessSnapshot();
+      const totalEmails = snap.lane1.directEmailsSaved + snap.lane2.newEmailsSaved;
+      const pctExact = (snap.progressPctExact ?? 0).toFixed(1);
+      diagnosticLogger.log({
+        level: 'INFO',
+        lane: 'SYSTEM',
+        source: 'HEARTBEAT',
+        code: 'HEARTBEAT_PROGRESS',
+        message: `Đang chạy: chặng ${rt.completedCombinations}/${rt.totalCombinations} (${pctExact}%) | Đang mở ${liveness.inFlightCount} kết nối | Tổng ${liveness.totalHttpRequestsCompleted} HTTP req | Làn 2 xong ${snap.lane2.completed} web (+${totalEmails} email mới).`,
+      });
+    }, 5000);
+
     try {
       if (mode === 'FULL_PIPELINE' && batchId) {
         const knownIndex = await loadKnownEntityMemoryIndex();
@@ -1597,6 +1727,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
               .filter((p) => p.state === 'RUNNING')
               .map((p) => `${p.source} (${p.completedCombos}/${p.totalCombos})`)
               .join(' | ')}`;
+            rt.currentActionDetail = `[${combo.source}] Đang mở chặng ${indexInSource + 1}/${totalInSource}: ${combo.label}`;
             appendTurboLog(
               rt,
               formatTimeLog(
@@ -1604,18 +1735,31 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
               )
             );
 
+            let comboPagesScanned = 0;
+            let comboCompaniesSaved = 0;
+            let comboSkippedOld = 0;
+
             try {
               const handlePageDone = (
                 labelWithPage: string,
                 pageCompaniesSaved?: number,
-                pageSkippedOld?: number
+                pageSkippedOld?: number,
+                pageNum?: number,
+                totalPagesNum?: number
               ) => {
                 touchActivity();
                 const savedDelta = pageCompaniesSaved ?? 0;
                 const skippedDelta = pageSkippedOld ?? 0;
+                comboPagesScanned += 1;
+                comboCompaniesSaved += savedDelta;
+                comboSkippedOld += skippedDelta;
                 rt.lane1.pagesScanned += 1;
                 rt.lane1.companiesSaved += savedDelta;
                 rt.lane1.skippedOldCount += skippedDelta;
+                if (typeof pageNum === 'number' && typeof totalPagesNum === 'number' && totalPagesNum > 0) {
+                  rt.currentComboPageRatio = Math.min(0.95, Math.max(0, pageNum / totalPagesNum));
+                }
+                rt.currentActionDetail = `${labelWithPage}: +${savedDelta} DN mới, bỏ qua ${skippedDelta} trùng`;
                 if (srcProg) {
                   srcProg.pagesScanned += 1;
                   srcProg.companiesSaved += savedDelta;
@@ -1645,7 +1789,7 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                       appendTurboLog(rt, line);
                     },
                     onPageDone: ({ page, totalPages, pageCompaniesSaved, pageSkippedOld }) => {
-                      handlePageDone(`${combo.label} (${page}/${totalPages})`, pageCompaniesSaved, pageSkippedOld);
+                      handlePageDone(`${combo.label} (${page}/${totalPages})`, pageCompaniesSaved, pageSkippedOld, page, totalPages);
                     },
                     onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
                     onDirectEmailsSaved: pushDirectEmailsToLane3,
@@ -1676,7 +1820,9 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                       handlePageDone(
                         `${combo.label} (Trang ${page}/${totalPages})`,
                         pageCompaniesSaved,
-                        pageSkippedOld
+                        pageSkippedOld,
+                        page,
+                        totalPages
                       );
                     },
                     onSitesDiscovered: (sites) => pushUniqueSitesToLane2(sites),
@@ -1825,7 +1971,9 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                     handlePageDone(
                       `${combo.label} (Trang ${page}/${totalPages})`,
                       pageCompaniesSaved,
-                      pageSkippedOld
+                      pageSkippedOld,
+                      page,
+                      totalPages
                     );
                   },
                   onSitesDiscovered: (sites) => {
@@ -1835,6 +1983,14 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                     touchActivity();
                     rt.tv247CooldownActive = true;
                     rt.tv247CooldownMessage = `TV247 trả HTTP ${status} ở trang ${page} - Đang nghỉ hồi phục (${cycle}/${maxCycles}). Làn 2 vẫn chạy ${profile.websiteConcurrency} luồng.`;
+                    diagnosticLogger.log({
+                      level: 'WARN',
+                      lane: 'LANE1_DIR',
+                      source: 'TRANGVANG247',
+                      code: 'TV247_COOLDOWN',
+                      message: rt.tv247CooldownMessage,
+                      httpStatus: status,
+                    });
                     void backfillPendingSitesIntoLane2();
                   },
                   onDirectEmailsSaved: pushDirectEmailsToLane3,
@@ -1850,12 +2006,24 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
                 }
               }
 
+              if (comboPagesScanned === 0 || (comboCompaniesSaved === 0 && comboSkippedOld === 0)) {
+                rt.emptyCombosSkipped += 1;
+                rt.currentActionDetail = `${combo.label}: 0 DN -> lướt nhanh sang chặng kế`;
+              }
+              rt.currentComboPageRatio = 0;
               rt.completedCombinations += 1;
               if (srcProg) {
                 srcProg.completedCombos += 1;
                 if (srcProg.completedCombos >= srcProg.totalCombos) {
                   srcProg.state = controller.signal.aborted ? 'STOPPED' : 'DONE';
                   srcProg.currentLabel = controller.signal.aborted ? 'Đã dừng' : 'Hoàn tất';
+                  diagnosticLogger.log({
+                    level: 'SUCCESS',
+                    lane: 'LANE1_DIR',
+                    source: combo.source,
+                    code: 'SOURCE_LANE_DONE',
+                    message: `Nguồn ${combo.source} hoàn tất ${srcProg.completedCombos}/${srcProg.totalCombos} chặng (+${srcProg.companiesSaved} DN mới, bỏ qua ${srcProg.skippedOldCount} cũ).`,
+                  });
                 }
               }
             } finally {
@@ -1923,6 +2091,10 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
+      if (progressPulseTimer) {
+        clearInterval(progressPulseTimer);
+        progressPulseTimer = null;
+      }
       lane2Queue.markProducerDone();
       await lane2Queue.waitIdle();
       await crawlWriter.flushAllAndUpdateBatches();
@@ -1984,6 +2156,8 @@ export async function startTurboPipeline(input: TurboStartInput): Promise<{
       if (lane3SweepTimer) clearInterval(lane3SweepTimer);
       if (autoGeminiTimer) clearInterval(autoGeminiTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (progressPulseTimer) clearInterval(progressPulseTimer);
+      activeComboWatchers.clear();
       rt.lane1.active = false;
       crawlWriter.dispose();
       verifierPool?.dispose();

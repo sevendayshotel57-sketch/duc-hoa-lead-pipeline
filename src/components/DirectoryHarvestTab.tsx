@@ -141,6 +141,7 @@ export function DirectoryHarvestTab({
 
   const [running, setRunning] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [skippingSlowCombo, setSkippingSlowCombo] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [progressText, setProgressText] = useState<string>(UI_CONFIG.harvest.progressIdle);
   const [logs, setLogs] = useState<string[]>([]);
@@ -163,11 +164,15 @@ export function DirectoryHarvestTab({
         setRunning(true);
         setPaused(st.state === 'PAUSED');
         setProgressText(`${UI_CONFIG.harvest.turbo.stateLabels[st.state] || st.state}: ${st.currentScopeLabel}`);
-        const totalEst = Math.max(1, st.totalCombinations);
-        const comboPct = Math.round((st.completedCombinations / totalEst) * 65);
-        const totalWebs = Math.max(1, st.lane2.completed + st.lane2.pending + st.lane2.active);
-        const crawlPct = st.lane2.completed > 0 ? Math.round((st.lane2.completed / totalWebs) * 30) : 0;
-        setProgressPct(Math.min(97, Math.max(8, comboPct + crawlPct)));
+        if (typeof st.progressPctExact === 'number') {
+          setProgressPct(Math.min(99.9, Math.max(0.1, st.progressPctExact)));
+        } else {
+          const totalEst = Math.max(1, st.totalCombinations);
+          const comboPct = Math.round((st.completedCombinations / totalEst) * 65);
+          const totalWebs = Math.max(1, st.lane2.completed + st.lane2.pending + st.lane2.active);
+          const crawlPct = st.lane2.completed > 0 ? Math.round((st.lane2.completed / totalWebs) * 30) : 0;
+          setProgressPct(Math.min(97, Math.max(8, comboPct + crawlPct)));
+        }
       }
       return st;
     } catch {
@@ -834,6 +839,36 @@ export function DirectoryHarvestTab({
     }
   };
 
+  const handleSkipSlowCombo = async () => {
+    setSkippingSlowCombo(true);
+    try {
+      const res = await fetch('/api/scraper/turbo-start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'SKIP_CURRENT_COMBO' }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        skippedCount?: number;
+        labels?: string[];
+        status?: TurboEngineStatus;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || UI_CONFIG.errors.genericError);
+      if (data.status) setTurboStatus(data.status);
+      onNotify(
+        'success',
+        (data.skippedCount ?? 0) > 0
+          ? `Đã bỏ qua ${data.skippedCount} chặng đang chậm để chuyển sang chặng kế.`
+          : 'Hiện không có chặng nào đang chờ để bỏ qua.'
+      );
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : UI_CONFIG.errors.networkError);
+    } finally {
+      setSkippingSlowCombo(false);
+    }
+  };
+
   const handleCloseTempChrome = async () => {
     await handleCloseChromeObserver();
   };
@@ -1323,7 +1358,9 @@ export function DirectoryHarvestTab({
             <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[#0F172A]">
                 <span className="truncate">{paused ? 'Đang tạm dừng...' : progressText}</span>
-                <span className="shrink-0 font-semibold">{progressPct}%</span>
+                <span className="shrink-0 font-semibold">
+                  {progressPct >= 100 ? '100%' : `${progressPct.toFixed(1)}%`}
+                </span>
               </div>
               <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
                 <div
@@ -1331,6 +1368,133 @@ export function DirectoryHarvestTab({
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
+
+              {turboStatus && turboStatus.state !== 'IDLE' && (() => {
+                const liveness = turboStatus.livenessState || 'IDLE';
+                const agoSec = Math.round(((turboStatus.lastActivityAgoMs ?? 0) / 1000) * 10) / 10;
+                const liveCopy = UI_CONFIG.harvest.liveness;
+                const pillClass =
+                  liveness === 'ACTIVE_RECEIVING'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : liveness === 'WAITING_REMOTE_SERVER'
+                      ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : liveness === 'STALLED_WARNING'
+                        ? 'border-rose-200 bg-rose-50 text-rose-800'
+                        : 'border-[#E2E8F0] bg-white text-slate-700';
+                const dotClass =
+                  liveness === 'ACTIVE_RECEIVING'
+                    ? 'bg-emerald-500'
+                    : liveness === 'WAITING_REMOTE_SERVER'
+                      ? 'bg-amber-500'
+                      : liveness === 'STALLED_WARNING'
+                        ? 'bg-rose-500'
+                        : 'bg-slate-400';
+                const badgeLabel =
+                  liveness === 'ACTIVE_RECEIVING'
+                    ? liveCopy.activeBadge
+                    : liveness === 'WAITING_REMOTE_SERVER'
+                      ? liveCopy.waitingBadge
+                      : liveness === 'STALLED_WARNING'
+                        ? liveCopy.stalledBadge
+                        : UI_CONFIG.harvest.turbo.stateLabels[turboStatus.state] || turboStatus.state;
+                const formatShortUrl = (rawUrl: string) => {
+                  try {
+                    const u = new URL(rawUrl);
+                    const full = `${u.hostname}${u.pathname}${u.search}`;
+                    return full.length > 42 ? `${full.slice(0, 39)}...` : full;
+                  } catch {
+                    return rawUrl.length > 42 ? `${rawUrl.slice(0, 39)}...` : rawUrl;
+                  }
+                };
+                return (
+                  <div className="mt-2.5 space-y-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-[11px] text-[#0F172A]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${pillClass}`}
+                        >
+                          <span className="relative flex h-2 w-2">
+                            {liveness === 'ACTIVE_RECEIVING' && (
+                              <span
+                                className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${dotClass}`}
+                              />
+                            )}
+                            <span className={`relative inline-flex h-2 w-2 rounded-full ${dotClass}`} />
+                          </span>
+                          <span>{badgeLabel}</span>
+                        </span>
+                        <span className="text-[#64748B]">
+                          {liveCopy.lastSignalPrefix}{' '}
+                          <strong className="text-[#0F172A]">
+                            {agoSec < 1
+                              ? liveCopy.justNowText
+                              : `${agoSec.toFixed(1)} ${liveCopy.secondsAgoSuffix}`}
+                          </strong>
+                        </span>
+                        <span className="text-[#64748B]">
+                          {liveCopy.httpRequestsPrefix}{' '}
+                          <strong className="text-[#0F172A]">
+                            {(turboStatus.httpRequestsTotal ?? 0).toLocaleString('vi-VN')}
+                          </strong>
+                        </span>
+                        <span className="text-[#64748B]">
+                          {liveCopy.inFlightPrefix}{' '}
+                          <strong className="text-blue-700">
+                            {turboStatus.inFlightCount ?? 0}
+                          </strong>
+                        </span>
+                        {(turboStatus.emptyCombosSkipped ?? 0) > 0 && (
+                          <span className="text-[#64748B]">
+                            {liveCopy.emptySkippedPrefix}{' '}
+                            <strong className="text-[#0F172A]">
+                              {turboStatus.emptyCombosSkipped}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+                      {running && turboStatus.lane1.active && (
+                        <button
+                          type="button"
+                          disabled={skippingSlowCombo}
+                          onClick={() => void handleSkipSlowCombo()}
+                          className="min-h-[30px] shrink-0 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+                        >
+                          {skippingSlowCombo
+                            ? liveCopy.skippingSlowComboBtn
+                            : liveCopy.skipSlowComboBtn}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="truncate text-[#64748B]">
+                      <span className="font-semibold text-[#0F172A]">
+                        {liveCopy.currentActionPrefix}
+                      </span>{' '}
+                      <span>{turboStatus.currentActionDetail || progressText}</span>
+                    </div>
+
+                    {turboStatus.inFlightSample && turboStatus.inFlightSample.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-semibold text-[#64748B]">
+                          {liveCopy.inFlightUrlsPrefix}
+                        </span>
+                        {turboStatus.inFlightSample.slice(0, 3).map((item) => (
+                          <span
+                            key={item.id}
+                            title={item.url}
+                            className="inline-flex max-w-[260px] items-center gap-1 truncate rounded border border-[#E2E8F0] bg-[#F8FAFC] px-1.5 py-0.5 font-mono text-[10px] text-slate-700"
+                          >
+                            <span className="truncate">{formatShortUrl(item.url)}</span>
+                            <span className="shrink-0 font-semibold text-blue-700">
+                              {`(${(item.elapsedMs / 1000).toFixed(1)}s)`}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {turboStatus && turboStatus.state !== 'IDLE' && (

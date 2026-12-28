@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   pauseTurboPipeline,
   resumeTurboPipeline,
+  skipCurrentSlowCombos,
   startTurboPipeline,
 } from '@/services/turbo-engine.service';
 import {
@@ -24,7 +25,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(request: NextRequest) {
   try {
     const body = (await request.json().catch(() => ({}))) as {
-      action?: 'START' | 'PAUSE' | 'RESUME';
+      action?: 'START' | 'PAUSE' | 'RESUME' | 'SKIP_CURRENT_COMBO';
       mode?: 'FULL_PIPELINE' | 'PENDING_ONLY';
       sources?: DirectorySourceId[];
       speedProfile?: TurboSpeedProfileId;
@@ -63,6 +64,10 @@ export async function POST(request: NextRequest) {
 
     if (body.action === 'RESUME') {
       return NextResponse.json({ ok: true, status: resumeTurboPipeline() });
+    }
+
+    if (body.action === 'SKIP_CURRENT_COMBO') {
+      return NextResponse.json({ ok: true, ...skipCurrentSlowCombos() });
     }
 
     const allowTvvnCfBridge = body.allowTvvnCfBridge !== false;
