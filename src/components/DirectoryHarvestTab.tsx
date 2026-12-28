@@ -527,6 +527,11 @@ export function DirectoryHarvestTab({
     }
   };
 
+  const isNationwideDuplicateRegion = (code: string) => {
+    const low = code.toLowerCase();
+    return low.includes('toan-quoc') || low.endsWith('_799') || low === '799';
+  };
+
   const getSourceSelectedCounts = (src: DirectorySourceId) => {
     const srcRegions =
       taxonomyBySource?.[src]?.regions && taxonomyBySource[src].regions.length > 0
@@ -544,6 +549,154 @@ export function DirectoryHarvestTab({
       regCount: srcRegions.filter((r) => selectedRegions.includes(r.code)).length,
       catCount: srcCats.filter((c) => selectedCategories.includes(c.code)).length,
     };
+  };
+
+  const formatSourcePillLabel = (srcId: DirectorySourceId) => {
+    const label = UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId;
+    const counts = getSourceSelectedCounts(srcId);
+    if (srcId === 'ONLINEGOV' && ogovMode === 'INDEX_TIMKIEM_ALL') {
+      return `${label}: ${UI_CONFIG.harvest.sources.ogovAutoBadgeText}`;
+    }
+    if (srcId === 'ONLINEGOV' && ogovMode === 'INDEX_TIMKIEM_SEARCH') {
+      const kwCount = ogovKeywordsText
+        .split(/[,\r\n;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean).length;
+      return `${label}: ${kwCount} từ khóa/MST`;
+    }
+    if (srcId === 'TRANGVANGVIETNAM' && tvvnFindexAutoSweep && counts.catCount === 0) {
+      return `${label}: ${UI_CONFIG.harvest.sources.tvvnAutoSweepPillText}`;
+    }
+    if (
+      srcId === 'TRANGVANGVIETNAM' &&
+      tvvnProvinceScopeMode === 'NATIONWIDE' &&
+      counts.catCount > 0
+    ) {
+      return `${label}: ${UI_CONFIG.harvest.sources.tvvnAutoBadgeText} (${counts.catCount} mục)`;
+    }
+    return `${label}: ${counts.regCount} tỉnh, ${counts.catCount} mục`;
+  };
+
+  const handleSelectAllSources = () => {
+    const allIds = UI_CONFIG.harvest.sources.items.map((s) => s.id as DirectorySourceId);
+    setSelectedSources(allIds);
+  };
+
+  const handleClearAllSources = () => {
+    setSelectedSources([]);
+  };
+
+  const handleSelectAllActiveSourcesData = () => {
+    const nextRegions = new Set<string>(selectedRegions);
+    const nextCategories = new Set<string>(selectedCategories);
+
+    for (const srcId of selectedSources) {
+      const srcRegions =
+        taxonomyBySource?.[srcId]?.regions && taxonomyBySource[srcId].regions.length > 0
+          ? taxonomyBySource[srcId].regions
+          : srcId === 'TRANGVANG247'
+            ? regions
+            : [];
+      const srcCats =
+        taxonomyBySource?.[srcId]?.categories && taxonomyBySource[srcId].categories.length > 0
+          ? taxonomyBySource[srcId].categories
+          : srcId === 'TRANGVANG247'
+            ? categories
+            : [];
+
+      const usableRegions =
+        srcRegions.length > 1
+          ? srcRegions.filter((r) => !isNationwideDuplicateRegion(r.code))
+          : srcRegions;
+
+      if (srcId === 'DIACHIDOANHNGHIEP') {
+        for (const r of usableRegions) nextRegions.add(r.code);
+        for (const c of srcCats) {
+          if (c.letter !== 'ADMIN' && c.letter !== 'SPECIAL') {
+            nextCategories.add(c.code);
+          }
+        }
+      } else if (srcId === 'TRANGVANGVIETNAM') {
+        for (const r of usableRegions) nextRegions.add(r.code);
+        for (const c of srcCats) nextCategories.add(c.code);
+        setTvvnFindexAutoSweep(true);
+        setTvvnIncludePsearchEmail(true);
+      } else if (srcId === 'ONLINEGOV') {
+        if (ogovMode === 'PROVINCE_PORTAL') {
+          for (const r of usableRegions) nextRegions.add(r.code);
+          for (const c of srcCats) nextCategories.add(c.code);
+        } else if (ogovMode === 'INDEX_TIMKIEM_SEARCH' && ogovMstPrefixes.length > 0) {
+          setOgovKeywordsText(ogovMstPrefixes.map((m) => m.prefix).join(', '));
+        }
+      } else {
+        for (const r of usableRegions) nextRegions.add(r.code);
+        for (const c of srcCats) nextCategories.add(c.code);
+      }
+    }
+
+    setSelectedRegions(Array.from(nextRegions));
+    setSelectedCategories(Array.from(nextCategories));
+  };
+
+  const handleClearAllActiveSourcesData = () => {
+    setSelectedRegions([]);
+    setSelectedCategories([]);
+    setTvvnFindexAutoSweep(false);
+    setTvvnIncludePsearchEmail(false);
+  };
+
+  const handleSelectAllVisibleTvvnFindex = async () => {
+    if (filteredCategories.length > 0) {
+      setSelectedCategories((prev) =>
+        Array.from(new Set([...prev, ...filteredCategories.map((c) => c.code)]))
+      );
+      return;
+    }
+
+    await handleSyncTvvnFindex(tvvnActiveLetter !== 'ALL' ? tvvnActiveLetter : undefined);
+    try {
+      const res = await fetch('/api/taxonomy?source=TRANGVANGVIETNAM', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        categories?: TaxonomyItemData[];
+        bySource?: Record<
+          DirectorySourceId,
+          { regions: TaxonomyItemData[]; categories: TaxonomyItemData[] }
+        >;
+      };
+      let syncedCats =
+        data.bySource?.TRANGVANGVIETNAM?.categories || data.categories || [];
+      if (tvvnActiveLetter !== 'ALL') {
+        syncedCats = syncedCats.filter(
+          (c) => c.letter?.toUpperCase() === tvvnActiveLetter
+        );
+      }
+      if (tvvnOnlyParentBold) {
+        syncedCats = syncedCats.filter((c) => c.isParentBold === true);
+      }
+      const q = categoryQuery.trim().toLowerCase();
+      if (q) {
+        syncedCats = syncedCats.filter(
+          (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
+        );
+      }
+      if (syncedCats.length > 0) {
+        setSelectedCategories((prev) =>
+          Array.from(new Set([...prev, ...syncedCats.map((c) => c.code)]))
+        );
+      }
+    } catch {
+      // Ignore transient taxonomy reload errors
+    }
+  };
+
+  const handleClearTvvnCategories = () => {
+    const tvvnSet = new Set(
+      (taxonomyBySource?.TRANGVANGVIETNAM?.categories || []).map((c) => c.code)
+    );
+    setSelectedCategories((prev) =>
+      prev.filter((code) => !tvvnSet.has(code) && !code.startsWith('TVVN_'))
+    );
   };
 
   const handleSelectAll34Tvvn = () => {
@@ -1301,6 +1454,32 @@ export function DirectoryHarvestTab({
 
       {/* BLOCK 1: 5 Equal Source Bento Cards + Thin Session Strip */}
       <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[#0F172A]">
+            {UI_CONFIG.harvest.sources.sourcesToolbarTitle}{' '}
+            <span className="font-normal text-[#64748B]">
+              (Đang bật {selectedSources.length}/{UI_CONFIG.harvest.sources.items.length})
+            </span>
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={running}
+              onClick={handleSelectAllSources}
+              className="min-h-[32px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              {UI_CONFIG.harvest.sources.selectAllSourcesBtn}
+            </button>
+            <button
+              type="button"
+              disabled={running || selectedSources.length === 0}
+              onClick={handleClearAllSources}
+              className="min-h-[32px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-[#64748B] transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              {UI_CONFIG.harvest.sources.clearAllSourcesBtn}
+            </button>
+          </div>
+        </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {UI_CONFIG.harvest.sources.items.map((src) => {
             const srcId = src.id as DirectorySourceId;
@@ -1537,11 +1716,10 @@ export function DirectoryHarvestTab({
 
       {/* BLOCK 2: Region & Native Catalog Selector (Glued Province Fix + 4 Compact Chips) */}
       <section className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-4 sm:p-5">
-        {selectedSources.length > 1 && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2.5">
+        {selectedSources.length >= 1 && (
+          <div className="mb-3 flex flex-col gap-2 border-b border-[#E2E8F0] pb-2.5 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex flex-wrap items-center gap-1.5">
               {selectedSources.map((srcId) => {
-                const counts = getSourceSelectedCounts(srcId);
                 const active = activeViewSource === srcId;
                 return (
                   <button
@@ -1554,22 +1732,39 @@ export function DirectoryHarvestTab({
                         : 'border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    {UI_CONFIG.companies.sourceDirectoryLabels[srcId] || srcId}: {counts.regCount}{' '}
-                    tỉnh, {counts.catCount} mục
+                    {formatSourcePillLabel(srcId)}
                   </button>
                 );
               })}
             </div>
-            {activeViewSource === 'TRANGVANGVIETNAM' && (
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={running}
-                onClick={handleSelectAll34Tvvn}
-                className="min-h-[32px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                onClick={handleSelectAllActiveSourcesData}
+                className="min-h-[34px] rounded-lg bg-[#0F172A] px-3 py-1 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
               >
-                {UI_CONFIG.harvest.sources.selectAll34TvvnBtn}
+                {UI_CONFIG.harvest.sources.selectAllActiveSourcesDataBtn}
               </button>
-            )}
+              <button
+                type="button"
+                disabled={running}
+                onClick={handleClearAllActiveSourcesData}
+                className="min-h-[34px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-[#64748B] transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                {UI_CONFIG.harvest.sources.clearAllActiveSourcesDataBtn}
+              </button>
+              {activeViewSource === 'TRANGVANGVIETNAM' && (
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={handleSelectAll34Tvvn}
+                  className="min-h-[34px] rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {UI_CONFIG.harvest.sources.selectAll34TvvnBtn}
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1696,27 +1891,54 @@ export function DirectoryHarvestTab({
                   ))}
                 </div>
                 {ogovRadioSearch === 'opt-mst' && ogovMstPrefixes.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {ogovMstPrefixes.map((m) => {
-                      const active = ogovKeywordsText
-                        .split(/[,\r\n;]+/)
-                        .map((s) => s.trim())
-                        .includes(m.prefix);
-                      return (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[#64748B]">
+                        {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.mstPresetsLabel}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
-                          key={m.prefix}
                           type="button"
-                          onClick={() => toggleOgovMstPrefix(m.prefix)}
-                          className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                            active
-                              ? 'border-[#0F172A] bg-[#0F172A] text-white'
-                              : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700'
-                          }`}
+                          disabled={running}
+                          onClick={() =>
+                            setOgovKeywordsText(ogovMstPrefixes.map((m) => m.prefix).join(', '))
+                          }
+                          className="min-h-[32px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
-                          {m.prefix} - {m.name}
+                          {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.selectAllMstBtn}
                         </button>
-                      );
-                    })}
+                        <button
+                          type="button"
+                          disabled={running}
+                          onClick={() => setOgovKeywordsText('')}
+                          className="min-h-[32px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#64748B] hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          {UI_CONFIG.harvest.sources.nativeCatalog.onlineGov.clearAllMstBtn}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {ogovMstPrefixes.map((m) => {
+                        const active = ogovKeywordsText
+                          .split(/[,\r\n;]+/)
+                          .map((s) => s.trim())
+                          .includes(m.prefix);
+                        return (
+                          <button
+                            key={m.prefix}
+                            type="button"
+                            onClick={() => toggleOgovMstPrefix(m.prefix)}
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                              active
+                                ? 'border-[#0F172A] bg-[#0F172A] text-white'
+                                : 'border-[#E2E8F0] bg-[#F8FAFC] text-slate-700'
+                            }`}
+                          >
+                            {m.prefix} - {m.name}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
                 <input
@@ -1849,7 +2071,7 @@ export function DirectoryHarvestTab({
                       }`}
                     >
                       {ltr === 'ALL'
-                        ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.allLettersLabel
+                        ? UI_CONFIG.harvest.sources.nativeCatalog.tvvn.allLettersFilterLabel
                         : ltr}
                     </button>
                   )
@@ -1884,6 +2106,31 @@ export function DirectoryHarvestTab({
                   />
                   <span>{UI_CONFIG.harvest.sources.nativeCatalog.tvvn.onlyParentBoldLabel}</span>
                 </label>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5">
+                <span className="text-xs font-medium text-[#0F172A]">
+                  {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.selectedCountPrefix}{' '}
+                  <strong>{activeSelectedCategoryCount}</strong> / {filteredCategories.length} ngành
+                  đang hiện
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={running || tvvnSyncingFindex}
+                    onClick={() => void handleSelectAllVisibleTvvnFindex()}
+                    className="min-h-[32px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.selectAllVisibleFindexBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running || tvvnSyncingFindex}
+                    onClick={handleClearTvvnCategories}
+                    className="min-h-[32px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs font-medium text-[#64748B] transition hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {UI_CONFIG.harvest.sources.nativeCatalog.tvvn.clearAllFindexBtn}
+                  </button>
+                </div>
               </div>
               <div className="mt-2 grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
                 {filteredCategories.map((cat) => {
@@ -2032,12 +2279,15 @@ export function DirectoryHarvestTab({
                   <button
                     type="button"
                     disabled={running}
-                    onClick={() =>
-                      setSelectedRegions((prev) =>
-                        Array.from(new Set([...prev, ...activeRegions.map((r) => r.code)]))
-                      )
-                    }
-                    className="rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    onClick={() => {
+                      const usableCodes = (
+                        activeRegions.length > 1
+                          ? activeRegions.filter((r) => !isNationwideDuplicateRegion(r.code))
+                          : activeRegions
+                      ).map((r) => r.code);
+                      setSelectedRegions((prev) => Array.from(new Set([...prev, ...usableCodes])));
+                    }}
+                    className="min-h-[32px] rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                   >
                     {UI_CONFIG.harvest.selectAllBtn}
                   </button>
