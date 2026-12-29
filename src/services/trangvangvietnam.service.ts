@@ -889,7 +889,11 @@ export function parseTvvnListingCardsHtml(
     );
 
     const phoneMatch = cardText.match(/(?:0\d{2,3}[\s.-]?\d{3,4}[\s.-]?\d{3,4})/);
+    const rawPhone = phoneMatch ? phoneMatch[0].trim() : null;
+    const cleanPhone = rawPhone && !isTvvnSystemBlockText(rawPhone) ? rawPhone : null;
     const addrMatch = cardText.match(/(?:Địa chỉ|Đ\/c)\s*[:\-]?\s*([^|\n]{8,140})/i);
+    const rawAddr = addrMatch ? addrMatch[1].trim() : null;
+    const cleanAddr = rawAddr && !isTvvnSystemBlockText(rawAddr) ? rawAddr : null;
 
     items.push({
       listingUrl: absListingUrl,
@@ -897,8 +901,8 @@ export function parseTvvnListingCardsHtml(
       companyName: titleFromAnchor,
       regionName: fallbackRegion,
       categoryName: fallbackCategory,
-      address: addrMatch ? addrMatch[1].trim() : null,
-      phone: phoneMatch ? phoneMatch[0].trim() : null,
+      address: cleanAddr,
+      phone: cleanPhone,
       rawWebsiteUrl,
       websiteUrl: normWeb.websiteUrl,
       cleanDomain,

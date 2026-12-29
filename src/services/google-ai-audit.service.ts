@@ -41,8 +41,9 @@ export const APP_KEY_GEMINI_API_KEY = 'gemini_api_key';
 export const APP_KEY_GEMINI_API_KEY_POOL = 'gemini_api_key_pool';
 const APP_KEY_PREFERRED_MODEL = 'gemini_preferred_model';
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
-const NATIVE_SEARCH_COOLDOWN_MS = 30 * 60 * 1000;
+const NATIVE_SEARCH_COOLDOWN_MS = 5 * 60 * 1000;
 const KEY_RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
+const KEY_DAILY_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 
 export const AUTH_REJECT_GUIDANCE_VI =
   'Khóa bị từ chối 401/403 - Nếu khóa tạo trên AI Studio bị hạn chế quyền, hãy mở Google Cloud Console > Credentials > API Restrictions đổi từ Gemini API sang Generative Language API';
@@ -242,6 +243,7 @@ export class GeminiKeyPoolManager {
     outcome: {
       ok?: boolean;
       rateLimited?: boolean;
+      cooldownMs?: number;
       invalidAuth?: boolean;
       transport?: GeminiKeyTransport;
       activeModel?: string | null;
@@ -264,7 +266,7 @@ export class GeminiKeyPoolManager {
       slot.lastError = (outcome.errorNote || AUTH_REJECT_GUIDANCE_VI).slice(0, 260);
     } else if (outcome.rateLimited) {
       slot.status = 'COOLDOWN_429';
-      slot.cooldownUntil = Date.now() + KEY_RATE_LIMIT_COOLDOWN_MS;
+      slot.cooldownUntil = Date.now() + (outcome.cooldownMs ?? KEY_RATE_LIMIT_COOLDOWN_MS);
       slot.rateLimitHits += 1;
       if (outcome.errorNote) slot.lastError = outcome.errorNote.slice(0, 220);
     } else if (outcome.errorNote) {
@@ -317,9 +319,15 @@ export class GeminiKeyPoolManager {
         const detail = err instanceof Error ? err.message : String(err);
         if (status === 429) {
           sawRateLimit = true;
+          const isDailyQuota = /exceeded your current quota|daily|per day|rpd|limit:\s*0/i.test(
+            detail
+          );
           this.releaseSlot(slot.rawKey, {
             rateLimited: true,
-            errorNote: 'HTTP 429 chạm hạn mức RPM - tự động chuyển khóa kế tiếp',
+            cooldownMs: isDailyQuota ? KEY_DAILY_QUOTA_COOLDOWN_MS : KEY_RATE_LIMIT_COOLDOWN_MS,
+            errorNote: isDailyQuota
+              ? 'Hết hạn mức ngày (RPD) - tạm nghỉ 10 phút, chuyển khóa kế tiếp'
+              : 'HTTP 429 chạm hạn mức RPM - tự động chuyển khóa kế tiếp',
           });
           continue;
         }

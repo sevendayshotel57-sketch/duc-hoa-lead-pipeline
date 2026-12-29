@@ -197,7 +197,9 @@ export function RealTimeDiagnosticConsole({
       }
     };
 
-    openEventSource();
+    const connectTimer = window.setTimeout(() => {
+      if (!closed) openEventSource();
+    }, 80);
 
     // 10-second client watchdog: auto-reconnect SSE or fall back to 1.5s polling
     watchdogTimer = window.setInterval(() => {
@@ -215,6 +217,7 @@ export function RealTimeDiagnosticConsole({
 
     return () => {
       closed = true;
+      window.clearTimeout(connectTimer);
       closeEventSource();
       if (pollTimer !== null) window.clearInterval(pollTimer);
       if (watchdogTimer !== null) window.clearInterval(watchdogTimer);

@@ -86,10 +86,12 @@ import {
 import {
   createVerifyContext,
   detectMailProviderFromMx,
+  getSharedVerifyContext,
   getVerifierEngineStatus,
   SmtpLineReader,
   verifyGmailLiveStatus,
 } from '../src/services/gmail-verifier.service';
+import { extractEmailsFromSuppressionInput } from '../src/lib/suppression-store';
 import * as XLSX from 'xlsx';
 import {
   buildPmsMarketingWorkbookFromRows,
@@ -2877,7 +2879,67 @@ async function main() {
     `20. PASS: Chong ro ri 21.182 chang TV247 (34x5=170 thuan, 0 TVVN/DCDN leak) & InFlight Liveness Tracker OK (DB intact ${group20SitesCount}/${group20EmailsCount}).`
   );
 
-  console.log('\n=== TAT CA 20 NHOM NGHIEM THU DA DAT 100% ===');
+  // 21. Audit P0-P2 fixes: Maileroo suppression filter, shared verify context, TVVN placeholder strip
+  const suppressedExtracted = extractEmailsFromSuppressionInput({
+    rawText: 'bounce1@example-b2b.vn, J.Doe.Test@gmail.com\nbad@test.vn',
+  });
+  assert.ok(suppressedExtracted.includes('bounce1@example-b2b.vn'));
+  assert.ok(suppressedExtracted.includes('jdoetest@gmail.com'));
+  const wbSuppressed = buildPmsMarketingWorkbookFromRows(
+    [
+      { email: 'bounce1@example-b2b.vn', companyName: 'Cty A', phone: '0901112223' },
+      { email: 'j.doe.test@gmail.com', companyName: 'Cty B', phone: '0902223334' },
+      { email: 'valid@example-b2b.vn', companyName: 'Cty C', phone: '0903334445' },
+    ],
+    { pmsMode: 'ALL_RAW_NO_CHECK' },
+    new Set(suppressedExtracted)
+  );
+  assert.equal(wbSuppressed.totalEligible, 1, 'PMS export phai loai tru email trong danh sach Suppressed');
+
+  assert.equal(
+    getSharedVerifyContext() === getSharedVerifyContext(),
+    true,
+    'getSharedVerifyContext phai giu singleton cache xuyen suot phien'
+  );
+
+  const tvvnSystemPolluted = parseTvvnListingCardsHtml(
+    `<html><body><div class="listings_center">
+      <h2><a href="https://www.trangvangvietnam.com/listings/12345/cong-ty-test.html">Công Ty Test TVVN</a></h2>
+      <p>Địa chỉ: 0934 498 168 CÔNG TY CỔ PHẦN CÔNG NGHỆ VÀ THÔNG TIN DOANH NGHIỆP VIỆT</p>
+      <p>Email: contact@testtvvn.vn | 0934 498 168</p>
+      <p>${'Mô tả ngành nghề sản xuất kinh doanh thương mại dịch vụ xuất nhập khẩu. '.repeat(16)}</p>
+    </div></body></html>`,
+    'https://www.trangvangvietnam.com/srch/ho_chi_minh/xay_dung.html',
+    'TP. Hồ Chí Minh',
+    'Tổng hợp'
+  );
+  assert.equal(tvvnSystemPolluted.items.length, 0, 'Phai loai bo khoi/the chua hotline va ten don vi van hanh TVVN');
+
+  const tvvnCardClean = parseTvvnListingCardsHtml(
+    `<html><body><div class="listings_center">
+      <h2><a href="https://www.trangvangvietnam.com/listings/12346/cong-ty-sach.html">Công Ty Sạch TVVN</a></h2>
+      <p>Địa chỉ: 123 Nguyễn Văn Linh, Quận 7, TP. HCM</p>
+      <p>Điện thoại: 0909 123 456 | Email: contact@sach-tvvn.vn</p>
+    </div></body></html>`,
+    'https://www.trangvangvietnam.com/srch/ho_chi_minh/xay_dung.html',
+    'TP. Hồ Chí Minh',
+    'Tổng hợp'
+  );
+  assert.equal(tvvnCardClean.items.length, 1, 'Phai parse duoc 1 the cong ty TVVN hop le');
+  assert.equal(tvvnCardClean.items[0]?.companyName, 'Công Ty Sạch TVVN');
+
+  const [group21SitesCount, group21EmailsCount] = await Promise.all([
+    prisma.businessSite.count(),
+    prisma.businessGmail.count(),
+  ]);
+  assert.equal(group21SitesCount, sitesBefore);
+  assert.equal(group21EmailsCount, emailsBefore);
+
+  console.log(
+    `21. PASS: Maileroo Suppressed exclusion, shared VerifyContext cache & TVVN placeholder filter OK (DB intact ${group21SitesCount}/${group21EmailsCount}).`
+  );
+
+  console.log('\n=== TAT CA 21 NHOM NGHIEM THU DA DAT 100% ===');
 }
 
 main()

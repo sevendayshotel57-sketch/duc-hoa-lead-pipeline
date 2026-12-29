@@ -490,14 +490,24 @@ function extractMatrixFromSheet(
 
     const rawWeb = getCell(row, 'websiteUrl');
     const cleanWeb = sanitizeOfficialCompanyWebsite(rawWeb);
-    const websiteUrl = cleanWeb.websiteUrl;
-    const cleanDomain = cleanWeb.cleanDomain;
+    let websiteUrl = cleanWeb.websiteUrl;
+    let cleanDomain = cleanWeb.cleanDomain;
+
+    // If websiteUrl is missing on a CORPORATE email, infer official website from its domain
+    if (!cleanDomain && normEmail.emailType === 'CORPORATE' && normEmail.emailDomain) {
+      const inferredWeb = sanitizeOfficialCompanyWebsite(`https://${normEmail.emailDomain}`);
+      if (inferredWeb.cleanDomain && inferredWeb.websiteUrl) {
+        websiteUrl = inferredWeb.websiteUrl;
+        cleanDomain = inferredWeb.cleanDomain;
+      }
+    }
 
     const rawCompany = getCell(row, 'companyName');
     const hasValidCompanyName = isValidImportedCompanyName(rawCompany);
-    const companyName = hasValidCompanyName
-      ? rawCompany.trim()
-      : 'Chưa rõ tên đơn vị (Nhập thiếu cột tên công ty)';
+    const fallbackLabel = cleanDomain
+      ? `Doanh nghiệp (${cleanDomain})`
+      : `Doanh nghiệp (${normEmail.email.split('@')[0]})`;
+    const companyName = hasValidCompanyName ? rawCompany.trim() : fallbackLabel;
 
     const rawRegion = getCell(row, 'regionName');
     const regionName = !isPlaceholderMeta(rawRegion) ? rawRegion : 'Toàn quốc';

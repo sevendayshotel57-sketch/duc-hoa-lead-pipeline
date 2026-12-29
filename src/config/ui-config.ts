@@ -939,6 +939,14 @@ export const UI_CONFIG = {
     selectColLabel: 'Chọn',
     noEligibleWarning: 'Không có email nào đạt bộ lọc hiện tại để xuất file PMS.',
     downloadDoneMessage: 'Đã tải xuống file Excel chuẩn PMS 7Days thành công.',
+    suppressedTitle: 'Danh Sách Loại Trừ Suppressed / Hard Bounce (Maileroo / SES)',
+    suppressedDesc:
+      'Nhập danh sách email bị bounce hoặc suppressed từ Maileroo/SES (dán danh sách hoặc tải lên .csv/.xlsx/.txt) để tự động loại khỏi mọi file xuất PMS 7Days.',
+    suppressedPastePlaceholder: 'Dán danh sách email bị bounce/suppressed (mỗi dòng 1 email hoặc ngăn cách dấu phẩy)...',
+    suppressedUploadBtn: 'Nạp File Suppressed (.csv/.xlsx)',
+    suppressedSaveTextBtn: 'Thêm Danh Sách Vào Loại Trừ',
+    suppressedClearBtn: 'Xóa danh sách loại trừ',
+    suppressedBadgePrefix: 'Đang loại trừ:',
   },
   errors: {
     missingInput:

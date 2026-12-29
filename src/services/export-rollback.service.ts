@@ -1,6 +1,7 @@
 import zlib from 'node:zlib';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
+import { getSuppressedEmailSet } from '@/lib/suppression-store';
 import { UI_CONFIG } from '@/config/ui-config';
 
 import type {
@@ -675,7 +676,8 @@ export interface PmsExportRowInput {
 
 export function buildPmsMarketingWorkbookFromRows(
   records: PmsExportRowInput[],
-  pmsOptions: PmsExportOptions = {}
+  pmsOptions: PmsExportOptions = {},
+  suppressedSet?: Set<string>
 ): {
   buffer: Buffer;
   totalEligible: number;
@@ -695,6 +697,7 @@ export function buildPmsMarketingWorkbookFromRows(
       continue;
     }
     if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(normalizedEmail)) continue;
+    if (suppressedSet && suppressedSet.has(normalizedEmail)) continue;
     if (seenEmails.has(normalizedEmail)) continue;
     seenEmails.add(normalizedEmail);
 
@@ -754,6 +757,7 @@ export async function previewPmsMarketingExportStats(
     select: { email: true, createdAt: true },
   });
 
+  const suppressedSet = getSuppressedEmailSet();
   const watermarkMs = watermark.exportedAt ? Date.parse(watermark.exportedAt) : 0;
   const seenEmails = new Set<string>();
   const newSeenEmails = new Set<string>();
@@ -761,6 +765,7 @@ export async function previewPmsMarketingExportStats(
     const email = String(r.email || '').trim().toLowerCase();
     if (!email || !email.includes('@') || !PMS_EMAIL_REGEX.test(email)) continue;
     if (PMS_EXCLUDED_DIRECTORY_EMAILS.has(email)) continue;
+    if (suppressedSet.has(email)) continue;
     const isNew = !watermarkMs || r.createdAt.getTime() > watermarkMs;
     if (isNew) {
       newSeenEmails.add(email);
@@ -819,10 +824,15 @@ export async function exportPmsMarketingExcelBuffer(
     },
   });
 
-  const built = buildPmsMarketingWorkbookFromRows(records, {
-    ...pmsOptions,
-    compression: true,
-  });
+  const suppressedSet = getSuppressedEmailSet();
+  const built = buildPmsMarketingWorkbookFromRows(
+    records,
+    {
+      ...pmsOptions,
+      compression: true,
+    },
+    suppressedSet
+  );
 
   if (pmsOptions.markExportedWatermark && built.exportedRows > 0) {
     const maxCreatedMs = records.reduce(

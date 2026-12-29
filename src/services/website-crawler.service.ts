@@ -9,6 +9,7 @@ import {
   resolveReachableWebsiteUrl,
   runConcurrent,
   setHostProtocolPreference,
+  sleep,
 } from '@/lib/async-queue';
 import {
   fetchHtmlViaTempChrome,
@@ -172,7 +173,11 @@ export async function crawlSiteWithEarlyExit(
   const contactFirstCrawl = options.contactFirstCrawl !== false;
   const cleanDomain = extractCleanDomain(websiteUrl) || '';
 
-  const resolved = await resolveReachableWebsiteUrl(websiteUrl, 2000);
+  let resolved = await resolveReachableWebsiteUrl(websiteUrl, 2800);
+  if (!resolved.ok && resolved.errorCode === 'DNS_TIMEOUT' && !options.signal?.aborted) {
+    await sleep(350);
+    resolved = await resolveReachableWebsiteUrl(websiteUrl, 3200);
+  }
   if (!resolved.ok) {
     const errNote = resolved.errorCode === 'DNS_TIMEOUT' ? 'DNS_TIMEOUT' : 'DNS_NOT_RESOLVED';
     diagnosticLogger.recordRequestMetric('WEBSITE_CRAWLER', {
@@ -207,21 +212,41 @@ export async function crawlSiteWithEarlyExit(
   const fetchStartMs = Date.now();
   const isInitialHttps = /^https:\/\//i.test(effectiveUrl);
 
-  let homeRes = options.useChrome9222
-    ? await fetchHtmlViaTempChrome(effectiveUrl, {
-        timeoutMs: 8000,
-        actionLabel: `Mở trang chủ: ${effectiveCleanDomain}`,
-      })
-    : await fastFetchHtml(effectiveUrl, {
-        dnsTimeoutMs: 1500,
-        connectTimeoutMs: isInitialHttps ? 3500 : undefined,
-        headerTimeoutMs: 3500,
-        bodyTimeoutMs: 3500,
-        totalTimeoutMs: 7500,
-        maxBytes: 220 * 1024,
-        allowInsecureTls: true,
-        signal: options.signal,
-      });
+  const fetchHomeOnce = async (targetUrl: string) =>
+    options.useChrome9222
+      ? fetchHtmlViaTempChrome(targetUrl, {
+          timeoutMs: 8000,
+          actionLabel: `Mở trang chủ: ${effectiveCleanDomain}`,
+        })
+      : fastFetchHtml(targetUrl, {
+          dnsTimeoutMs: 2500,
+          connectTimeoutMs: /^https:\/\//i.test(targetUrl) ? 5000 : undefined,
+          headerTimeoutMs: 6000,
+          bodyTimeoutMs: 5000,
+          totalTimeoutMs: 11000,
+          maxBytes: 220 * 1024,
+          allowInsecureTls: true,
+          signal: options.signal,
+        });
+
+  let homeRes = await fetchHomeOnce(effectiveUrl);
+
+  const isTransientHomeFailure =
+    !options.useChrome9222 &&
+    !options.signal?.aborted &&
+    (!homeRes.ok || !homeRes.body) &&
+    (homeRes.status === 429 ||
+      homeRes.status === 502 ||
+      homeRes.status === 503 ||
+      homeRes.status === 504 ||
+      /timeout|hang up|HARD_WALL_TIMEOUT/i.test(homeRes.error || ''));
+
+  if (isTransientHomeFailure) {
+    await sleep(600);
+    if (!options.signal?.aborted) {
+      homeRes = await fetchHomeOnce(effectiveUrl);
+    }
+  }
 
   const canTryHttpFallback =
     !options.useChrome9222 &&
@@ -234,10 +259,10 @@ export async function crawlSiteWithEarlyExit(
   if (canTryHttpFallback) {
     const httpFallbackUrl = effectiveUrl.replace(/^https:\/\//i, 'http://');
     homeRes = await fastFetchHtml(httpFallbackUrl, {
-      dnsTimeoutMs: 1200,
-      headerTimeoutMs: 2800,
-      bodyTimeoutMs: 3000,
-      totalTimeoutMs: 7500,
+      dnsTimeoutMs: 2000,
+      headerTimeoutMs: 5000,
+      bodyTimeoutMs: 4500,
+      totalTimeoutMs: 9500,
       maxBytes: 220 * 1024,
       allowInsecureTls: true,
       maxRedirects: 2,

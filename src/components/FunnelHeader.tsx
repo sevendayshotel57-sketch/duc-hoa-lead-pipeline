@@ -118,7 +118,9 @@ export function FunnelHeader({
               | {UI_CONFIG.funnel.step3SubCorp}{' '}
               {funnel.corporateEmailsCount.toLocaleString('vi-VN')} |{' '}
               {UI_CONFIG.funnel.step3SubGmail}{' '}
-              {funnel.gmailOnlyCount.toLocaleString('vi-VN')}
+              {funnel.gmailOnlyCount.toLocaleString('vi-VN')} |{' '}
+              {UI_CONFIG.funnel.step3SubOther}{' '}
+              {funnel.otherProviderEmailsCount.toLocaleString('vi-VN')}
             </div>
           </div>
 
@@ -135,7 +137,8 @@ export function FunnelHeader({
               {UI_CONFIG.funnel.step4SubMxPrefix}{' '}
               {(funnel.catchAllEmailsCount + funnel.syntaxMxOkCount).toLocaleString('vi-VN')} |{' '}
               {UI_CONFIG.funnel.step4SubDeadPrefix}{' '}
-              {funnel.deadGmailsCount.toLocaleString('vi-VN')}
+              {funnel.deadGmailsCount.toLocaleString('vi-VN')} | Chờ KT:{' '}
+              {funnel.unverifiedGmailsCount.toLocaleString('vi-VN')}
             </div>
           </div>
         </div>

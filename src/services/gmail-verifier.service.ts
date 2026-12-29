@@ -133,6 +133,25 @@ export function createVerifyContext(): VerifyContext {
   };
 }
 
+const VERIFY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const globalForVerifyCtx = globalThis as unknown as {
+  __ducHoaSharedVerifyCtx?: { ctx: VerifyContext; createdAtMs: number };
+};
+
+export function getSharedVerifyContext(): VerifyContext {
+  const now = Date.now();
+  const cached = globalForVerifyCtx.__ducHoaSharedVerifyCtx;
+  if (!cached || now - cached.createdAtMs > VERIFY_CACHE_TTL_MS) {
+    const fresh = {
+      ctx: createVerifyContext(),
+      createdAtMs: now,
+    };
+    globalForVerifyCtx.__ducHoaSharedVerifyCtx = fresh;
+    return fresh.ctx;
+  }
+  return cached.ctx;
+}
+
 export function detectMailProviderFromMx(mxHosts: string[]): string {
   const joined = mxHosts.join(' ').toLowerCase();
   if (!joined) return 'Hosting doanh nghiệp';
@@ -638,7 +657,7 @@ export interface DualLaneVerifierStats {
  * Buffers updates to SQLite inside single transactions every 20 rows or 1200ms.
  */
 export class DualLaneVerifierPool {
-  private readonly ctx: VerifyContext = createVerifyContext();
+  private readonly ctx: VerifyContext;
   private readonly laneACorpQueue: DynamicWorkerQueue<VerifyQueueTarget>;
   private readonly laneBGmailQueue: DynamicWorkerQueue<VerifyQueueTarget>;
   private readonly corpDomainLimiter = new PerHostLimiter(3, 60);
@@ -646,6 +665,7 @@ export class DualLaneVerifierPool {
   private readonly enqueuedIds = new Set<string>();
   private readonly pendingDbUpdates: BufferedVerifyUpdate[] = [];
   private readonly signal?: AbortSignal;
+  private readonly respectGlobalStop: boolean;
   private readonly onOutcome?: (outcome: VerifyGmailOutcome) => void;
 
   private flushTimer: NodeJS.Timeout | null = null;
@@ -664,14 +684,18 @@ export class DualLaneVerifierPool {
       gmailConcurrency?: number;
       signal?: AbortSignal;
       isPaused?: () => boolean;
+      respectGlobalStop?: boolean;
+      useGlobalCache?: boolean;
       onOutcome?: (outcome: VerifyGmailOutcome) => void;
     } = {}
   ) {
+    this.ctx = options.useGlobalCache === false ? createVerifyContext() : getSharedVerifyContext();
     this.signal = options.signal;
+    this.respectGlobalStop = options.respectGlobalStop !== false;
     this.onOutcome = options.onOutcome;
 
     const processTarget = async (target: VerifyQueueTarget) => {
-      if (this.signal?.aborted || isGlobalStopRequested()) return;
+      if (this.signal?.aborted || (this.respectGlobalStop && isGlobalStopRequested())) return;
 
       const resolvedType =
         target.emailType ?? classifyAndNormalizeAnyEmail(target.email).emailType ?? 'GMAIL';
@@ -1172,6 +1196,8 @@ export async function startVerifierEngine(params: {
     gmailConcurrency: Math.max(1, params.gmailConcurrency ?? 2),
     signal: controller.signal,
     isPaused: isPausedFn,
+    respectGlobalStop: false,
+    useGlobalCache: true,
     onOutcome: (outcome) => {
       if (pool.isIspPort25Blocked() && !rt.ispPort25Blocked) {
         rt.ispPort25Blocked = true;
