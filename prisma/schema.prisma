@@ -113,3 +113,37 @@ model AppSetting {
   value     String
   updatedAt DateTime @updatedAt
 }
+
+model MobileHarvestLead {
+  id               String   @id @default(uuid())
+  phone            String   @unique
+  phoneE164        String
+  carrier          String
+  companyName      String
+  taxCode          String?
+  foundingDate     String?
+  address          String?
+  newCommune       String
+  kcn              String?
+  confidenceTier   String   @default("TIER_1")
+  tierReason       String?
+  websiteUrl       String?
+  mapsUrl          String?
+  lat              Float?
+  lng              Float?
+  category         String?
+  audienceTag      String?
+  linkedEmails     String?
+  sources          String   @default("")
+  companyNamesJson String?
+  companyCount     Int      @default(1)
+  isAgencySuspect  Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([confidenceTier])
+  @@index([newCommune])
+  @@index([carrier])
+  @@index([isAgencySuspect])
+}
+

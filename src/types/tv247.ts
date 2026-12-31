@@ -696,3 +696,151 @@ export interface VerifierEngineStatus {
   logs: string[];
   errorMessage: string | null;
 }
+
+export type MobileConfidenceTier = 'TIER_1' | 'TIER_2' | 'TIER_3';
+
+export type MobileCarrier =
+  | 'Viettel'
+  | 'Vinaphone'
+  | 'Mobifone'
+  | 'Vietnamobile'
+  | 'Khác';
+
+export interface MobileLeadItem {
+  phone: string;
+  carrier: MobileCarrier;
+  companyName: string;
+  newCommune: string;
+  address: string;
+  kcn: string | null;
+  linkedEmails: string[];
+  confidenceTier: MobileConfidenceTier;
+  tierReason: string;
+  sources: string[];
+  companyCount: number;
+  isAgencySuspect: boolean;
+}
+
+export interface MobileFilterSummary {
+  totalAllMobile: number;
+  tier1Count: number;
+  tier2Count: number;
+  tier3Count: number;
+  agencySuspectCount: number;
+  excludedDuplicateCount: number;
+  excludedMstCount: number;
+  excludedLandlineCount: number;
+  excludedAgencyCount: number;
+  excludedTotalCount: number;
+  totalCompaniesScanned: number;
+  totalRawPhoneTokens: number;
+  communeBreakdown: Array<{ name: string; count: number }>;
+  carrierBreakdown: Array<{ name: MobileCarrier; count: number }>;
+  computedAt: string;
+}
+
+export interface MobileFilterResponse {
+  summary: MobileFilterSummary;
+  items: MobileLeadItem[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalFiltered: number;
+    totalPages: number;
+  };
+  filterOptions: {
+    communes: string[];
+    carriers: MobileCarrier[];
+  };
+}
+
+export type MobileHarvesterSourceId =
+  | 'WAREHOUSE_WEB'
+  | 'GOOGLE_MAPS'
+  | 'PUBLIC_MST'
+  | 'RECRUITMENT_KCN';
+
+export type MobileHarvesterRunState =
+  | 'IDLE'
+  | 'RUNNING'
+  | 'WAITING_CAPTCHA'
+  | 'PAUSED'
+  | 'STOPPING'
+  | 'COMPLETED'
+  | 'STOPPED'
+  | 'ERROR';
+
+export interface MobileHarvesterConfig {
+  enabledSources: Record<MobileHarvesterSourceId, boolean>;
+  // Source 1
+  source1ScanWebsites: boolean;
+  source1ScanDirectoryKeywords: boolean;
+  source1MaxWebsites: number;
+  // Source 2 (Google Maps)
+  mapsAreas: string[];
+  mapsCategories: string[];
+  mapsMaxScrollsPerQuery: number;
+  mapsUseChrome9222: boolean;
+  // Source 3 (Public MST / Directory)
+  mstUrls: string[];
+  mstMaxPagesPerUrl: number;
+  mstOnlyRecentYears: boolean;
+  // Source 4 (Recruitment / Warehouse rental)
+  recruitmentUrls: string[];
+  recruitmentMaxPagesPerUrl: number;
+}
+
+export interface MobileHarvesterSourceProgress {
+  source: MobileHarvesterSourceId;
+  state:
+    | 'IDLE'
+    | 'QUEUED'
+    | 'RUNNING'
+    | 'WAITING_CAPTCHA'
+    | 'PAUSED'
+    | 'STOPPED'
+    | 'DONE'
+    | 'ERROR';
+  totalUnits: number;
+  completedUnits: number;
+  leadsFound: number;
+  tier1Saved: number;
+  currentLabel: string;
+}
+
+export interface MobileHarvesterCheckpoint {
+  updatedAt: string;
+  source1DoneIds: string[];
+  source2DoneQueries: string[];
+  source3DonePages: string[];
+  source4DonePages: string[];
+  stats: Record<MobileHarvesterSourceId, { leadsFound: number; tier1Saved: number }>;
+}
+
+export interface MobileHarvesterSummary {
+  tier1Total: number;
+  targetTier1: number;
+  fromMaps: number;
+  fromWarehouseWeb: number;
+  fromMstAndRecruitment: number;
+  fromMst: number;
+  fromRecruitment: number;
+  harvestedTableTotal: number;
+  agencySuspectTotal: number;
+}
+
+export interface MobileHarvesterStatus {
+  state: MobileHarvesterRunState;
+  currentSource: MobileHarvesterSourceId | null;
+  activeLabel: string;
+  startedAt: string | null;
+  elapsedSec: number;
+  progressBySource: Record<MobileHarvesterSourceId, MobileHarvesterSourceProgress>;
+  logs: string[];
+  errorMessage: string | null;
+  hasCheckpoint: boolean;
+  checkpointUpdatedAt: string | null;
+  summary: MobileHarvesterSummary;
+}
+
+

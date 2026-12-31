@@ -15,8 +15,10 @@ import { DirectoryHarvestTab } from '@/components/DirectoryHarvestTab';
 import { EmailVerifyAuditTab } from '@/components/EmailVerifyAuditTab';
 import { CompaniesWebsiteTab } from '@/components/CompaniesWebsiteTab';
 import { LiveGmailsExportTab } from '@/components/LiveGmailsExportTab';
+import { MobileLeadsFilterTab } from '@/components/MobileLeadsFilterTab';
+import { DucHoaMobileHarvesterTab } from '@/components/DucHoaMobileHarvesterTab';
 
-type TabKey = 'harvest' | 'verify' | 'gmails' | 'companies';
+type TabKey = 'harvest' | 'verify' | 'gmails' | 'companies' | 'mobile' | 'mobileHarvester';
 
 const EMPTY_FUNNEL = {
   totalCompanies: 0,
@@ -230,6 +232,14 @@ export default function HomePage() {
                   key: 'companies',
                   label: `${UI_CONFIG.tabs.companies} (${funnel.totalCompanies.toLocaleString('vi-VN')})`,
                 },
+                {
+                  key: 'mobile',
+                  label: UI_CONFIG.tabs.mobileLeads,
+                },
+                {
+                  key: 'mobileHarvester',
+                  label: UI_CONFIG.tabs.mobileHarvester,
+                },
               ] as const
             ).map((t) => {
               const active = activeTab === t.key;
@@ -323,6 +333,17 @@ export default function HomePage() {
             onRefreshDashboard={loadDashboard}
             onNotify={showNotice}
             onSelectTab={setActiveTab}
+          />
+        )}
+
+        {activeTab === 'mobile' && (
+          <MobileLeadsFilterTab onNotify={showNotice} />
+        )}
+
+        {activeTab === 'mobileHarvester' && (
+          <DucHoaMobileHarvesterTab
+            onNotify={showNotice}
+            onGoToMobileTab={() => setActiveTab('mobile')}
           />
         )}
       </main>

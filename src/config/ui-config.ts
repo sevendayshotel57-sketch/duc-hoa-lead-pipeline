@@ -147,6 +147,8 @@ export const UI_CONFIG = {
     verify: '2. Kiểm Tra & Lọc Email',
     gmails: '3. Kho Email & Xuất PMS',
     companies: '4. Website Doanh Nghiệp',
+    mobileLeads: '5. Lọc SĐT Di Động',
+    mobileHarvester: '6. Cào SĐT Đức Hòa',
   },
   harvest: {
     taxonomyTitle: 'Chọn nguồn danh bạ, khu vực & ngành nghề',

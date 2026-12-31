@@ -27,6 +27,7 @@ import {
 } from '@/lib/entity-email-guard';
 import { APP_FEATURES } from '@/config/ui-config';
 import { diagnosticLogger } from '@/lib/diagnostic-logger';
+import { extractMobilesFromHtmlLinks } from '@/services/mobile-filter.service';
 
 export interface WebsiteBatchResult {
   processedCount: number;
@@ -136,6 +137,7 @@ export interface CrawlSiteResult {
   gmails: Array<{ canonicalGmail: string; email: string; foundOnUrl: string }>;
   workEmails: string[];
   allEmails: CrawledEmailEntry[];
+  mobilePhones?: string[];
   errorNote?: string;
 }
 
@@ -332,6 +334,7 @@ export async function crawlSiteWithEarlyExit(
   const gmailByCanonical = new Map<string, { canonicalGmail: string; email: string; foundOnUrl: string }>();
   const allEmailsByKey = new Map<string, CrawledEmailEntry>();
   const workSet = new Set<string>();
+  const mobilePhoneSet = new Set<string>();
 
   const collectExtracted = (body: string, sourceUrl: string): number => {
     const ext = extractEmailsFromHtml(body, sourceUrl);
@@ -346,6 +349,7 @@ export async function crawlSiteWithEarlyExit(
       }
     }
     for (const w of ext.workEmails) workSet.add(w);
+    for (const ph of extractMobilesFromHtmlLinks(body)) mobilePhoneSet.add(ph);
     return ext.allEmails.length;
   };
 
@@ -375,6 +379,7 @@ export async function crawlSiteWithEarlyExit(
       gmails: Array.from(gmailByCanonical.values()),
       workEmails: Array.from(workSet),
       allEmails: Array.from(allEmailsByKey.values()),
+      mobilePhones: Array.from(mobilePhoneSet),
     };
   }
 
@@ -438,6 +443,7 @@ export async function crawlSiteWithEarlyExit(
     gmails: Array.from(gmailByCanonical.values()),
     workEmails: Array.from(workSet),
     allEmails: Array.from(allEmailsByKey.values()),
+    mobilePhones: Array.from(mobilePhoneSet),
   };
 }
 
@@ -461,6 +467,7 @@ export interface SiteUpdatePayload {
   subpagesScanned: number;
   workEmailsNote?: string | null;
   errorNote?: string | null;
+  phone?: string | null;
   crawledAt: Date;
 }
 
@@ -627,6 +634,7 @@ export class BufferedCrawlWriter {
               subpagesScanned: s.subpagesScanned,
               ...(s.workEmailsNote !== undefined ? { workEmailsNote: s.workEmailsNote } : {}),
               ...(s.errorNote !== undefined ? { errorNote: s.errorNote } : {}),
+              ...(s.phone ? { phone: s.phone } : {}),
               crawledAt: s.crawledAt,
             },
           });
@@ -826,6 +834,11 @@ export async function crawlPendingWebsitesBatch(params: {
           noEmailCount += 1;
         }
 
+        const enrichedPhone =
+          !site.phone && result.mobilePhones && result.mobilePhones.length > 0
+            ? result.mobilePhones.slice(0, 3).join(', ')
+            : undefined;
+
         writer.enqueueResult(
           {
             id: site.id,
@@ -834,6 +847,7 @@ export async function crawlPendingWebsitesBatch(params: {
             httpStatus: result.httpStatus,
             subpagesScanned: result.subpagesScanned,
             workEmailsNote: workNote ?? site.workEmailsNote,
+            ...(enrichedPhone ? { phone: enrichedPhone } : {}),
             crawledAt: new Date(),
           },
           validAllEmails.map((em) => ({
@@ -846,7 +860,7 @@ export async function crawlPendingWebsitesBatch(params: {
             companyName: site.companyName,
             regionName: site.regionName,
             categoryName: site.categoryName,
-            phone: site.phone,
+            phone: site.phone || enrichedPhone || null,
             address: site.address,
             websiteUrl: site.websiteUrl,
             foundOnUrl: em.foundOnUrl,
