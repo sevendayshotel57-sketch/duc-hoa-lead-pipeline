@@ -99,6 +99,7 @@ export function DucHoaMobileHarvesterTab({
 }: DucHoaMobileHarvesterTabProps) {
   const [status, setStatus] = useState<MobileHarvesterStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const restoredConfigRef = React.useRef(false);
 
   const [enabledSources, setEnabledSources] = useState<
     Record<MobileHarvesterSourceId, boolean>
@@ -136,6 +137,37 @@ export function DucHoaMobileHarvesterTab({
       if (!res.ok) return;
       const json = (await res.json()) as MobileHarvesterStatus;
       setStatus(json);
+      // Auto-restore saved config from SQLite once on mount
+      if (!restoredConfigRef.current && json.persistedJob?.config) {
+        const cfg = json.persistedJob.config;
+        restoredConfigRef.current = true;
+        if (cfg.enabledSources) setEnabledSources(cfg.enabledSources);
+        if (typeof cfg.source1ScanWebsites === 'boolean') {
+          setSource1ScanWebsites(cfg.source1ScanWebsites);
+        }
+        if (typeof cfg.source1ScanDirectoryKeywords === 'boolean') {
+          setSource1ScanDirectoryKeywords(cfg.source1ScanDirectoryKeywords);
+        }
+        if (cfg.source1MaxWebsites) setSource1MaxWebsites(cfg.source1MaxWebsites);
+        if (Array.isArray(cfg.mapsAreas) && cfg.mapsAreas.length > 0) {
+          setMapsAreas(cfg.mapsAreas);
+        }
+        if (Array.isArray(cfg.mapsCategories) && cfg.mapsCategories.length > 0) {
+          setMapsCategories(cfg.mapsCategories);
+        }
+        if (cfg.mapsMaxScrollsPerQuery) setMapsMaxScrolls(cfg.mapsMaxScrollsPerQuery);
+        if (Array.isArray(cfg.mstUrls)) setMstUrlsText(cfg.mstUrls.join('\n'));
+        if (cfg.mstMaxPagesPerUrl) setMstMaxPages(cfg.mstMaxPagesPerUrl);
+        if (typeof cfg.mstOnlyRecentYears === 'boolean') {
+          setMstOnlyRecentYears(cfg.mstOnlyRecentYears);
+        }
+        if (Array.isArray(cfg.recruitmentUrls)) {
+          setRecruitmentUrlsText(cfg.recruitmentUrls.join('\n'));
+        }
+        if (cfg.recruitmentMaxPagesPerUrl) {
+          setRecruitmentMaxPages(cfg.recruitmentMaxPagesPerUrl);
+        }
+      }
     } catch {
       // ignore transient polling error
     }
@@ -425,6 +457,49 @@ export function DucHoaMobileHarvesterTab({
             </div>
             <div className="text-[11px] text-orange-800">
               Không tự reload / chuyển trang / đóng tab • Tự chạy tiếp sau khi giải xong (tối đa 5 phút)
+            </div>
+          </div>
+        )}
+
+        {/* Persistent SQLite Resume Banner (when server restarted or job paused) */}
+        {!isRunning && !isWaitingCaptcha && !isPaused && status?.persistedJob && (
+          <div className="mt-3 flex flex-col gap-2.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-950 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="font-semibold">
+                Phát hiện tiến trình đang lưu trong SQLite ({status.persistedJob.status}):{' '}
+                {status.persistedJob.completedCount} / {status.persistedJob.totalQueries || '?'}{' '}
+                truy vấn đã xong
+              </div>
+              <div className="mt-0.5 text-[11px] text-blue-800">
+                Cập nhật lần cuối:{' '}
+                {new Date(status.persistedJob.updatedAt).toLocaleString('vi-VN')} • Đã tự khôi phục đúng cấu hình đã chọn.
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void sendAction('start', true)}
+                className="rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+              >
+                Chạy tiếp từ mốc đã lưu
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      'Bạn chắc chắn muốn xóa toàn bộ tiến trình đã lưu và chạy mới từ đầu?'
+                    )
+                  ) {
+                    void sendAction('reset_checkpoint');
+                  }
+                }}
+                className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-900 hover:bg-blue-100 disabled:opacity-50"
+              >
+                Xóa tiến trình &amp; Chạy mới
+              </button>
             </div>
           </div>
         )}

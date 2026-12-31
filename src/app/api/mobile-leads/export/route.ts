@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as XLSX from 'xlsx';
 import { getAllFilteredMobileLeads } from '@/services/mobile-filter.service';
-import type { MobileConfidenceTier } from '@/types/tv247';
+import type { MobileAiFilterMode, MobileConfidenceTier } from '@/types/tv247';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,6 +13,18 @@ function parseTier(raw: string | null): 'ALL' | MobileConfidenceTier {
   return 'TIER_1';
 }
 
+function parseAiFilter(raw: string | null): MobileAiFilterMode {
+  if (
+    raw === 'UNVERIFIED' ||
+    raw === 'AI_CONFIRMED' ||
+    raw === 'AI_EXCLUDED' ||
+    raw === 'ALL'
+  ) {
+    return raw;
+  }
+  return 'ALL';
+}
+
 const TIER_LABEL: Record<MobileConfidenceTier, string> = {
   TIER_1: 'Tier 1 - Chuẩn Đức Hòa',
   TIER_2: 'Tier 2 - Tây Ninh mở rộng',
@@ -22,12 +34,14 @@ const TIER_LABEL: Record<MobileConfidenceTier, string> = {
 export async function GET(req: NextRequest) {
   try {
     const sp = req.nextUrl.searchParams;
-    const format = sp.get('format') || 'xlsx';
+    const format = (sp.get('format') || 'xlsx').toLowerCase();
     const tier = parseTier(sp.get('tier'));
+    const aiFilter = parseAiFilter(sp.get('aiFilter'));
     const hideAgency = sp.get('hideAgency') !== 'false';
 
     const { items } = await getAllFilteredMobileLeads({
       tier,
+      aiFilter,
       newCommune: sp.get('newCommune') || 'ALL',
       carrier: sp.get('carrier') || 'ALL',
       q: sp.get('q') || '',
@@ -45,12 +59,56 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const dateSlug = new Date().toISOString().slice(0, 10);
+
+    if (format === 'json') {
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        tier,
+        aiFilter,
+        count: items.length,
+        items: items.map((item) => ({
+          phone: item.phone,
+          phoneE164:
+            item.phoneE164 ||
+            (item.phone.startsWith('0') ? `+84${item.phone.slice(1)}` : item.phone),
+          carrier: item.carrier,
+          companyName: item.companyName,
+          newCommune: item.newCommune,
+          address: item.address,
+          kcn: item.kcn,
+          linkedEmails: item.linkedEmails,
+          confidenceTier: item.confidenceTier,
+          tierReason: item.tierReason,
+          sources: item.sources,
+          companyCount: item.companyCount,
+          isAgencySuspect: item.isAgencySuspect,
+          aiVerified: Boolean(item.aiVerified),
+          aiInDucHoa: item.aiInDucHoa ?? null,
+          aiNewCommune: item.aiNewCommune ?? null,
+          aiReason: item.aiReason ?? null,
+          aiExcluded: Boolean(item.aiExcluded),
+        })),
+      };
+      const jsonBuffer = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
+      const filename = `sdt-di-dong-${tier.toLowerCase()}-${dateSlug}.json`;
+      return new NextResponse(new Uint8Array(jsonBuffer), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'X-Export-Row-Count': String(items.length),
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
     const rows = items.map((item, idx) => ({
       STT: idx + 1,
       'SĐT Di Động': item.phone,
-      'SĐT (+84 TextBee)': item.phone.startsWith('0')
-        ? `+84${item.phone.slice(1)}`
-        : item.phone,
+      'SĐT (+84)':
+        item.phoneE164 ||
+        (item.phone.startsWith('0') ? `+84${item.phone.slice(1)}` : item.phone),
       'Link Zalo': `https://zalo.me/${item.phone}`,
       'Nhà mạng': item.carrier,
       'Tên Doanh Nghiệp': item.companyName,
@@ -59,7 +117,12 @@ export async function GET(req: NextRequest) {
       KCN: item.kcn || '',
       'Email liên kết': item.linkedEmails.join('; '),
       Tầng: TIER_LABEL[item.confidenceTier] || item.confidenceTier,
-      'Lý do / Ghi chú': item.tierReason,
+      'AI Xác thực': item.aiVerified
+        ? item.aiInDucHoa
+          ? 'Xác nhận Đức Hòa'
+          : 'Ngoài Đức Hòa (AI loại)'
+        : 'Chưa kiểm AI',
+      'Lý do loại': item.aiExcluded ? item.aiReason || '' : item.isAgencySuspect ? item.tierReason : '',
       'Số DN dùng chung': item.companyCount,
       Nguồn: item.sources.join(', '),
     }));
@@ -69,7 +132,7 @@ export async function GET(req: NextRequest) {
     ws['!cols'] = [
       { wch: 6 },
       { wch: 14 },
-      { wch: 16 },
+      { wch: 15 },
       { wch: 28 },
       { wch: 14 },
       { wch: 36 },
@@ -78,6 +141,7 @@ export async function GET(req: NextRequest) {
       { wch: 22 },
       { wch: 34 },
       { wch: 24 },
+      { wch: 22 },
       { wch: 30 },
       { wch: 14 },
       { wch: 22 },
@@ -85,7 +149,6 @@ export async function GET(req: NextRequest) {
     XLSX.utils.book_append_sheet(wb, ws, 'SDT_Di_Dong');
 
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
-    const dateSlug = new Date().toISOString().slice(0, 10);
     const filename = `sdt-di-dong-${tier.toLowerCase()}-${dateSlug}.xlsx`;
 
     return new NextResponse(new Uint8Array(buffer), {
@@ -101,7 +164,7 @@ export async function GET(req: NextRequest) {
   } catch (err) {
     console.error('[api/mobile-leads/export] error:', err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Lỗi khi xuất file Excel.' },
+      { error: err instanceof Error ? err.message : 'Lỗi khi xuất file.' },
       { status: 500 }
     );
   }

@@ -699,6 +699,8 @@ export interface VerifierEngineStatus {
 
 export type MobileConfidenceTier = 'TIER_1' | 'TIER_2' | 'TIER_3';
 
+export type MobileAiFilterMode = 'ALL' | 'UNVERIFIED' | 'AI_CONFIRMED' | 'AI_EXCLUDED';
+
 export type MobileCarrier =
   | 'Viettel'
   | 'Vinaphone'
@@ -708,6 +710,7 @@ export type MobileCarrier =
 
 export interface MobileLeadItem {
   phone: string;
+  phoneE164?: string;
   carrier: MobileCarrier;
   companyName: string;
   newCommune: string;
@@ -719,6 +722,11 @@ export interface MobileLeadItem {
   sources: string[];
   companyCount: number;
   isAgencySuspect: boolean;
+  aiVerified?: boolean;
+  aiInDucHoa?: boolean | null;
+  aiNewCommune?: string | null;
+  aiReason?: string | null;
+  aiExcluded?: boolean;
 }
 
 export interface MobileFilterSummary {
@@ -727,6 +735,9 @@ export interface MobileFilterSummary {
   tier2Count: number;
   tier3Count: number;
   agencySuspectCount: number;
+  aiVerifiedDucHoaCount?: number;
+  aiExcludedCount?: number;
+  aiUnverifiedCount?: number;
   excludedDuplicateCount: number;
   excludedMstCount: number;
   excludedLandlineCount: number;
@@ -737,6 +748,28 @@ export interface MobileFilterSummary {
   communeBreakdown: Array<{ name: string; count: number }>;
   carrierBreakdown: Array<{ name: MobileCarrier; count: number }>;
   computedAt: string;
+}
+
+export interface MobileImportReport {
+  filesCount: number;
+  totalRowsRead: number;
+  newTotal: number;
+  newTier1: number;
+  newTier2: number;
+  newTier3: number;
+  mergedDuplicateCount: number;
+  rejectedCount: number;
+}
+
+export interface MobileAiAuditStatus {
+  state: 'IDLE' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'ERROR';
+  totalTargets: number;
+  processedCount: number;
+  confirmedCount: number;
+  excludedCount: number;
+  demotedTier2Count: number;
+  errorMessage: string | null;
+  logs: string[];
 }
 
 export interface MobileFilterResponse {
@@ -829,6 +862,16 @@ export interface MobileHarvesterSummary {
   agencySuspectTotal: number;
 }
 
+export interface PersistedScrapeJobInfo {
+  id: string;
+  status: string;
+  config: MobileHarvesterConfig | null;
+  totalQueries: number;
+  completedCount: number;
+  currentIndex: number;
+  updatedAt: string;
+}
+
 export interface MobileHarvesterStatus {
   state: MobileHarvesterRunState;
   currentSource: MobileHarvesterSourceId | null;
@@ -840,6 +883,7 @@ export interface MobileHarvesterStatus {
   errorMessage: string | null;
   hasCheckpoint: boolean;
   checkpointUpdatedAt: string | null;
+  persistedJob?: PersistedScrapeJobInfo | null;
   summary: MobileHarvesterSummary;
 }
 

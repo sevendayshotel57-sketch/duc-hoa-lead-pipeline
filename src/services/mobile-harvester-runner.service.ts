@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import { prisma } from '@/lib/prisma';
 import { formatTimeLog, sleep } from '@/lib/async-queue';
+import { ensureMobileHarvestTable } from '@/services/mobile-harvest-schema';
 import { getMobileHarvesterSummary } from '@/services/duc-hoa-mobile-pipeline.service';
 import { runSource1WarehouseAndWeb } from '@/services/mobile-harvesters/source1-warehouse-web';
 import { runSource2GoogleMaps } from '@/services/mobile-harvesters/source2-google-maps';
@@ -12,6 +14,7 @@ import type {
   MobileHarvesterSourceId,
   MobileHarvesterSourceProgress,
   MobileHarvesterStatus,
+  PersistedScrapeJobInfo,
 } from '@/types/tv247';
 
 const CHECKPOINT_SETTING_KEY = 'duc_hoa_mobile_harvester_checkpoint';
@@ -19,6 +22,9 @@ const MAX_LOGS = 200;
 
 interface RunnerMemoryState {
   state: MobileHarvesterRunState;
+  currentJobId: string | null;
+  currentConfig: MobileHarvesterConfig | null;
+  currentCheckpoint: MobileHarvesterCheckpoint | null;
   currentSource: MobileHarvesterSourceId | null;
   activeLabel: string;
   startedAtMs: number | null;
@@ -69,12 +75,16 @@ function createEmptyCheckpoint(): MobileHarvesterCheckpoint {
 
 const globalRunner = globalThis as unknown as {
   __ducHoaMobileHarvester?: RunnerMemoryState;
+  __ducHoaShutdownHookRegistered?: boolean;
 };
 
 function getRunnerState(): RunnerMemoryState {
   if (!globalRunner.__ducHoaMobileHarvester) {
     globalRunner.__ducHoaMobileHarvester = {
       state: 'IDLE',
+      currentJobId: null,
+      currentConfig: null,
+      currentCheckpoint: null,
       currentSource: null,
       activeLabel: 'Sẵn sàng',
       startedAtMs: null,
@@ -102,6 +112,100 @@ function pushLog(msg: string): void {
   }
 }
 
+function computeTotalQueriesForConfig(cfg: MobileHarvesterConfig | null): number {
+  if (!cfg) return 0;
+  let total = 0;
+  if (cfg.enabledSources?.GOOGLE_MAPS) {
+    total += (cfg.mapsAreas?.length || 0) * (cfg.mapsCategories?.length || 0);
+  }
+  if (cfg.enabledSources?.PUBLIC_MST) {
+    total += (cfg.mstUrls?.length || 0) * (cfg.mstMaxPagesPerUrl || 5);
+  }
+  if (cfg.enabledSources?.RECRUITMENT_KCN) {
+    total += (cfg.recruitmentUrls?.length || 0) * (cfg.recruitmentMaxPagesPerUrl || 3);
+  }
+  return total;
+}
+
+function flattenCompletedQueries(cp: MobileHarvesterCheckpoint): string[] {
+  return [
+    ...cp.source1DoneIds.map((id) => `S1:${id}`),
+    ...cp.source2DoneQueries.map((q) => `S2:${q}`),
+    ...cp.source3DonePages.map((u) => `S3:${u}`),
+    ...cp.source4DonePages.map((u) => `S4:${u}`),
+  ];
+}
+
+async function persistScrapeJob(
+  jobId: string,
+  status: string,
+  config: MobileHarvesterConfig | null,
+  cp: MobileHarvesterCheckpoint
+): Promise<void> {
+  await ensureMobileHarvestTable();
+  const completedAll = flattenCompletedQueries(cp);
+  const totalQueries = Math.max(
+    computeTotalQueriesForConfig(config),
+    getRunnerState().progressBySource.GOOGLE_MAPS.totalUnits +
+      getRunnerState().progressBySource.WAREHOUSE_WEB.totalUnits +
+      getRunnerState().progressBySource.PUBLIC_MST.totalUnits +
+      getRunnerState().progressBySource.RECRUITMENT_KCN.totalUnits
+  );
+  const nowIso = new Date().toISOString();
+
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO "duc_hoa_scrape_jobs" (
+      "id", "status", "config_json", "total_queries",
+      "completed_queries_json", "current_index", "stats_json", "updated_at"
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT("id") DO UPDATE SET
+      "status" = excluded."status",
+      "config_json" = excluded."config_json",
+      "total_queries" = excluded."total_queries",
+      "completed_queries_json" = excluded."completed_queries_json",
+      "current_index" = excluded."current_index",
+      "stats_json" = excluded."stats_json",
+      "updated_at" = excluded."updated_at"`,
+    jobId,
+    status,
+    JSON.stringify(config || {}),
+    totalQueries,
+    JSON.stringify(completedAll),
+    completedAll.length,
+    JSON.stringify(cp.stats),
+    nowIso
+  );
+}
+
+function registerShutdownHooks(): void {
+  if (globalRunner.__ducHoaShutdownHookRegistered) return;
+  globalRunner.__ducHoaShutdownHookRegistered = true;
+
+  const handleShutdown = () => {
+    const st = getRunnerState();
+    if (
+      st.currentJobId &&
+      st.currentCheckpoint &&
+      (st.state === 'RUNNING' || st.state === 'WAITING_CAPTCHA' || st.state === 'PAUSED')
+    ) {
+      st.pauseRequested = true;
+      st.state = 'PAUSED';
+      void persistScrapeJob(
+        st.currentJobId,
+        'PAUSED',
+        st.currentConfig,
+        st.currentCheckpoint
+      ).catch(() => {});
+      void saveCheckpoint(st.currentCheckpoint).catch(() => {});
+    }
+  };
+
+  process.once('SIGINT', handleShutdown);
+  process.once('SIGTERM', handleShutdown);
+}
+
+registerShutdownHooks();
+
 export async function loadCheckpoint(): Promise<MobileHarvesterCheckpoint | null> {
   try {
     const row = await prisma.appSetting.findUnique({
@@ -126,28 +230,85 @@ async function saveCheckpoint(cp: MobileHarvesterCheckpoint): Promise<void> {
   });
 }
 
+export async function loadLatestPersistedJob(): Promise<PersistedScrapeJobInfo | null> {
+  try {
+    await ensureMobileHarvestTable();
+    const rows = (await prisma.$queryRawUnsafe(
+      `SELECT "id", "status", "config_json", "total_queries", "completed_queries_json", "current_index", "updated_at"
+       FROM "duc_hoa_scrape_jobs"
+       WHERE "status" IN ('PAUSED', 'RUNNING', 'WAITING_CAPTCHA')
+       ORDER BY "updated_at" DESC
+       LIMIT 1`
+    )) as Array<{
+      id: string;
+      status: string;
+      config_json: string;
+      total_queries: number;
+      completed_queries_json: string;
+      current_index: number;
+      updated_at: string;
+    }>;
+
+    const r = rows[0];
+    if (!r) return null;
+
+    let config: MobileHarvesterConfig | null = null;
+    try {
+      config = JSON.parse(r.config_json) as MobileHarvesterConfig;
+    } catch {
+      config = null;
+    }
+
+    let completedCount = r.current_index || 0;
+    try {
+      const arr = JSON.parse(r.completed_queries_json) as unknown;
+      if (Array.isArray(arr)) completedCount = arr.length;
+    } catch {
+      // keep current_index
+    }
+
+    return {
+      id: r.id,
+      status: r.status,
+      config,
+      totalQueries: r.total_queries || 0,
+      completedCount,
+      currentIndex: r.current_index || completedCount,
+      updatedAt: r.updated_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function resetHarvesterCheckpoint(): Promise<void> {
   const st = getRunnerState();
-  if (st.state === 'RUNNING' || st.state === 'PAUSED') {
-    throw new Error('Hãy dừng tiến trình trước khi xóa checkpoint.');
+  if (st.state === 'RUNNING' || st.state === 'PAUSED' || st.state === 'WAITING_CAPTCHA') {
+    throw new Error('Hãy dừng tiến trình trước khi xóa tiến trình cũ.');
   }
+  await ensureMobileHarvestTable();
   await prisma.appSetting
     .delete({ where: { key: CHECKPOINT_SETTING_KEY } })
     .catch(() => {});
+  await prisma.$executeRawUnsafe(`DELETE FROM "duc_hoa_scrape_jobs"`).catch(() => {});
   for (const s of ALL_SOURCES) {
     st.progressBySource[s] = createEmptyProgress(s);
   }
+  st.currentJobId = null;
+  st.currentConfig = null;
+  st.currentCheckpoint = null;
   st.logs = [];
   st.state = 'IDLE';
-  st.activeLabel = 'Đã xóa checkpoint — sẵn sàng chạy mới';
+  st.activeLabel = 'Đã xóa tiến trình cũ — sẵn sàng chạy mới';
   st.errorMessage = null;
 }
 
 export async function getHarvesterStatus(): Promise<MobileHarvesterStatus> {
   const st = getRunnerState();
-  const [cp, summary] = await Promise.all([
+  const [cp, summary, persistedJob] = await Promise.all([
     loadCheckpoint(),
     getMobileHarvesterSummary(),
+    loadLatestPersistedJob(),
   ]);
 
   const elapsedSec = st.startedAtMs
@@ -168,8 +329,9 @@ export async function getHarvesterStatus(): Promise<MobileHarvesterStatus> {
     },
     logs: [...st.logs],
     errorMessage: st.errorMessage,
-    hasCheckpoint: Boolean(cp),
-    checkpointUpdatedAt: cp?.updatedAt || null,
+    hasCheckpoint: Boolean(cp || persistedJob),
+    checkpointUpdatedAt: persistedJob?.updatedAt || cp?.updatedAt || null,
+    persistedJob,
     summary,
   };
 }
@@ -182,7 +344,16 @@ export function pauseHarvester(): void {
     if (st.currentSource) {
       st.progressBySource[st.currentSource].state = 'PAUSED';
     }
-    pushLog('Đã tạm dừng tiến trình (checkpoint được lưu tự động).');
+    if (st.currentJobId && st.currentCheckpoint) {
+      void persistScrapeJob(
+        st.currentJobId,
+        'PAUSED',
+        st.currentConfig,
+        st.currentCheckpoint
+      ).catch(() => {});
+      void saveCheckpoint(st.currentCheckpoint).catch(() => {});
+    }
+    pushLog('Đã tạm dừng tiến trình & lưu trạng thái PAUSED xuống SQLite.');
   }
 }
 
@@ -194,17 +365,29 @@ export function resumeHarvester(): void {
     if (st.currentSource) {
       st.progressBySource[st.currentSource].state = 'RUNNING';
     }
+    if (st.currentJobId && st.currentCheckpoint) {
+      void persistScrapeJob(
+        st.currentJobId,
+        'RUNNING',
+        st.currentConfig,
+        st.currentCheckpoint
+      ).catch(() => {});
+    }
     pushLog('Tiếp tục chạy từ vị trí tạm dừng...');
   }
 }
 
 export function stopHarvester(): void {
   const st = getRunnerState();
-  if (st.state === 'RUNNING' || st.state === 'PAUSED' || st.state === 'WAITING_CAPTCHA') {
+  if (
+    st.state === 'RUNNING' ||
+    st.state === 'PAUSED' ||
+    st.state === 'WAITING_CAPTCHA'
+  ) {
     st.stopRequested = true;
     st.pauseRequested = false;
     st.state = 'STOPPING';
-    pushLog('Đang gửi tín hiệu dừng an toàn & lưu checkpoint...');
+    pushLog('Đang gửi tín hiệu dừng an toàn & lưu tiến trình vào SQLite...');
   }
 }
 
@@ -213,7 +396,7 @@ export async function startHarvester(
   resumeFromCheckpoint = true
 ): Promise<void> {
   const st = getRunnerState();
-  if (st.state === 'RUNNING' || st.state === 'PAUSED') {
+  if (st.state === 'RUNNING' || st.state === 'PAUSED' || st.state === 'WAITING_CAPTCHA') {
     throw new Error('Tiến trình cào SĐT Đức Hòa đang chạy.');
   }
 
@@ -222,9 +405,14 @@ export async function startHarvester(
     throw new Error('Vui lòng bật ít nhất 1 trong 4 nguồn thu thập.');
   }
 
+  const existingJob = resumeFromCheckpoint ? await loadLatestPersistedJob() : null;
   const checkpoint =
     (resumeFromCheckpoint ? await loadCheckpoint() : null) || createEmptyCheckpoint();
+  const jobId = existingJob?.id || crypto.randomUUID();
 
+  st.currentJobId = jobId;
+  st.currentConfig = config;
+  st.currentCheckpoint = checkpoint;
   st.state = 'RUNNING';
   st.pauseRequested = false;
   st.stopRequested = false;
@@ -242,8 +430,13 @@ export async function startHarvester(
     };
   }
 
+  await saveCheckpoint(checkpoint);
+  await persistScrapeJob(jobId, 'RUNNING', config, checkpoint);
+
   pushLog(
-    `Bắt đầu chạy ${selectedSources.length} nguồn: ${selectedSources.join(', ')} (${resumeFromCheckpoint ? 'tiếp tục checkpoint' : 'chạy mới'}).`
+    `Bắt đầu chạy ${selectedSources.length} nguồn: ${selectedSources.join(', ')} (${
+      resumeFromCheckpoint ? 'tiếp tục từ mốc đã lưu' : 'chạy mới'
+    }).`
   );
 
   st.runPromise = (async () => {
@@ -264,7 +457,6 @@ export async function startHarvester(
                 ? checkpoint.source3DonePages
                 : checkpoint.source4DonePages;
         const doneSet = new Set(doneArr);
-        let dirtyCount = 0;
 
         const ctx = {
           shouldStop: () => st.stopRequested,
@@ -283,9 +475,13 @@ export async function startHarvester(
                 'Phát hiện CAPTCHA trên Chrome 9222 — hãy giải thủ công, hệ thống đang tạm chờ...';
               st.activeLabel = msg;
               st.progressBySource[source].currentLabel = msg;
+              void persistScrapeJob(jobId, 'WAITING_CAPTCHA', config, checkpoint).catch(
+                () => {}
+              );
             } else if (!st.stopRequested && !st.pauseRequested) {
               st.state = 'RUNNING';
               st.progressBySource[source].state = 'RUNNING';
+              void persistScrapeJob(jobId, 'RUNNING', config, checkpoint).catch(() => {});
             }
           },
           log: pushLog,
@@ -313,15 +509,18 @@ export async function startHarvester(
               st.activeLabel = patch.currentLabel;
             }
           },
+          // Persist immediately after EVERY completed query so shutting down never loses progress
           markUnitDone: async (unitKey: string) => {
             if (!doneSet.has(unitKey)) {
               doneSet.add(unitKey);
               doneArr.push(unitKey);
-              dirtyCount += 1;
-              if (dirtyCount >= 5) {
-                dirtyCount = 0;
-                await saveCheckpoint(checkpoint);
-              }
+              await saveCheckpoint(checkpoint);
+              await persistScrapeJob(
+                jobId,
+                st.pauseRequested ? 'PAUSED' : st.state,
+                config,
+                checkpoint
+              );
             }
           },
         };
@@ -351,16 +550,19 @@ export async function startHarvester(
       st.currentSource = null;
       if (st.stopRequested) {
         st.state = 'STOPPED';
-        st.activeLabel = 'Đã dừng an toàn (checkpoint đã lưu)';
-        pushLog('Đã dừng an toàn. Có thể bấm "Chạy tiếp" bất cứ lúc nào.');
+        st.activeLabel = 'Đã dừng an toàn (tiến trình đã lưu vào SQLite)';
+        await persistScrapeJob(jobId, 'PAUSED', config, checkpoint);
+        pushLog('Đã dừng an toàn. Có thể tắt máy & bấm "Chạy tiếp từ mốc đã lưu" hôm sau.');
       } else {
         st.state = 'COMPLETED';
         st.activeLabel = 'Hoàn tất tất cả nguồn đã bật';
+        await persistScrapeJob(jobId, 'DONE', config, checkpoint);
         pushLog('Hoàn tất tất cả các nguồn cào SĐT Đức Hòa đã bật!');
       }
     } catch (err) {
       st.state = 'ERROR';
       st.errorMessage = err instanceof Error ? err.message : String(err);
+      await persistScrapeJob(jobId, 'PAUSED', config, checkpoint).catch(() => {});
       pushLog(`[LỖI HỆ THỐNG] ${st.errorMessage}`);
     } finally {
       st.pauseRequested = false;

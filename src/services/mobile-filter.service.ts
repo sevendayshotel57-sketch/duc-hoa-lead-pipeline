@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/prisma';
 import { ensureMobileHarvestTable } from '@/services/mobile-harvest-schema';
 import type {
+  MobileAiFilterMode,
   MobileCarrier,
   MobileConfidenceTier,
   MobileFilterResponse,
@@ -76,6 +77,44 @@ const OTHER_PROVINCE_PATTERNS: RegExp[] = [
   /\bhoa binh\b/,
   /\bha giang\b/,
   /\bbac kan\b/,
+  // Tightened out-of-Duc-Hoa districts (TP.HCM & neighboring)
+  /\btan son nhat\b/,
+  /\bbinh chanh\b/,
+  /\bcu chi\b/,
+  /\bhoc mon\b/,
+  /\bgo vap\b/,
+  /\btan binh\b/,
+  /\bquan tan phu\b/,
+  /\bq\s+tan phu\b/,
+  /\bbinh thanh\b/,
+  /\bphu nhuan\b/,
+  /\bthu duc\b/,
+  /\bbinh tan\b/,
+  /\bnha be\b/,
+  /\bcan gio\b/,
+  /\bquan\s+(?:[1-9]|1[0-2])\b/,
+];
+
+// Districts belonging to Long An / Tây Ninh OUTSIDE Đức Hòa (should never be Tier 1)
+const OUTSIDE_DUC_HOA_DISTRICT_PATTERNS: RegExp[] = [
+  /\bben luc\b/,
+  /\bcan giuoc\b/,
+  /\bcan duoc\b/,
+  /\btrang bang\b/,
+  /\bgo dau\b/,
+  /\btan an\b/,
+  /\bduc hue\b/,
+  /\bthu thua\b/,
+  /\bvinh hung\b/,
+  /\btan hung\b/,
+  /\bmoc hoa\b/,
+  /\bkien tuong\b/,
+  /\btan tru\b/,
+  /\bben cau\b/,
+  /\bduong minh chau\b/,
+  /\btan chau\b/,
+  /\btan bien\b/,
+  /\bhoa thanh\b/,
 ];
 
 const NEW_COMMUNE_LIST = [
@@ -359,6 +398,7 @@ export function classifyDucHoaAddress(address: string | null | undefined): Addre
   const matchesProvince = hasLongAn || hasTayNinh;
 
   const hasOtherProvince = OTHER_PROVINCE_PATTERNS.some((re) => re.test(norm));
+  const hasOutsideDistrict = OUTSIDE_DUC_HOA_DISTRICT_PATTERNS.some((re) => re.test(norm));
   const hasContextWord = hasPhrase(norm, 'duc hoa') || hasLongAn || hasTayNinh;
 
   let matchesDucHoa = false;
@@ -412,12 +452,12 @@ export function classifyDucHoaAddress(address: string | null | undefined): Addre
     matchedNewCommune = 'Xã An Ninh';
   }
 
-  // Group A: 7 new communes (from 01/07/2025)
+  // Group A: 7 new communes (from 01/07/2025) + bare "my hanh" / "duc lap" when in province context
   if (!matchedNewCommune) {
-    if (hasPhrase(norm, 'xa my hanh')) {
+    if (hasPhrase(norm, 'xa my hanh') || (hasContextWord && hasPhrase(norm, 'my hanh'))) {
       matchesDucHoa = true;
       matchedNewCommune = 'Xã Mỹ Hạnh';
-    } else if (hasPhrase(norm, 'xa duc lap')) {
+    } else if (hasPhrase(norm, 'xa duc lap') || (hasContextWord && hasPhrase(norm, 'duc lap'))) {
       matchesDucHoa = true;
       matchedNewCommune = 'Xã Đức Lập';
     } else if (hasPhrase(norm, 'xa hau nghia') || hasPhrase(norm, 'thi tran hau nghia')) {
@@ -473,6 +513,30 @@ export function classifyDucHoaAddress(address: string | null | undefined): Addre
   }
 
   // Determine confidence tier (before agency suspect check)
+  // Block neighboring non-Đức Hòa districts even if query/KCN text appeared
+  if (matchesProvince && !hasOtherProvince && hasOutsideDistrict && !matchesDucHoa) {
+    return {
+      matchesProvince,
+      hasOtherProvince,
+      matchesDucHoa: false,
+      newCommune: 'Ngoài Đức Hòa',
+      kcn: null,
+      baseTier: 'TIER_2',
+      tierReason: hasLongAn ? 'Long An cũ (ngoài Đức Hòa)' : 'Tây Ninh (ngoài Đức Hòa)',
+    };
+  }
+  if (matchesProvince && !hasOtherProvince && matchesDucHoa && hasOutsideDistrict) {
+    return {
+      matchesProvince,
+      hasOtherProvince,
+      matchesDucHoa: false,
+      newCommune: 'Ngoài Đức Hòa',
+      kcn: null,
+      baseTier: 'TIER_2',
+      tierReason: 'Địa chỉ chứa huyện/TX khác ngoài Đức Hòa',
+    };
+  }
+
   if (matchesProvince && !hasOtherProvince && matchesDucHoa) {
     return {
       matchesProvince,
@@ -537,6 +601,10 @@ interface PhoneGroupAccumulator {
   bestBaseTier: MobileConfidenceTier | 'OUTSIDE';
   bestTierReason: string;
   occurrenceCount: number;
+  aiVerified: boolean;
+  aiInDucHoa: boolean | null;
+  aiNewCommune: string | null;
+  aiReason: string | null;
 }
 
 const TIER_RANK: Record<MobileConfidenceTier | 'OUTSIDE', number> = {
@@ -591,7 +659,7 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
       try {
         await ensureMobileHarvestTable();
         return (await prisma.$queryRawUnsafe(
-          `SELECT "phone", "carrier", "companyName", "address", "newCommune", "kcn", "confidenceTier", "tierReason", "linkedEmails", "sources", "companyNamesJson", "companyCount", "isAgencySuspect" FROM "MobileHarvestLead"`
+          `SELECT "phone", "carrier", "companyName", "address", "newCommune", "kcn", "confidenceTier", "tierReason", "linkedEmails", "sources", "companyNamesJson", "companyCount", "isAgencySuspect", "aiVerified", "aiInDucHoa", "aiNewCommune", "aiReason" FROM "MobileHarvestLead"`
         )) as Array<{
           phone: string;
           carrier: string;
@@ -606,6 +674,10 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
           companyNamesJson: string | null;
           companyCount: number;
           isAgencySuspect: number | boolean;
+          aiVerified: number | boolean;
+          aiInDucHoa: number | boolean | null;
+          aiNewCommune: string | null;
+          aiReason: string | null;
         }>;
       } catch {
         return [];
@@ -688,6 +760,10 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
           bestBaseTier: cls.baseTier,
           bestTierReason: cls.tierReason,
           occurrenceCount: 0,
+          aiVerified: false,
+          aiInDucHoa: null,
+          aiNewCommune: null,
+          aiReason: null,
         };
         groups.set(phone, acc);
       }
@@ -761,16 +837,34 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
         bestBaseTier: hTier,
         bestTierReason: h.tierReason || 'Từ Tab 6 Cào SĐT Đức Hòa',
         occurrenceCount: 1,
+        aiVerified: Boolean(h.aiVerified),
+        aiInDucHoa:
+          h.aiInDucHoa === null || h.aiInDucHoa === undefined
+            ? null
+            : Boolean(h.aiInDucHoa),
+        aiNewCommune: h.aiNewCommune || null,
+        aiReason: h.aiReason || null,
       };
       groups.set(h.phone, acc);
-    } else if (hRank > acc.bestRank) {
-      acc.bestRank = hRank;
-      acc.bestCompanyName = h.companyName;
-      acc.bestAddress = h.address || acc.bestAddress;
-      acc.bestNewCommune = h.newCommune;
-      acc.bestKcn = h.kcn || acc.bestKcn;
-      acc.bestBaseTier = hTier;
-      acc.bestTierReason = h.tierReason || acc.bestTierReason;
+    } else {
+      if (hRank > acc.bestRank) {
+        acc.bestRank = hRank;
+        acc.bestCompanyName = h.companyName;
+        acc.bestAddress = h.address || acc.bestAddress;
+        acc.bestNewCommune = h.newCommune;
+        acc.bestKcn = h.kcn || acc.bestKcn;
+        acc.bestBaseTier = hTier;
+        acc.bestTierReason = h.tierReason || acc.bestTierReason;
+      }
+      if (h.aiVerified) {
+        acc.aiVerified = true;
+        acc.aiInDucHoa =
+          h.aiInDucHoa === null || h.aiInDucHoa === undefined
+            ? null
+            : Boolean(h.aiInDucHoa);
+        acc.aiNewCommune = h.aiNewCommune || acc.aiNewCommune;
+        acc.aiReason = h.aiReason || acc.aiReason;
+      }
     }
 
     for (const k of hCompanyKeys) acc.companyKeys.add(k);
@@ -785,6 +879,9 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
   let tier2Count = 0;
   let tier3Count = 0;
   let agencySuspectCount = 0;
+  let aiVerifiedDucHoaCount = 0;
+  let aiExcludedCount = 0;
+  let aiUnverifiedCount = 0;
   let excludedAgencyCount = 0;
   let excludedDuplicateCount = 0;
 
@@ -803,34 +900,70 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
       continue;
     }
 
+    // Apply Gemini AI verification override (never hard-delete)
+    let effectiveTier: MobileConfidenceTier = acc.bestBaseTier;
+    let effectiveCommune = acc.aiNewCommune || acc.bestNewCommune;
+    let effectiveReason = acc.bestTierReason;
+    let aiExcluded = false;
+
+    if (acc.aiVerified) {
+      if (acc.aiInDucHoa === false) {
+        aiExcluded = true;
+        aiExcludedCount += 1;
+        // Demote from Tier 1 to Tier 2 if Tây Ninh/Long An outside Đức Hòa
+        const addrNorm = normalizeVN(acc.bestAddress);
+        if (
+          effectiveTier === 'TIER_1' &&
+          (addrNorm.includes('tay ninh') || addrNorm.includes('long an'))
+        ) {
+          effectiveTier = 'TIER_2';
+        }
+        effectiveReason = acc.aiReason
+          ? `AI loại: ${acc.aiReason}`
+          : 'AI xác định ngoài Đức Hòa';
+      } else if (acc.aiInDucHoa === true) {
+        aiVerifiedDucHoaCount += 1;
+        if (acc.aiNewCommune) effectiveCommune = acc.aiNewCommune;
+        effectiveReason = acc.aiReason || 'AI đã xác nhận chuẩn Đức Hòa';
+      }
+    } else if (!isAgencySuspect) {
+      aiUnverifiedCount += 1;
+    }
+
     if (isAgencySuspect) {
       agencySuspectCount += 1;
       excludedAgencyCount += 1;
-    } else if (acc.bestBaseTier === 'TIER_1') {
+    } else if (effectiveTier === 'TIER_1' && !aiExcluded) {
       tier1Count += 1;
-      communeMap.set(acc.bestNewCommune, (communeMap.get(acc.bestNewCommune) || 0) + 1);
+      communeMap.set(effectiveCommune, (communeMap.get(effectiveCommune) || 0) + 1);
       carrierMap.set(acc.carrier, (carrierMap.get(acc.carrier) || 0) + 1);
-    } else if (acc.bestBaseTier === 'TIER_2') {
+    } else if (effectiveTier === 'TIER_2' && !aiExcluded) {
       tier2Count += 1;
-    } else if (acc.bestBaseTier === 'TIER_3') {
+    } else if (effectiveTier === 'TIER_3' && !aiExcluded) {
       tier3Count += 1;
     }
 
     leads.push({
       phone: acc.phone,
+      phoneE164: acc.phone.startsWith('0') ? `+84${acc.phone.slice(1)}` : acc.phone,
       carrier: acc.carrier,
       companyName: acc.bestCompanyName,
-      newCommune: acc.bestNewCommune,
+      newCommune: effectiveCommune,
       address: acc.bestAddress,
       kcn: acc.bestKcn,
       linkedEmails: Array.from(acc.linkedEmails),
-      confidenceTier: acc.bestBaseTier,
+      confidenceTier: effectiveTier,
       tierReason: isAgencySuspect
         ? `Nghi số cò/dịch vụ (${companyCount} công ty dùng chung)`
-        : acc.bestTierReason,
+        : effectiveReason,
       sources: Array.from(acc.sources),
       companyCount,
       isAgencySuspect,
+      aiVerified: acc.aiVerified,
+      aiInDucHoa: acc.aiInDucHoa,
+      aiNewCommune: acc.aiNewCommune,
+      aiReason: acc.aiReason,
+      aiExcluded,
     });
   }
 
@@ -849,6 +982,9 @@ async function buildMobileDataset(): Promise<CachedMobileDataset> {
     tier2Count,
     tier3Count,
     agencySuspectCount,
+    aiVerifiedDucHoaCount,
+    aiExcludedCount,
+    aiUnverifiedCount,
     excludedDuplicateCount,
     excludedMstCount,
     excludedLandlineCount,
@@ -880,6 +1016,7 @@ async function getDataset(forceRefresh = false): Promise<CachedMobileDataset> {
 
 export interface MobileFilterQuery {
   tier?: 'ALL' | MobileConfidenceTier;
+  aiFilter?: MobileAiFilterMode;
   newCommune?: string;
   carrier?: string;
   q?: string;
@@ -891,6 +1028,7 @@ export interface MobileFilterQuery {
 
 function applyFilters(leads: MobileLeadItem[], query: MobileFilterQuery): MobileLeadItem[] {
   const tier = query.tier || 'TIER_1';
+  const aiFilter = query.aiFilter || 'ALL';
   const hideAgency = query.hideAgency !== false;
   const commune = query.newCommune && query.newCommune !== 'ALL' ? query.newCommune : '';
   const carrier = query.carrier && query.carrier !== 'ALL' ? query.carrier : '';
@@ -898,7 +1036,19 @@ function applyFilters(leads: MobileLeadItem[], query: MobileFilterQuery): Mobile
 
   return leads.filter((item) => {
     if (hideAgency && item.isAgencySuspect) return false;
-    if (tier !== 'ALL' && item.confidenceTier !== tier) return false;
+    if (aiFilter === 'AI_EXCLUDED') {
+      if (!item.aiExcluded) return false;
+    } else if (aiFilter === 'AI_CONFIRMED') {
+      if (!item.aiVerified || item.aiInDucHoa !== true) return false;
+    } else if (aiFilter === 'UNVERIFIED') {
+      if (item.aiVerified) return false;
+    } else {
+      // Default ALL view hides AI-excluded numbers from Tier 1/2/3 clean lists unless viewing AI_EXCLUDED
+      if (item.aiExcluded && tier === 'TIER_1') return false;
+    }
+    if (aiFilter !== 'AI_EXCLUDED' && tier !== 'ALL' && item.confidenceTier !== tier) {
+      return false;
+    }
     if (commune && item.newCommune !== commune) return false;
     if (carrier && item.carrier !== carrier) return false;
     if (qNorm) {
